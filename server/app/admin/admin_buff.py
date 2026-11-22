@@ -125,13 +125,16 @@ class Access:
             )
 
 
+from server.config import DATA_DIR, WWW_DIR
+
+
 def _safe_key_path(path):
     path = Path(path).absolute()
     # A key in any served directory is forbidden, including paths containing ..
     # or symlinks that would otherwise disguise the resolved location.
     if '..' in path.parts:
         raise ValueError('Admin key path must not contain parent traversal')
-    served = (storage.ROOT / 'www').resolve()
+    served = WWW_DIR.resolve()
     if path == served or served in path.parents:
         raise ValueError('Admin key must be outside www')
     for part in [*reversed(path.parents), path]:
@@ -149,7 +152,7 @@ def _safe_key_path(path):
 def enable(key_path=None):
     """Only called by the explicit CLI flag. Never print or log key contents."""
     global _access
-    path = _safe_key_path(key_path or storage.ROOT / 'data' / 'admin_buff.key')
+    path = _safe_key_path(key_path or DATA_DIR / 'admin_buff.key')
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
     try:
         fd = os.open(path, flags)
