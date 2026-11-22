@@ -1,0 +1,705 @@
+{
+  "stats": [
+    {
+      "name": "stat_0",
+      "input": {
+        "base": "100",
+        "flat_pre": [
+          "20",
+          "5"
+        ],
+        "percent_add": [
+          "0.25",
+          "0.10"
+        ],
+        "independent_multipliers": [
+          "1.2"
+        ],
+        "flat_post": [
+          "15"
+        ],
+        "lower_bound": null
+      },
+      "expected": "217.500"
+    },
+    {
+      "name": "stat_1",
+      "input": {
+        "base": "50",
+        "flat_pre": [
+          "-10"
+        ],
+        "percent_add": [
+          "-1.5"
+        ],
+        "independent_multipliers": [],
+        "flat_post": [
+          "-10"
+        ],
+        "lower_bound": "0"
+      },
+      "expected": "0"
+    },
+    {
+      "name": "stat_2",
+      "input": {
+        "base": "50",
+        "flat_pre": [
+          "-100"
+        ],
+        "percent_add": [
+          "0.5"
+        ],
+        "independent_multipliers": [],
+        "flat_post": [
+          "-5"
+        ],
+        "lower_bound": null
+      },
+      "expected": "-80.0"
+    },
+    {
+      "name": "stat_3",
+      "input": {
+        "base": "123.456",
+        "flat_pre": [
+          "0.544"
+        ],
+        "percent_add": [
+          "0.125"
+        ],
+        "independent_multipliers": [
+          "0.9",
+          "1.05"
+        ],
+        "flat_post": [
+          "3.1"
+        ],
+        "lower_bound": "10"
+      },
+      "expected": "134.927500000"
+    }
+  ],
+  "damages": [
+    {
+      "name": "phys_basic",
+      "input": {
+        "raw": "1000",
+        "school": "physical",
+        "armor": "150",
+        "reduction_pct": "0",
+        "reduction_flat": "0",
+        "penetration_pct": "0",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0",
+        "incoming_bonus": "0",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "666.667"
+    },
+    {
+      "name": "phys_crit_pen",
+      "input": {
+        "raw": "1234.567",
+        "school": "physical",
+        "armor": "600",
+        "reduction_pct": "0.2",
+        "reduction_flat": "50",
+        "penetration_pct": "0.3",
+        "penetration_flat": "20",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0.15",
+        "incoming_bonus": "0.10",
+        "reductions": [
+          "0.2",
+          "0.1"
+        ],
+        "critical": true,
+        "can_critical": true,
+        "critical_multiplier": "2.25",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "1306.367"
+    },
+    {
+      "name": "neg_armor_debuff",
+      "input": {
+        "raw": "500",
+        "school": "energy",
+        "armor": "50",
+        "reduction_pct": "0.5",
+        "reduction_flat": "100",
+        "penetration_pct": "0.4",
+        "penetration_flat": "30",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0",
+        "incoming_bonus": "0",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "600.000"
+    },
+    {
+      "name": "inverse_armor_q69",
+      "input": {
+        "raw": "800",
+        "school": "physical",
+        "armor": "300",
+        "reduction_pct": "0.25",
+        "reduction_flat": "25",
+        "penetration_pct": "0.5",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0",
+        "incoming_bonus": "0",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": true,
+        "armor_constant": "300"
+      },
+      "expected": "1120.000"
+    },
+    {
+      "name": "custom_k_pve",
+      "input": {
+        "raw": "1000",
+        "school": "energy",
+        "armor": "500",
+        "reduction_pct": "0",
+        "reduction_flat": "0",
+        "penetration_pct": "0",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0",
+        "incoming_bonus": "0",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "1200"
+      },
+      "expected": "705.882"
+    },
+    {
+      "name": "true_damage_bypasses_armor_crit",
+      "input": {
+        "raw": "750",
+        "school": "true",
+        "armor": "1000",
+        "reduction_pct": "0",
+        "reduction_flat": "0",
+        "penetration_pct": "0",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1.2",
+        "target_class_multiplier": "0.85",
+        "outgoing_bonus": "0.5",
+        "incoming_bonus": "0",
+        "reductions": [
+          "0.5"
+        ],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "765.000"
+    },
+    {
+      "name": "immune_zero",
+      "input": {
+        "raw": "9999",
+        "school": "physical",
+        "armor": "0",
+        "reduction_pct": "0",
+        "reduction_flat": "0",
+        "penetration_pct": "0",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "0",
+        "incoming_bonus": "0",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": true,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "0.000"
+    },
+    {
+      "name": "negative_in_bonus_clamped",
+      "input": {
+        "raw": "500",
+        "school": "physical",
+        "armor": "0",
+        "reduction_pct": "0",
+        "reduction_flat": "0",
+        "penetration_pct": "0",
+        "penetration_flat": "0",
+        "source_condition_multiplier": "1",
+        "target_class_multiplier": "1",
+        "outgoing_bonus": "-1.5",
+        "incoming_bonus": "-0.2",
+        "reductions": [],
+        "critical": false,
+        "can_critical": false,
+        "critical_multiplier": "2",
+        "immune": false,
+        "inverse_armor": false,
+        "armor_constant": "300"
+      },
+      "expected": "0.000"
+    }
+  ],
+  "hits": [
+    {
+      "name": "multi_shield_absorb_and_break",
+      "amount": "300.1255",
+      "hp": "1000",
+      "shields": [
+        {
+          "shield_id": "s_all_early",
+          "remaining": "200",
+          "school": "all",
+          "expires_ms": 2000
+        },
+        {
+          "shield_id": "s_phys_late",
+          "remaining": "150",
+          "school": "physical",
+          "expires_ms": 5000
+        },
+        {
+          "shield_id": "s_phys_early",
+          "remaining": "100",
+          "school": "physical",
+          "expires_ms": 3000
+        },
+        {
+          "shield_id": "s_energy",
+          "remaining": "300",
+          "school": "energy",
+          "expires_ms": 4000
+        },
+        {
+          "shield_id": "s_expired",
+          "remaining": "500",
+          "school": "physical",
+          "expires_ms": 1000
+        }
+      ],
+      "school": "physical",
+      "now_ms": 1500,
+      "hp_floor": "0",
+      "expected": {
+        "potential_damage": "300.126",
+        "shield_absorbed": "300.126",
+        "hp_loss": "0.000",
+        "hp_after": "1000.000",
+        "overkill": "0.000",
+        "killed": false,
+        "shields": [
+          {
+            "shield_id": "s_all_early",
+            "remaining": "149.874",
+            "school": "all",
+            "expires_ms": 2000
+          },
+          {
+            "shield_id": "s_energy",
+            "remaining": "300.000",
+            "school": "energy",
+            "expires_ms": 4000
+          }
+        ],
+        "broken_shield_ids": [
+          "s_phys_early",
+          "s_phys_late"
+        ]
+      }
+    },
+    {
+      "name": "true_ignores_all_and_kills",
+      "amount": "500",
+      "hp": "350",
+      "shields": [
+        {
+          "shield_id": "s_all_early",
+          "remaining": "200",
+          "school": "all",
+          "expires_ms": 2000
+        },
+        {
+          "shield_id": "s_phys_late",
+          "remaining": "150",
+          "school": "physical",
+          "expires_ms": 5000
+        },
+        {
+          "shield_id": "s_phys_early",
+          "remaining": "100",
+          "school": "physical",
+          "expires_ms": 3000
+        },
+        {
+          "shield_id": "s_energy",
+          "remaining": "300",
+          "school": "energy",
+          "expires_ms": 4000
+        },
+        {
+          "shield_id": "s_expired",
+          "remaining": "500",
+          "school": "physical",
+          "expires_ms": 1000
+        }
+      ],
+      "school": "true",
+      "now_ms": 1500,
+      "hp_floor": "0",
+      "expected": {
+        "potential_damage": "500.000",
+        "shield_absorbed": "200.000",
+        "hp_loss": "300.000",
+        "hp_after": "50.000",
+        "overkill": "0.000",
+        "killed": false,
+        "shields": [
+          {
+            "shield_id": "s_phys_late",
+            "remaining": "150.000",
+            "school": "physical",
+            "expires_ms": 5000
+          },
+          {
+            "shield_id": "s_phys_early",
+            "remaining": "100.000",
+            "school": "physical",
+            "expires_ms": 3000
+          },
+          {
+            "shield_id": "s_energy",
+            "remaining": "300.000",
+            "school": "energy",
+            "expires_ms": 4000
+          }
+        ],
+        "broken_shield_ids": [
+          "s_all_early"
+        ]
+      }
+    },
+    {
+      "name": "hp_floor_prevents_lethal",
+      "amount": "900",
+      "hp": "500",
+      "shields": [
+        {
+          "shield_id": "s_all_early",
+          "remaining": "200",
+          "school": "all",
+          "expires_ms": 2000
+        },
+        {
+          "shield_id": "s_phys_late",
+          "remaining": "150",
+          "school": "physical",
+          "expires_ms": 5000
+        }
+      ],
+      "school": "energy",
+      "now_ms": 1000,
+      "hp_floor": "1",
+      "expected": {
+        "potential_damage": "900.000",
+        "shield_absorbed": "200.000",
+        "hp_loss": "499.000",
+        "hp_after": "1.000",
+        "overkill": "201.000",
+        "killed": false,
+        "shields": [
+          {
+            "shield_id": "s_phys_late",
+            "remaining": "150.000",
+            "school": "physical",
+            "expires_ms": 5000
+          }
+        ],
+        "broken_shield_ids": [
+          "s_all_early"
+        ]
+      }
+    },
+    {
+      "name": "dead_target_no_change",
+      "amount": "500",
+      "hp": "0",
+      "shields": [
+        {
+          "shield_id": "s_all_early",
+          "remaining": "200",
+          "school": "all",
+          "expires_ms": 2000
+        },
+        {
+          "shield_id": "s_phys_late",
+          "remaining": "150",
+          "school": "physical",
+          "expires_ms": 5000
+        },
+        {
+          "shield_id": "s_phys_early",
+          "remaining": "100",
+          "school": "physical",
+          "expires_ms": 3000
+        },
+        {
+          "shield_id": "s_energy",
+          "remaining": "300",
+          "school": "energy",
+          "expires_ms": 4000
+        },
+        {
+          "shield_id": "s_expired",
+          "remaining": "500",
+          "school": "physical",
+          "expires_ms": 1000
+        }
+      ],
+      "school": "physical",
+      "now_ms": 1000,
+      "hp_floor": "0",
+      "expected": {
+        "potential_damage": "500.000",
+        "shield_absorbed": "0.000",
+        "hp_loss": "0.000",
+        "hp_after": "0.000",
+        "overkill": "0.000",
+        "killed": false,
+        "shields": [
+          {
+            "shield_id": "s_all_early",
+            "remaining": "200.000",
+            "school": "all",
+            "expires_ms": 2000
+          },
+          {
+            "shield_id": "s_phys_late",
+            "remaining": "150.000",
+            "school": "physical",
+            "expires_ms": 5000
+          },
+          {
+            "shield_id": "s_phys_early",
+            "remaining": "100.000",
+            "school": "physical",
+            "expires_ms": 3000
+          },
+          {
+            "shield_id": "s_energy",
+            "remaining": "300.000",
+            "school": "energy",
+            "expires_ms": 4000
+          }
+        ],
+        "broken_shield_ids": []
+      }
+    }
+  ],
+  "heals": [
+    {
+      "name": "normal_clamp",
+      "raw": "500",
+      "hp": "800",
+      "max_hp": "1000",
+      "outgoing_bonus": "0.2",
+      "incoming_bonus": "0.1",
+      "wound_reductions": [
+        "0.25"
+      ],
+      "expected": {
+        "potential_heal": "495.000",
+        "effective_heal": "200.000",
+        "hp_after": "1000.000",
+        "overheal": "295.000"
+      }
+    },
+    {
+      "name": "dead_no_heal",
+      "raw": "500",
+      "hp": "0",
+      "max_hp": "1000",
+      "outgoing_bonus": "0",
+      "incoming_bonus": "0",
+      "wound_reductions": [],
+      "expected": {
+        "potential_heal": "500.000",
+        "effective_heal": "0.000",
+        "hp_after": "0.000",
+        "overheal": "500.000"
+      }
+    }
+  ],
+  "splits": [
+    {
+      "total": "10.005",
+      "count": 4,
+      "expected": [
+        "2.502",
+        "2.501",
+        "2.501",
+        "2.501"
+      ]
+    },
+    {
+      "total": "100",
+      "count": 3,
+      "expected": [
+        "33.334",
+        "33.333",
+        "33.333"
+      ]
+    }
+  ],
+  "cooldowns": [
+    {
+      "base_ms": 8000,
+      "cdr_add": [
+        "0.15",
+        "0.20"
+      ],
+      "expected": 5200
+    },
+    {
+      "base_ms": 7501,
+      "cdr_add": [
+        "0.60"
+      ],
+      "expected": 3751
+    },
+    {
+      "base_ms": 0,
+      "cdr_add": [
+        "0.30"
+      ],
+      "expected": 0
+    }
+  ],
+  "fire_intervals": [
+    {
+      "base_ms": 1000,
+      "speed_bonus_add": [
+        "0.50"
+      ],
+      "expected": 667
+    },
+    {
+      "base_ms": 1000,
+      "speed_bonus_add": [
+        "5.0"
+      ],
+      "expected": 334
+    },
+    {
+      "base_ms": 500,
+      "speed_bonus_add": [
+        "-0.9"
+      ],
+      "expected": 2000
+    }
+  ],
+  "cd_reduces": [
+    {
+      "remaining_ms": 4000,
+      "ratio": "0.333",
+      "basis": "remaining",
+      "base_ms": null,
+      "expected": 2668
+    },
+    {
+      "remaining_ms": 4000,
+      "ratio": "0.25",
+      "basis": "base",
+      "base_ms": 8000,
+      "expected": 2000
+    },
+    {
+      "remaining_ms": 1500,
+      "ratio": "0.9",
+      "basis": "base",
+      "base_ms": 8000,
+      "expected": 0
+    }
+  ],
+  "max_changes": [
+    {
+      "hp": 500,
+      "old_max": 1000,
+      "new_max": 1200,
+      "expected": "600.000"
+    },
+    {
+      "hp": "333.333",
+      "old_max": 1000,
+      "new_max": 700,
+      "expected": "233.333"
+    }
+  ],
+  "swaps": [
+    {
+      "hp_a": "250",
+      "max_a": "1000",
+      "hp_b": "1500",
+      "max_b": "2000",
+      "expected": [
+        "750.000",
+        "500.000"
+      ]
+    }
+  ],
+  "skins": {
+    "active_types": [
+      1,
+      4,
+      11,
+      12
+    ],
+    "flat_pre": {
+      "1": "50"
+    },
+    "percent_add": {
+      "12": "0.05"
+    },
+    "born_buff_ids": [
+      "9001"
+    ]
+  }
+}

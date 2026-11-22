@@ -113,5 +113,6 @@ Số tank playable (**91**) đếm từ `registry.py` (`93` file `*_actions.py` 
 - Repo **chưa có test nào** → M0 dựng harness từ đầu; đã hoàn thành toàn bộ M0 (`01`–`05` done).
 - libm lệch 1 ULP giữa CPython và Go có thể đổi tọa độ sau `round()`.
 - `Arena.ShiftAll` dễ sót deadline nếu tank lưu thời gian ngoài heap (xem §5).
-- M1 (`06`–`11` done): hoàn thành toàn bộ nền Go (skeleton, gamedata XML/static loader, PostgreSQL `pgx/v5` + `sqlc` + `goose` + `testcontainers`, Argon2id auth + minimal Register UI, WS `/html5/ws` + Sixcube protocol + 4MB byte-bounded `ClientSession` + push-invalidate, và Lobby/Garage/Settings E2E). Sẵn sàng bước vào M2 (combat core + 10 tank mẫu).
+- M1 (`06`–`11` done): hoàn thành toàn bộ nền Go (skeleton, gamedata XML/static loader, PostgreSQL `pgx/v5` + `sqlc` + `goose` + `testcontainers`, Argon2id auth + minimal Register UI, WS `/html5/ws` + Sixcube protocol + 4MB byte-bounded `ClientSession` + push-invalidate, và Lobby/Garage/Settings E2E).
+- M2 (`12a` done; `12b`–`12d` ready-for-agent): đã tách epic `12` thành `12a`–`12d`; đã hoàn thành `12a` (91 tank registry generator, `combatmath` bit-exact, `geometry` 0-alloc spatial index/BattleMap, `arena.Deadline` + reflection guard).
 - Bỏ checkpoint = server sập thì trận hủy (chưa trừ DB nên tự động hoàn stamina/vé, không tính thua) — thay đổi hành vi có chủ đích.
