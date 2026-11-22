@@ -8,10 +8,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/bots"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/gamedata"
@@ -69,6 +71,8 @@ type SoloMatchRequest struct {
 	TickInterval    time.Duration
 	PlayerBehavior  arena.TankBehavior
 	BotBehavior     arena.TankBehavior
+	EnableBotAI     bool
+	BotPolicy       string
 	SkipDBCommit    bool
 }
 
@@ -311,7 +315,24 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	})
 	ar.AddActor(player, nowMS)
 	ar.AddActor(bot, nowMS)
-	managed.pk = modes.NewPKState(ar, nowMS)
+	pk := modes.NewPKState(ar, nowMS)
+	managed.pk = pk
+	ar.SetHPHook(func(a *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, src *arena.TankActor, ts int64) {
+		creditID, creditGen := target.ID, target.Generation
+		if src != nil {
+			creditID, creditGen = src.ID, src.Generation
+		}
+		pk.RecordHP(a, target, beforeHP, creditID, creditGen, ts)
+	})
+	ar.SetDeathHook(func(a *arena.Arena, victim, killer *arena.TankActor, ts int64) {
+		for _, p := range pk.OnDeath(a, victim, killer, 0, false, ts) {
+			a.EmitPacket(p)
+		}
+	})
+	if req.EnableBotAI {
+		ctrl := bots.NewController(ar, req.BotPolicy, nil)
+		ar.SetTickHook(ctrl.Tick)
+	}
 
 	handle.Arena = ar
 	m.matches[req.MatchID] = managed

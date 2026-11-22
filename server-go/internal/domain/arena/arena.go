@@ -39,6 +39,27 @@ const (
 	defaultMaxDurationMS  = 5 * 60 * 1000
 )
 
+// Directions8 lists the 8 compass directions matching server/domain/bots/bot_ai.py DIRECTIONS.
+var Directions8 = [8]geometry.IntPoint{
+	{X: -1, Y: -1},
+	{X: 0, Y: -1},
+	{X: 1, Y: -1},
+	{X: 1, Y: 0},
+	{X: 1, Y: 1},
+	{X: 0, Y: 1},
+	{X: -1, Y: 1},
+	{X: -1, Y: 0},
+}
+
+// HazardObject tracks an active ground hazard / trap / warning zone for Bot AI evasion.
+type HazardObject struct {
+	ID         uint32
+	TemplateID int
+	Pos        geometry.IntPoint
+	Camp       int
+	Radius     float64
+}
+
 // InputCommand delivers a client battle packet to an Arena's single-goroutine loop.
 type InputCommand struct {
 	ActorID int
@@ -175,6 +196,9 @@ type ArenaConfig struct {
 	OnPackets     func(sceneID uint32, pkts []Packet)
 	OnFinish      func(result MatchResult)
 	OnPanic       func(matchID string, recovered any, stack []byte)
+	OnTick        func(a *Arena, nowMS int64)
+	OnActorHP     func(a *Arena, target *TankActor, beforeHP *apd.Decimal, src *TankActor, nowMS int64)
+	OnActorDeath  func(a *Arena, victim, killer *TankActor, nowMS int64)
 }
 
 // Arena runs a deterministic single-goroutine combat simulation room.
@@ -200,6 +224,7 @@ type Arena struct {
 	actors            *pycompat.OrderedMap[int, *TankActor]
 	activeProjectiles *pycompat.OrderedMap[uint32, *FlightProjectile]
 	objects           *pycompat.OrderedMap[uint32, geometry.Rect]
+	hazards           *pycompat.OrderedMap[uint32, HazardObject]
 	matchEndDeadline  Deadline
 
 	scene   SceneUpdate
@@ -213,9 +238,12 @@ type Arena struct {
 	pausedFlag atomic.Bool
 	resultMu   sync.RWMutex
 	result     *MatchResult
-	onPackets  func(sceneID uint32, pkts []Packet)
-	onFinish   func(result MatchResult)
-	onPanic    func(matchID string, recovered any, stack []byte)
+	onPackets    func(sceneID uint32, pkts []Packet)
+	onFinish     func(result MatchResult)
+	onPanic      func(matchID string, recovered any, stack []byte)
+	onTick       func(a *Arena, nowMS int64)
+	onActorHP    func(a *Arena, target *TankActor, beforeHP *apd.Decimal, src *TankActor, nowMS int64)
+	onActorDeath func(a *Arena, victim, killer *TankActor, nowMS int64)
 
 	tickInterval time.Duration
 	inputCh      chan InputCommand
@@ -267,9 +295,13 @@ func NewArena(cfg ArenaConfig) (*Arena, error) {
 		actors:            pycompat.NewOrderedMap[int, *TankActor](16),
 		activeProjectiles: pycompat.NewOrderedMap[uint32, *FlightProjectile](32),
 		objects:           pycompat.NewOrderedMap[uint32, geometry.Rect](16),
+		hazards:           pycompat.NewOrderedMap[uint32, HazardObject](8),
 		onPackets:         cfg.OnPackets,
 		onFinish:          cfg.OnFinish,
 		onPanic:           cfg.OnPanic,
+		onTick:            cfg.OnTick,
+		onActorHP:         cfg.OnActorHP,
+		onActorDeath:      cfg.OnActorDeath,
 		tickInterval:      cfg.TickInterval,
 		inputCh:           make(chan InputCommand, cfg.InputBuffer),
 		controlCh:         make(chan func(*Arena), 32),
@@ -598,6 +630,41 @@ func (a *Arena) UnregisterProjectile(id uint32) {
 	a.activeProjectiles.Delete(id)
 }
 
+// ActiveProjectiles returns all in-flight projectiles in deterministic order.
+func (a *Arena) ActiveProjectiles() []*FlightProjectile {
+	return a.activeProjectiles.Values()
+}
+
+// RegisterHazard records an active ground hazard or warning zone for Bot AI evasion.
+func (a *Arena) RegisterHazard(h HazardObject) {
+	a.hazards.Set(h.ID, h)
+}
+
+// RemoveHazard deletes a hazard from active Bot AI tracking.
+func (a *Arena) RemoveHazard(id uint32) {
+	a.hazards.Delete(id)
+}
+
+// ActiveHazards returns active hazards in deterministic insertion order.
+func (a *Arena) ActiveHazards() []HazardObject {
+	return a.hazards.Values()
+}
+
+// SetTickHook installs an external per-tick callback (e.g. Bot AI controller).
+func (a *Arena) SetTickHook(fn func(a *Arena, nowMS int64)) {
+	a.onTick = fn
+}
+
+// SetHPHook installs an external callback invoked after each CommitHP transition.
+func (a *Arena) SetHPHook(fn func(a *Arena, target *TankActor, beforeHP *apd.Decimal, src *TankActor, nowMS int64)) {
+	a.onActorHP = fn
+}
+
+// SetDeathHook installs an external callback invoked on each actor death before match evaluation.
+func (a *Arena) SetDeathHook(fn func(a *Arena, victim, killer *TankActor, nowMS int64)) {
+	a.onActorDeath = fn
+}
+
 // HandleInput processes one client command synchronously at nowMS and returns emitted packets.
 func (a *Arena) HandleInput(actorID int, msgID uint16, payload []byte, nowMS int64) []Packet {
 	pkts := a.Step(nowMS)
@@ -636,6 +703,9 @@ func (a *Arena) Step(nowMS int64) []Packet {
 				}
 				actor.Update(a, nowMS)
 			}
+		}
+		if a.onTick != nil && !a.finished {
+			a.onTick(a, nowMS)
 		}
 		a.evaluateMatchEnd(nowMS)
 	}

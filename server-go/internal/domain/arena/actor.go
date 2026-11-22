@@ -1190,6 +1190,9 @@ func (t *TankActor) CommitHP(a *Arena, nextHP *apd.Decimal, src *TankActor, crit
 		Value: int32(afterCeil),
 	})
 	t.Behavior.CommitHP(a, t, before, qNext, src, nowMS)
+	if a.onActorHP != nil {
+		a.onActorHP(a, t, before, src, nowMS)
+	}
 
 	if before.Sign() > 0 && qNext.IsZero() {
 		t.handleDeath(a, src, nowMS)
@@ -1218,6 +1221,9 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 		if actor.ID != t.ID {
 			actor.Behavior.OnTargetDeath(a, actor, t, nowMS)
 		}
+	}
+	if a.onActorDeath != nil {
+		a.onActorDeath(a, t, killer, nowMS)
 	}
 	a.evaluateMatchEnd(nowMS)
 	if !a.finished && t.RespawnDelayMS > 0 && !t.IsSummon {

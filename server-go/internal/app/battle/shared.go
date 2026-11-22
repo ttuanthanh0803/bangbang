@@ -8,7 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
+
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/bots"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/ranked"
@@ -55,6 +58,8 @@ type SharedBattleRequest struct {
 	TickInterval  time.Duration
 	Humans        []SharedHumanSpec
 	Bots          []SharedBotSpec
+	EnableBotAI   bool
+	BotAICamps    map[int]string
 	SkipDBCommit  bool
 }
 
@@ -337,6 +342,22 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 	}
 	sh.Arena = ar
 	sh.PK = modes.NewPKState(ar, nowMS)
+	ar.SetHPHook(func(a *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, src *arena.TankActor, ts int64) {
+		creditID, creditGen := target.ID, target.Generation
+		if src != nil {
+			creditID, creditGen = src.ID, src.Generation
+		}
+		sh.PK.RecordHP(a, target, beforeHP, creditID, creditGen, ts)
+	})
+	ar.SetDeathHook(func(a *arena.Arena, victim, killer *arena.TankActor, ts int64) {
+		for _, p := range sh.PK.OnDeath(a, victim, killer, 0, false, ts) {
+			a.EmitPacket(p)
+		}
+	})
+	if req.EnableBotAI && len(req.Bots) > 0 {
+		ctrl := bots.NewController(ar, bots.PolicyLegacy, req.BotAICamps)
+		ar.SetTickHook(ctrl.Tick)
+	}
 
 	m.sharedMatches[req.MatchUUID] = sh
 	for _, h := range req.Humans {

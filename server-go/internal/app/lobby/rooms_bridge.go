@@ -544,16 +544,25 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 				TankStrength:   b.TankStrength,
 			})
 		}
+		botAICamps := map[int]string{}
+		if pol, ok := res.Room.View.BotAICamps["1"]; ok {
+			botAICamps[1] = pol
+		}
+		if pol, ok := res.Room.View.BotAICamps["2"]; ok {
+			botAICamps[2] = pol
+		}
 		sh, err := s.battleMgr.StartSharedMatch(context.Background(), battle.SharedBattleRequest{
-			MatchUUID: res.MatchUUID,
-			RoomID:    res.RoomID,
-			SceneID:   res.SceneID,
-			MapID:     res.Room.View.MapID,
-			RoomType:  uint8(res.Room.View.RoomType),
-			Mode:      "pk_robo",
-			Ranked:    res.Ranked,
-			Humans:    humans,
-			Bots:      botSpecs,
+			MatchUUID:   res.MatchUUID,
+			RoomID:      res.RoomID,
+			SceneID:     res.SceneID,
+			MapID:       res.Room.View.MapID,
+			RoomType:    uint8(res.Room.View.RoomType),
+			Mode:        "pk_robo",
+			Ranked:      res.Ranked,
+			Humans:      humans,
+			Bots:        botSpecs,
+			EnableBotAI: true,
+			BotAICamps:  botAICamps,
 		})
 		if err != nil {
 			s.logger.Error("start shared match on barrier open failed", slog.Any("room_id", roomID), slog.Any("err", err))

@@ -220,3 +220,66 @@ func TestBothPlayersDisconnectOver120sAbandonsWithoutPenalty(t *testing.T) {
 		t.Fatalf("abandoned match must not alter ELO or played count: %+v", briefA)
 	}
 }
+
+func TestSharedMatch4v4BotAIRace(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalog(t)
+	clk := clock.NewReal()
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var frameCount int
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(pid int64, sceneID uint32, frames [][]byte) {
+			mu.Lock()
+			frameCount += len(frames)
+			mu.Unlock()
+		},
+	})
+	defer mgr.Close()
+
+	sh, err := mgr.StartSharedMatch(ctx, battle.SharedBattleRequest{
+		MatchUUID:    "shared-4v4-bot-race",
+		RoomID:       345678,
+		SceneID:      345678,
+		MapID:        19,
+		RoomType:     2,
+		Mode:         "pk_robo",
+		TickInterval: 10 * time.Millisecond,
+		EnableBotAI:  true,
+		BotAICamps: map[int]string{
+			1: "legacy",
+			2: "elite_v1",
+		},
+		SkipDBCommit: true,
+		Humans: []battle.SharedHumanSpec{
+			{ProfileID: 9001, AcctID: 9001, ActorID: 1, Name: "Human1", Camp: 1, TankID: 10000001, TankLevel: 5},
+		},
+		Bots: []battle.SharedBotSpec{
+			{OwnerProfileID: 9001, AcctID: 9101, ActorID: 2, Name: "BotC1_A", Camp: 1, TankID: 10000019, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9102, ActorID: 3, Name: "BotC1_B", Camp: 1, TankID: 10000056, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9103, ActorID: 4, Name: "BotC1_C", Camp: 1, TankID: 10000054, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9201, ActorID: 5, Name: "BotC2_A", Camp: 2, TankID: 10000055, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9202, ActorID: 6, Name: "BotC2_B", Camp: 2, TankID: 10000052, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9203, ActorID: 7, Name: "BotC2_C", Camp: 2, TankID: 10000079, TankLevel: 5},
+			{OwnerProfileID: 9001, AcctID: 9204, ActorID: 8, Name: "BotC2_D", Camp: 2, TankID: 10000048, TankLevel: 5},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSharedMatch: %v", err)
+	}
+
+	// Let 4v4 real-time Arena goroutine + Bot AI run briefly under -race.
+	time.Sleep(350 * time.Millisecond)
+	sh.Arena.ForceFinish(1, false)
+	<-sh.Done()
+
+	mu.Lock()
+	gotFrames := frameCount
+	mu.Unlock()
+	if gotFrames == 0 {
+		t.Fatal("expected emitted frames from concurrent 4v4 Bot AI match")
+	}
+}
