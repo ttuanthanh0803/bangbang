@@ -8,11 +8,12 @@ The shared plan lives in ``pk['elite_teams']`` so a checkpoint freezes the same
 orders and reports as the battle.  ``elite_plan_at`` and ``elite_order_until``
 are absolute clocks; they are explicitly rebased by battle_persistence.
 """
+
 from __future__ import annotations
 
-from battle_participants import human, private
 import math
 
+from battle_participants import human
 
 VERSION = 4
 PLAN_MS = 600
@@ -27,21 +28,87 @@ MAPS = PK_MAPS | FLAG_MAPS | BASE_MAPS | DEATH_MAPS | {70}
 
 # Roles are decision hints, not stat modifiers.  A tank's native kit still
 # chooses its real range, movement, recasts, resources and support abilities.
-_SUPPORT = frozenset((10000002, 10000029, 10000031, 10000037, 10000054,
-                     10000061, 10000065, 10000073, 10000080, 10000085,
-                     10000107, 10000113))
-_FRONTLINE = frozenset((10000003, 10000034, 10000036, 10000039, 10000040,
-                       10000043, 10000046, 10000051, 10000056, 10000066,
-                       10000067, 10000075, 10000082, 10000094, 10000097,
-                       10000103, 10000109))
-_ARTILLERY = frozenset((10000001, 10000033, 10000041, 10000050, 10000052,
-                       10000058, 10000060, 10000063, 10000069, 10000084,
-                       10000088, 10000089, 10000101, 10000106, 10000112))
-_SKIRMISHER = frozenset((10000008, 10000030, 10000035, 10000044, 10000047,
-                        10000048, 10000055, 10000070, 10000076, 10000077,
-                        10000078, 10000081, 10000087, 10000093, 10000096,
-                        10000099, 10000100, 10000104, 10000108, 10000114,
-                        10000115))
+_SUPPORT = frozenset(
+    (
+        10000002,
+        10000029,
+        10000031,
+        10000037,
+        10000054,
+        10000061,
+        10000065,
+        10000073,
+        10000080,
+        10000085,
+        10000107,
+        10000113,
+    )
+)
+_FRONTLINE = frozenset(
+    (
+        10000003,
+        10000034,
+        10000036,
+        10000039,
+        10000040,
+        10000043,
+        10000046,
+        10000051,
+        10000056,
+        10000066,
+        10000067,
+        10000075,
+        10000082,
+        10000094,
+        10000097,
+        10000103,
+        10000109,
+    )
+)
+_ARTILLERY = frozenset(
+    (
+        10000001,
+        10000033,
+        10000041,
+        10000050,
+        10000052,
+        10000058,
+        10000060,
+        10000063,
+        10000069,
+        10000084,
+        10000088,
+        10000089,
+        10000101,
+        10000106,
+        10000112,
+    )
+)
+_SKIRMISHER = frozenset(
+    (
+        10000008,
+        10000030,
+        10000035,
+        10000044,
+        10000047,
+        10000048,
+        10000055,
+        10000070,
+        10000076,
+        10000077,
+        10000078,
+        10000081,
+        10000087,
+        10000093,
+        10000096,
+        10000099,
+        10000100,
+        10000104,
+        10000108,
+        10000114,
+        10000115,
+    )
+)
 
 
 def role_for(actor):
@@ -58,27 +125,40 @@ def role_for(actor):
 
 
 def _ratio(actor):
-    return float(actor.hp / actor.max_hp) if actor.max_hp else 0.
+    return float(actor.hp / actor.max_hp) if actor.max_hp else 0.0
 
 
 def _eligible(actor, now):
     # The same native exclusions as flag/cart contribution, not a new rule.
-    return (actor.alive and not actor.info.get('npc_template')
-            and not actor.is_untargetable() and not actor.in_stasis()
-            and 26 not in actor.buff_types(now))
+    return (
+        actor.alive
+        and not actor.info.get('npc_template')
+        and not actor.is_untargetable()
+        and not actor.in_stasis()
+        and 26 not in actor.buff_types(now)
+    )
 
 
 def _members(arena, camp, now):
     from bot_policy import policy_for
+
     members = []
     for actor in arena.actors.values():
         if actor.camp != camp or not actor.alive or actor.info.get('npc_template'):
             continue
-        members.append(dict(actor=actor, id=actor.id, generation=actor.generation,
-                            pos=actor.position_at(now), hp=_ratio(actor),
-                            role=role_for(actor), eligible=_eligible(actor, now),
-                            recovering=bool(arena.bot_brains.get(actor.id, {}).get('repair_goal')),
-                            controlled=not human(actor) and policy_for(arena, actor) == 'elite_v1'))
+        members.append(
+            dict(
+                actor=actor,
+                id=actor.id,
+                generation=actor.generation,
+                pos=actor.position_at(now),
+                hp=_ratio(actor),
+                role=role_for(actor),
+                eligible=_eligible(actor, now),
+                recovering=bool(arena.bot_brains.get(actor.id, {}).get('repair_goal')),
+                controlled=not human(actor) and policy_for(arena, actor) == 'elite_v1',
+            )
+        )
     return sorted(members, key=lambda m: m['id'])
 
 
@@ -97,10 +177,25 @@ def _reports(arena, members, previous, now):
     reports = {}
     sources = [previous.get('contacts', ())]
     sources += [arena.bot_brains.get(m['id'], {}).get('observations', ()) for m in members]
-    fields = ('id', 'generation', 'pos', 'velocity', 'hp', 'observed_at', 'robo',
-              'objective', 'barrier', 'structure', 'bomb_cart', 'turret_rect',
-              'elite_guarded', 'elite_shield', 'elite_control_ms', 'elite_range',
-              'elite_tank_id')
+    fields = (
+        'id',
+        'generation',
+        'pos',
+        'velocity',
+        'hp',
+        'observed_at',
+        'robo',
+        'objective',
+        'barrier',
+        'structure',
+        'bomb_cart',
+        'turret_rect',
+        'elite_guarded',
+        'elite_shield',
+        'elite_control_ms',
+        'elite_range',
+        'elite_tank_id',
+    )
     for observations in sources:
         for observation in observations:
             if not _mature(observation, now):
@@ -116,18 +211,20 @@ def _reports(arena, members, previous, now):
 
 def _unit(start, end):
     dx, dy = end[0] - start[0], end[1] - start[1]
-    length = max(1., math.hypot(dx, dy))
+    length = max(1.0, math.hypot(dx, dy))
     return dx / length, dy / length
 
 
-def _offset(center, facing, forward=0., lateral=0.):
+def _offset(center, facing, forward=0.0, lateral=0.0):
     dx, dy = facing
     return center[0] + dx * forward - dy * lateral, center[1] + dy * forward + dx * lateral
 
 
 def _centroid(members):
-    return (sum(m['pos'][0] for m in members) / len(members),
-            sum(m['pos'][1] for m in members) / len(members))
+    return (
+        sum(m['pos'][0] for m in members) / len(members),
+        sum(m['pos'][1] for m in members) / len(members),
+    )
 
 
 def _formation_core(members):
@@ -137,21 +234,27 @@ def _formation_core(members):
     every living teammate is available for a five-body fight at the centroid.
     """
     ready = [m for m in members if not m.get('recovering')] or list(members)
-    anchor = min(ready, key=lambda m: (
-        -sum(.4+.6*n['hp'] for n in ready if math.dist(m['pos'],n['pos']) <= 480),
-        m['role'] != 'frontline', -m['hp'], m['id']))
+    anchor = min(
+        ready,
+        key=lambda m: (
+            -sum(0.4 + 0.6 * n['hp'] for n in ready if math.dist(m['pos'], n['pos']) <= 480),
+            m['role'] != 'frontline',
+            -m['hp'],
+            m['id'],
+        ),
+    )
     return [m for m in ready if math.dist(m['pos'], anchor['pos']) <= 480]
 
 
 def _navigation(arena):
     if not hasattr(arena, 'navigation'):
         from bot_ai import Navigation
+
         arena.navigation = Navigation(arena.geometry)
     return arena.navigation
 
 
-def _goal(arena, member, wanted, reserved, *, center=None, radius=None,
-          strict_spacing=False):
+def _goal(arena, member, wanted, reserved, *, center=None, radius=None, strict_spacing=False):
     """Prefer reachable legal offsets, but retain a blocked objective's intent.
 
     If a destructible wall separates the objective, returning the nearest
@@ -168,13 +271,20 @@ def _goal(arena, member, wanted, reserved, *, center=None, radius=None,
     if center is not None and radius is not None:
         base = tuple(round((v - 12) / 24) * 24 + 12 for v in center)
         steps = min(12, math.ceil(radius / 24) + 1)
-    cells = [(base[0] + dx * 24, base[1] + dy * 24)
-             for dx in range(-steps, steps + 1) for dy in range(-steps, steps + 1)]
+    cells = [
+        (base[0] + dx * 24, base[1] + dy * 24)
+        for dx in range(-steps, steps + 1)
+        for dy in range(-steps, steps + 1)
+    ]
     if center is not None and radius is not None:
         cells = [p for p in cells if math.dist(p, center) <= radius]
+
     def cost(point):
-        return (math.dist(point, wanted)
-                + sum(max(0., 64 - math.dist(point, q)) * 8 for q in reserved), point)
+        return (
+            math.dist(point, wanted)
+            + sum(max(0.0, 64 - math.dist(point, q)) * 8 for q in reserved),
+            point,
+        )
 
     def choose(candidates):
         first_legal = None
@@ -195,8 +305,9 @@ def _goal(arena, member, wanted, reserved, *, center=None, radius=None,
     if center is None or radius is None:
         # Broad solid blocks (notably map 4 ice) can cover all 49 local cells.
         # Never send the original illegal point back as a formation goal.
-        wide = ((base[0] + dx*24, base[1] + dy*24)
-                for dx in range(-12, 13) for dy in range(-12, 13))
+        wide = (
+            (base[0] + dx * 24, base[1] + dy * 24) for dx in range(-12, 13) for dy in range(-12, 13)
+        )
         goal = choose(wide)
         if goal is not None:
             return goal
@@ -208,19 +319,48 @@ def _goal(arena, member, wanted, reserved, *, center=None, radius=None,
     return member['pos'] if nav.clear(member['pos'], member['pos']) else None
 
 
-def _order(arena, result, member, task, wanted, group, *, stance='engage',
-           radius=600., center=None, hold_radius=None, rationale='',
-           avoid=(), strict_spacing=False, **extra):
+def _order(
+    arena,
+    result,
+    member,
+    task,
+    wanted,
+    group,
+    *,
+    stance='engage',
+    radius=600.0,
+    center=None,
+    hold_radius=None,
+    rationale='',
+    avoid=(),
+    strict_spacing=False,
+    **extra,
+):
     reserved = list(avoid) + [o['goal'] for o in result.values() if o['group'] == group]
-    goal = _goal(arena, member, wanted, reserved, center=center,
-                 radius=(hold_radius - 8 if hold_radius is not None else None),
-                 strict_spacing=strict_spacing)
+    goal = _goal(
+        arena,
+        member,
+        wanted,
+        reserved,
+        center=center,
+        radius=(hold_radius - 8 if hold_radius is not None else None),
+        strict_spacing=strict_spacing,
+    )
     if goal is None:
         return False
-    result[member['id']] = dict(task=task, goal=goal, role=member['role'],
-                                focus=None, focus_generation=None, observed_at=0,
-                                stance=stance, group=group, target_radius=radius,
-                                rationale=rationale, **extra)
+    result[member['id']] = dict(
+        task=task,
+        goal=goal,
+        role=member['role'],
+        focus=None,
+        focus_generation=None,
+        observed_at=0,
+        stance=stance,
+        group=group,
+        target_radius=radius,
+        rationale=rationale,
+        **extra,
+    )
     if center is not None:
         result[member['id']]['objective_center'] = tuple(center)
     if hold_radius is not None:
@@ -231,16 +371,28 @@ def _order(arena, result, member, task, wanted, group, *, stance='engage',
 def _pick(available, count, point, group, previous, now, *, holders=False):
     old_orders = previous.get('orders', {})
     sticky = now < previous.get('elite_order_until', 0)
+
     def cost(member):
         old = old_orders.get(member['id'], {})
-        role = {'frontline': -100, 'fighter': 0, 'skirmisher': 20,
-                'support': 110, 'artillery': 140}[member['role']] if holders else 0
-        health = max(0., .6 - member['hp']) * 550
-        return (math.dist(member['pos'], point) + role + health
-                + (1800 if holders and not member['eligible'] else 0)
-                + (1800 if holders and member.get('recovering') else 0)
-                - (170 if sticky and old.get('group') == group else 0), member['id'])
-    selected = sorted(available, key=cost)[:max(0, count)]
+        role = (
+            {'frontline': -100, 'fighter': 0, 'skirmisher': 20, 'support': 110, 'artillery': 140}[
+                member['role']
+            ]
+            if holders
+            else 0
+        )
+        health = max(0.0, 0.6 - member['hp']) * 550
+        return (
+            math.dist(member['pos'], point)
+            + role
+            + health
+            + (1800 if holders and not member['eligible'] else 0)
+            + (1800 if holders and member.get('recovering') else 0)
+            - (170 if sticky and old.get('group') == group else 0),
+            member['id'],
+        )
+
+    selected = sorted(available, key=cost)[: max(0, count)]
     chosen = {m['id'] for m in selected}
     available[:] = [m for m in available if m['id'] not in chosen]
     return selected
@@ -249,8 +401,11 @@ def _pick(available, count, point, group, previous, now, *, holders=False):
 def _uncontrolled_on(members, point, radius):
     # The human/legacy ally is credited for actual contribution, never ordered
     # to move and never assumed to hold a point merely because they are alive.
-    return [m for m in members if not m['controlled'] and m['eligible']
-            and math.dist(m['pos'], point) <= radius]
+    return [
+        m
+        for m in members
+        if not m['controlled'] and m['eligible'] and math.dist(m['pos'], point) <= radius
+    ]
 
 
 def _tanks(reports):
@@ -277,8 +432,14 @@ def _published_flag_capture(flag):
     A visible ring reveals an objective under capture, not enemy IDs/counts.
     """
     state = flag.get('wire')
-    if (not state or len(state) != 5 or state[0] != flag['index']
-            or state[1] != flag['camp'] or state[2] or not state[3]):
+    if (
+        not state
+        or len(state) != 5
+        or state[0] != flag['index']
+        or state[1] != flag['camp']
+        or state[2]
+        or not state[3]
+    ):
         return 0
     return 1 if state[3] < 0 else 2
 
@@ -294,35 +455,56 @@ def _flag_finish_holder(arena, camp, bots, flags, previous):
     short return, while healing, death and low HP release it immediately.
     """
     from occupy_rules import WIN_SCORE
+
     remaining = WIN_SCORE - arena.pk['scores'][camp]
     if remaining <= 0:
         return None
-    opposing = [flag for flag in flags if flag['camp'] == 3-camp]
+    opposing = [flag for flag in flags if flag['camp'] == 3 - camp]
     enemy_rate = sum(flag.get('score', 10) for flag in opposing)
     if len(flags) == 3 and len(opposing) == 3:
         enemy_rate *= 2  # The native three-point bonus is public ownership.
-    enemy_ticks = (math.ceil((WIN_SCORE-arena.pk['scores'][3-camp])/enemy_rate)
-                   if enemy_rate else float('inf'))
+    enemy_ticks = (
+        math.ceil((WIN_SCORE - arena.pk['scores'][3 - camp]) / enemy_rate)
+        if enemy_rate
+        else float('inf')
+    )
     options = []
     old_orders = previous.get('orders', {})
     for flag in flags:
         score = flag.get('score', 10)
         if flag['camp'] != camp or score <= 0:
             continue
-        ticks = math.ceil(remaining/score)
+        ticks = math.ceil(remaining / score)
         if ticks > 6 or ticks > enemy_ticks:
             continue
         for member in bots:
-            if not member['eligible'] or member.get('recovering') or member['hp'] < .4:
+            if not member['eligible'] or member.get('recovering') or member['hp'] < 0.4:
                 continue
             distance = math.dist(member['pos'], flag['position'])
             old = old_orders.get(member['id'], {})
-            returning = (old.get('flag_finish_guard') and old.get('flag_index') == flag['index']
-                         and old.get('member_generation') == member['generation'] and distance <= 180)
+            returning = (
+                old.get('flag_finish_guard')
+                and old.get('flag_index') == flag['index']
+                and old.get('member_generation') == member['generation']
+                and distance <= 180
+            )
             if distance > 60 and not returning:
                 continue
-            options.append(((ticks, distance > 60, not returning, -member['hp'],
-                             distance, flag['index'], member['id']), flag, member))
+            options.append(
+                (
+                    (
+                        ticks,
+                        distance > 60,
+                        not returning,
+                        -member['hp'],
+                        distance,
+                        flag['index'],
+                        member['id'],
+                    ),
+                    flag,
+                    member,
+                )
+            )
     if not options:
         return None
     _, flag, member = min(options, key=lambda option: option[0])
@@ -339,14 +521,16 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
     groups = {}
     old_orders = previous.get('orders', {})
     by_index = {f['index']: f for f in flags}
-    alerts = {f['index'] for f in flags if f['camp'] == camp
-              and _published_flag_capture(f) == 3-camp}
+    alerts = {
+        f['index'] for f in flags if f['camp'] == camp and _published_flag_capture(f) == 3 - camp
+    }
     responding = set()
     finish = _flag_finish_holder(arena, camp, bots, flags, previous)
     if finish is not None:
         flag, member = finish
         groups[flag['index']] = [member]
         available.remove(member)
+
     # A new observation is a reason to update a fight, not to send an already
     # travelling capturer across the entire map every 600ms.  Each assignment
     # has its own bounded travel/capture lease.  The reused clock field is in
@@ -357,17 +541,31 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         old = old_orders.get(member['id'], {})
         index = old.get('flag_index')
         flag = by_index.get(index)
-        if (flag is None or old.get('member_generation') != member['generation']
-                or member.get('recovering') or not member['eligible']):
+        if (
+            flag is None
+            or old.get('member_generation') != member['generation']
+            or member.get('recovering')
+            or not member['eligible']
+        ):
             return None
         close = [s for s in enemies if math.dist(s['pos'], flag['position']) <= 360]
-        returning = (old.get('flag_backcap') and now < old.get('elite_order_until', 0)
-                     and math.dist(member['pos'], flag['position']) > 60)
+        returning = (
+            old.get('flag_backcap')
+            and now < old.get('elite_order_until', 0)
+            and math.dist(member['pos'], flag['position']) > 60
+        )
         if flag['camp'] == camp and not close and index not in alerts and not returning:
             return None  # Captured empty flags keep scoring without a body.
-        if (len(flags) > 1 and len(close) >= len(bots)
-                and any(f['camp'] != camp and not any(math.dist(s['pos'], f['position']) <= 360
-                        for s in enemies) for f in flags if f is not flag)):
+        if (
+            len(flags) > 1
+            and len(close) >= len(bots)
+            and any(
+                f['camp'] != camp
+                and not any(math.dist(s['pos'], f['position']) <= 360 for s in enemies)
+                for f in flags
+                if f is not flag
+            )
+        ):
             return None
         if now < old.get('elite_order_until', 0):
             return flag
@@ -391,11 +589,20 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
             continue
         size = max(needed, min(3, len(close) + 1))
         nearest = min(math.dist(m['pos'], center) for m in available) if available else 0
-        priority = (flag.get('score', 10) * 16 - nearest * .35
-                    + (180 if flag['camp'] == camp and close else 120 if flag['camp'] not in (0, camp) else 0)
-                    - (650 if len(close) >= len(bots) and len(flags) > 1 else 0))
+        priority = (
+            flag.get('score', 10) * 16
+            - nearest * 0.35
+            + (
+                180
+                if flag['camp'] == camp and close
+                else 120
+                if flag['camp'] not in (0, camp)
+                else 0
+            )
+            - (650 if len(close) >= len(bots) and len(flags) > 1 else 0)
+        )
         # Deny an imminent winning score instead of idly defending a quiet flag.
-        if flag['camp'] not in (0, camp) and arena.pk['scores'][3-camp] >= 900:
+        if flag['camp'] not in (0, camp) and arena.pk['scores'][3 - camp] >= 900:
             priority += 450
         tasks.append((priority, flag['index'], flag, size))
     for _, _, flag, size in sorted(tasks, key=lambda item: (-item[0], item[1])):
@@ -405,23 +612,37 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         # capture exists.  The leftover squad will cover rather than suicide.
         center = flag['position']
         hostile = sum(math.dist(s['pos'], center) <= 300 for s in enemies)
-        other_open = any(f['index'] != flag['index'] and f['camp'] != camp
-                         and not any(math.dist(s['pos'], f['position']) <= 300 for s in enemies)
-                         for f in flags)
+        other_open = any(
+            f['index'] != flag['index']
+            and f['camp'] != camp
+            and not any(math.dist(s['pos'], f['position']) <= 300 for s in enemies)
+            for f in flags
+        )
         if len(available) <= hostile and other_open:
             continue
         group = 'flag:' + str(flag['index'])
-        count = max(0, min(size-len(groups.get(flag['index'], ())), len(available)))
-        groups.setdefault(flag['index'], []).extend(_pick(available, count, center,
-                                      group, previous, now, holders=True))
+        count = max(0, min(size - len(groups.get(flag['index'], ())), len(available)))
+        groups.setdefault(flag['index'], []).extend(
+            _pick(available, count, center, group, previous, now, holders=True)
+        )
     for member in list(available):
         # Reinforce the nearest actionable group; retain a two-point spread
         # when the team already owns multiple safe objectives.
-        flag = min(flags, key=lambda f: (
-            math.dist(member['pos'], f['position'])
-            + len(groups.get(f['index'], ())) * 230
-            + (300 if f['camp'] == camp and not any(math.dist(s['pos'], f['position']) <= 360 for s in enemies) else 0)
-            - f.get('score', 10) * 9, f['index']))
+        flag = min(
+            flags,
+            key=lambda f: (
+                math.dist(member['pos'], f['position'])
+                + len(groups.get(f['index'], ())) * 230
+                + (
+                    300
+                    if f['camp'] == camp
+                    and not any(math.dist(s['pos'], f['position']) <= 360 for s in enemies)
+                    else 0
+                )
+                - f.get('score', 10) * 9,
+                f['index'],
+            ),
+        )
         groups.setdefault(flag['index'], []).append(member)
 
     def capture_need(flag):
@@ -429,7 +650,7 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         close = [s for s in enemies if math.dist(s['pos'], center) <= 480]
         if flag['camp'] == camp and not close and flag['index'] not in alerts:
             if finish is not None and flag['index'] == finish[0]['index']:
-                return max(0, 1-len(_uncontrolled_on(members, center, 60)))
+                return max(0, 1 - len(_uncontrolled_on(members, center, 60)))
             # An already dispatched responder finishes its bounded trip even
             # if a public progress pulse disappears between team replans.
             if any(m['id'] in responding for m in groups.get(flag['index'], ())):
@@ -439,12 +660,20 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         return max(0, min(4, on + 1) - len(_uncontrolled_on(members, center, 60)))
 
     def holder_key(member, flag):
-        guarding = (finish is not None and flag['index'] == finish[0]['index']
-                    and member['id'] == finish[1]['id'])
-        return (not guarding, math.dist(member['pos'], flag['position']) > 60,
-                member['id'] not in responding, member['hp'] < .4,
-                member['role'] not in ('frontline', 'fighter'),
-                math.dist(member['pos'], flag['position']), member['id'])
+        guarding = (
+            finish is not None
+            and flag['index'] == finish[0]['index']
+            and member['id'] == finish[1]['id']
+        )
+        return (
+            not guarding,
+            math.dist(member['pos'], flag['position']) > 60,
+            member['id'] not in responding,
+            member['hp'] < 0.4,
+            member['role'] not in ('frontline', 'fighter'),
+            math.dist(member['pos'], flag['position']),
+            member['id'],
+        )
 
     # Repair travel is owned by the native individual controller. A healing
     # member cannot fill a promised capture slot, even when its old assignment
@@ -462,14 +691,25 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
             for donor in flags:
                 if donor['index'] == flag['index']:
                     continue
-                donor_ready = sorted((m for m in groups.get(donor['index'], [])
-                                      if m['eligible'] and not m.get('recovering')),
-                                     key=lambda m: holder_key(m, donor))
-                spares.extend((m, donor['index']) for m in donor_ready[capture_need(donor):])
+                donor_ready = sorted(
+                    (
+                        m
+                        for m in groups.get(donor['index'], [])
+                        if m['eligible'] and not m.get('recovering')
+                    ),
+                    key=lambda m: holder_key(m, donor),
+                )
+                spares.extend((m, donor['index']) for m in donor_ready[capture_need(donor) :])
             if not spares:
                 break
-            member, donor_index = min(spares, key=lambda item: (
-                math.dist(item[0]['pos'], flag['position']), -item[0]['hp'], item[0]['id']))
+            member, donor_index = min(
+                spares,
+                key=lambda item: (
+                    math.dist(item[0]['pos'], flag['position']),
+                    -item[0]['hp'],
+                    item[0]['id'],
+                ),
+            )
             groups[donor_index].remove(member)
             squad.append(member)
             deficit -= 1
@@ -482,23 +722,44 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         squad = groups.setdefault(index, [])
         if any(m['id'] in responding for m in squad):
             continue
-        options = [(m, index) for m in squad if m['eligible']
-                   and not m.get('recovering') and m['hp'] >= .4]
+        options = [
+            (m, index)
+            for m in squad
+            if m['eligible'] and not m.get('recovering') and m['hp'] >= 0.4
+        ]
         for donor in flags:
             donor_index = donor['index']
-            if (donor_index == index or donor_index in alerts
-                    or (donor['camp'] != camp and arena.pk['scores'][3-camp] >= 900)):
+            if (
+                donor_index == index
+                or donor_index in alerts
+                or (donor['camp'] != camp and arena.pk['scores'][3 - camp] >= 900)
+            ):
                 continue
-            ready = sorted((m for m in groups.get(donor_index, ()) if m['eligible']
-                            and not m.get('recovering')), key=lambda m: holder_key(m, donor))
+            ready = sorted(
+                (
+                    m
+                    for m in groups.get(donor_index, ())
+                    if m['eligible'] and not m.get('recovering')
+                ),
+                key=lambda m: holder_key(m, donor),
+            )
             close = sum(math.dist(s['pos'], donor['position']) <= 480 for s in enemies)
-            preserve = max(capture_need(donor), min(3, close+1) if close else 0)
-            options.extend((m, donor_index) for m in ready[preserve:]
-                           if m['hp'] >= .4 and m['id'] not in responding)
+            preserve = max(capture_need(donor), min(3, close + 1) if close else 0)
+            options.extend(
+                (m, donor_index)
+                for m in ready[preserve:]
+                if m['hp'] >= 0.4 and m['id'] not in responding
+            )
         if not options:
             continue
-        member, donor_index = min(options, key=lambda item: (
-            math.dist(item[0]['pos'], flag['position']), -item[0]['hp'], item[0]['id']))
+        member, donor_index = min(
+            options,
+            key=lambda item: (
+                math.dist(item[0]['pos'], flag['position']),
+                -item[0]['hp'],
+                item[0]['id'],
+            ),
+        )
         if donor_index != index:
             groups[donor_index].remove(member)
             squad.append(member)
@@ -512,52 +773,100 @@ def _flag_plan(arena, camp, members, bots, reports, previous, now):
         close = [s for s in enemies if math.dist(s['pos'], center) <= 480]
         actual = _uncontrolled_on(members, center, 60)
         need = capture_need(flag)
-        candidates = sorted((m for m in squad if m['eligible'] and not m.get('recovering')),
-                            key=lambda m: holder_key(m, flag))[:need]
+        candidates = sorted(
+            (m for m in squad if m['eligible'] and not m.get('recovering')),
+            key=lambda m: holder_key(m, flag),
+        )[:need]
         holders = []
         slots = [(-48, 0), (48, 0), (0, -48), (0, 48)] if need + len(actual) > 1 else [(0, 0)]
         for member in candidates:
-            offset = min(slots, key=lambda d: (sum(max(0., 64-math.dist((center[0]+d[0], center[1]+d[1]), a['pos'])) for a in actual),
-                                               math.dist(member['pos'], (center[0]+d[0], center[1]+d[1])), d))
+            offset = min(
+                slots,
+                key=lambda d: (
+                    sum(
+                        max(0.0, 64 - math.dist((center[0] + d[0], center[1] + d[1]), a['pos']))
+                        for a in actual
+                    ),
+                    math.dist(member['pos'], (center[0] + d[0], center[1] + d[1])),
+                    d,
+                ),
+            )
             slots.remove(offset)
             wanted = center[0] + offset[0], center[1] + offset[1]
-            if _order(arena, result, member, 'flag_hold', wanted, group, stance='hold',
-                      radius=300, center=center, hold_radius=60,
-                      avoid=[m['pos'] for m in actual], strict_spacing=True,
-                      rationale='Maintain capture majority; human contribution counts only on point.'):
+            if _order(
+                arena,
+                result,
+                member,
+                'flag_hold',
+                wanted,
+                group,
+                stance='hold',
+                radius=300,
+                center=center,
+                hold_radius=60,
+                avoid=[m['pos'] for m in actual],
+                strict_spacing=True,
+                rationale='Maintain capture majority; human contribution counts only on point.',
+            ):
                 holders.append(member)
         # Lease continuation inserts members before new allocations. Reserve
         # covering lanes by stable identity, not by that incidental insertion
         # order, or otherwise stationary/recovering bots swap left/right.
-        cover = sorted((m for m in squad if m not in holders), key=lambda m:m['id'])
-        approach = (min(close, key=lambda s: (math.dist(s['pos'], center), s['id']))['pos']
-                    if close else arena.geometry.spawn(3-camp))
+        cover = sorted((m for m in squad if m not in holders), key=lambda m: m['id'])
+        approach = (
+            min(close, key=lambda s: (math.dist(s['pos'], center), s['id']))['pos']
+            if close
+            else arena.geometry.spawn(3 - camp)
+        )
         facing = _unit(center, approach)
         for i, member in enumerate(cover):
-            forward = {'frontline': 150, 'fighter': 75, 'skirmisher': 100,
-                       'support': -100, 'artillery': -150}[member['role']]
-            wanted = _offset(center, facing, forward, (i-(len(cover)-1)/2)*96)
-            _order(arena, result, member, 'flag_cover', wanted, group,
-                   stance='defend' if flag['camp'] == camp else 'engage', radius=480,
-                   center=center, avoid=[m['pos'] for m in actual],
-                   rationale='Screen the holder, focus nearby threats, rotate between flags.')
+            forward = {
+                'frontline': 150,
+                'fighter': 75,
+                'skirmisher': 100,
+                'support': -100,
+                'artillery': -150,
+            }[member['role']]
+            wanted = _offset(center, facing, forward, (i - (len(cover) - 1) / 2) * 96)
+            _order(
+                arena,
+                result,
+                member,
+                'flag_cover',
+                wanted,
+                group,
+                stance='defend' if flag['camp'] == camp else 'engage',
+                radius=480,
+                center=center,
+                avoid=[m['pos'] for m in actual],
+                rationale='Screen the holder, focus nearby threats, rotate between flags.',
+            )
         for member in squad:
             if member['id'] not in result:
                 continue
             old = old_orders.get(member['id'], {})
-            same = (old.get('flag_index') == flag['index']
-                    and old.get('member_generation') == member['generation'])
+            same = (
+                old.get('flag_index') == flag['index']
+                and old.get('member_generation') == member['generation']
+            )
             deadline = old.get('elite_order_until', 0) if same else 0
             if deadline <= now:
-                speed = max(90., float(member['actor'].stats.get('iSpeed', 140)))
+                speed = max(90.0, float(member['actor'].stats.get('iSpeed', 140)))
                 travel = math.dist(member['pos'], center) / speed * 1000
-                deadline = now + round(min(15000, max(4500, travel + flag.get('capture_ms', 2000) + 1800)))
-            result[member['id']].update(flag_index=flag['index'], member_generation=member['generation'],
-                                        elite_order_until=deadline,
-                                        flag_backcap=member['id'] in responding,
-                                        flag_finish_guard=(finish is not None
-                                            and member['id'] == finish[1]['id']
-                                            and flag['index'] == finish[0]['index']))
+                deadline = now + round(
+                    min(15000, max(4500, travel + flag.get('capture_ms', 2000) + 1800))
+                )
+            result[member['id']].update(
+                flag_index=flag['index'],
+                member_generation=member['generation'],
+                elite_order_until=deadline,
+                flag_backcap=member['id'] in responding,
+                flag_finish_guard=(
+                    finish is not None
+                    and member['id'] == finish[1]['id']
+                    and flag['index'] == finish[0]['index']
+                ),
+            )
     return result
 
 
@@ -573,8 +882,7 @@ def _base_damage_alarm(home, enemy_home, previous, now, *, uncovered):
     a checkpoint-rebased deadline name inside this public-objective memory.
     """
     old = previous.get('base_watch') or {}
-    same = (old.get('id') == home.id
-            and old.get('generation') == home.generation)
+    same = old.get('id') == home.id and old.get('generation') == home.generation
     hp = float(home.hp)
     deadline = old.get('elite_order_until', 0) if same else 0
     emergency = uncovered and _ratio(home) < _ratio(enemy_home)
@@ -582,44 +890,80 @@ def _base_damage_alarm(home, enemy_home, previous, now, *, uncovered):
         deadline = 0
     elif same and hp < old.get('hp', hp) - 1:
         deadline = now + 8000
-    previous['base_watch'] = dict(id=home.id, generation=home.generation,
-                                  hp=hp, elite_order_until=deadline)
+    previous['base_watch'] = dict(
+        id=home.id, generation=home.generation, hp=hp, elite_order_until=deadline
+    )
     return home.alive and now < deadline
 
 
 def _base_plan(arena, camp, members, bots, reports, previous, now):
     from base_mode import firing_position
+
     homes = {a.camp: a for a in arena.actors.values() if a.info.get('base')}
-    if camp not in homes or 3-camp not in homes:
+    if camp not in homes or 3 - camp not in homes:
         return {}
-    home, enemy_home = homes[camp], homes[3-camp]
-    threats = [s for s in reports if not s.get('structure') and not s.get('barrier')
-               and math.dist(s['pos'], home.position) < 660]
+    home, enemy_home = homes[camp], homes[3 - camp]
+    threats = [
+        s
+        for s in reports
+        if not s.get('structure')
+        and not s.get('barrier')
+        and math.dist(s['pos'], home.position) < 660
+    ]
     available = list(bots)
     result = {}
     damaged = _base_damage_alarm(home, enemy_home, previous, now, uncovered=not threats)
     if threats or damaged:
-        critical = _ratio(home) < .4 or any(math.dist(s['pos'], home.position) < 360 for s in threats)
-        count = len(threats) + 1 if critical else min(3, len(threats)+1)
+        critical = _ratio(home) < 0.4 or any(
+            math.dist(s['pos'], home.position) < 360 for s in threats
+        )
+        count = len(threats) + 1 if critical else min(3, len(threats) + 1)
         if damaged:
             # A bounded responding squad leaves attackers on the other side;
             # do not infer an unseen enemy headcount from objective damage.
             count = max(count, 3 if critical else 2)
         count = min(len(available), count)
-        defenders = _pick(available, count, home.position, 'base:defend', previous, now, holders=True)
-        approach = (min(threats, key=lambda s: (math.dist(s['pos'], home.position), s['hp'], s['id']))['pos']
-                    if threats else enemy_home.position)
+        defenders = _pick(
+            available, count, home.position, 'base:defend', previous, now, holders=True
+        )
+        approach = (
+            min(threats, key=lambda s: (math.dist(s['pos'], home.position), s['hp'], s['id']))[
+                'pos'
+            ]
+            if threats
+            else enemy_home.position
+        )
         facing = _unit(home.position, approach)
         for i, member in enumerate(defenders):
             forward = 250 if member['role'] == 'frontline' else 150
-            wanted = _offset(home.position, facing, forward, (i-(len(defenders)-1)/2)*96)
-            _order(arena, result, member, 'base_defend', wanted, 'base:defend', stance='defend',
-                   radius=720, center=home.position,
-                   rationale='Respond to observed home threats or public home damage; acquire targets through normal sightings.')
-    structures = [a for a in arena.actors.values() if a.camp == 3-camp and a.alive
-                  and (a.info.get('base') or a.info.get('map_turret')) and not a.turret_locked()]
-    structures.sort(key=lambda a: (0 if a.info.get('base') else 1 if a.id in enemy_home.unlocked_by else 2,
-                                   math.dist(_centroid(available or bots), a.position), a.id))
+            wanted = _offset(home.position, facing, forward, (i - (len(defenders) - 1) / 2) * 96)
+            _order(
+                arena,
+                result,
+                member,
+                'base_defend',
+                wanted,
+                'base:defend',
+                stance='defend',
+                radius=720,
+                center=home.position,
+                rationale='Respond to observed home threats or public home damage; acquire targets through normal sightings.',
+            )
+    structures = [
+        a
+        for a in arena.actors.values()
+        if a.camp == 3 - camp
+        and a.alive
+        and (a.info.get('base') or a.info.get('map_turret'))
+        and not a.turret_locked()
+    ]
+    structures.sort(
+        key=lambda a: (
+            0 if a.info.get('base') else 1 if a.id in enemy_home.unlocked_by else 2,
+            math.dist(_centroid(available or bots), a.position),
+            a.id,
+        )
+    )
     if not structures:
         structures = [enemy_home]
     target = structures[0]
@@ -633,9 +977,18 @@ def _base_plan(arena, camp, members, bots, reports, previous, now):
     for member in available:
         point = firing_position(arena, member['actor'], target, now)
         task = 'base_push' if point is not None else 'clear_path'
-        _order(arena, result, member, task, point or target.position, 'base:push',
-               radius=600, center=target.position, siege_target=target.id,
-               rationale='Push exposed home, then unlocking tower; preserve native siege/firing rules.')
+        _order(
+            arena,
+            result,
+            member,
+            task,
+            point or target.position,
+            'base:push',
+            radius=600,
+            center=target.position,
+            siege_target=target.id,
+            rationale='Push exposed home, then unlocking tower; preserve native siege/firing rules.',
+        )
     return result
 
 
@@ -650,48 +1003,64 @@ def _cart_intercept_center(cart, member, now):
     """
     center = cart.position_at(now)
     speed = float(getattr(cart, 'cart_speed', 0))
-    if (not cart.alive or speed <= 0 or member.get('recovering')
-            or math.dist(member['pos'], center) <= 400):
+    if (
+        not cart.alive
+        or speed <= 0
+        or member.get('recovering')
+        or math.dist(member['pos'], center) <= 400
+    ):
         return center, None
-    own_speed = max(1., member['actor']._speed(now))
+    own_speed = max(1.0, member['actor']._speed(now))
 
     def future(seconds):
         remaining = speed * seconds
         point = center
-        for endpoint in cart.route[cart.route_index:]:
+        for endpoint in cart.route[cart.route_index :]:
             length = math.dist(point, endpoint)
             if length >= remaining and length > 0:
                 ratio = remaining / length
-                return (point[0] + (endpoint[0]-point[0])*ratio,
-                        point[1] + (endpoint[1]-point[1])*ratio), endpoint
+                return (
+                    point[0] + (endpoint[0] - point[0]) * ratio,
+                    point[1] + (endpoint[1] - point[1]) * ratio,
+                ), endpoint
             remaining -= length
             point = endpoint
         return point, point
 
-    seconds = min(10., math.dist(member['pos'], center) / own_speed)
+    seconds = min(10.0, math.dist(member['pos'], center) / own_speed)
     for _ in range(3):
         point, endpoint = future(seconds)
-        seconds = min(10., math.dist(member['pos'], point) / own_speed)
+        seconds = min(10.0, math.dist(member['pos'], point) / own_speed)
     return future(seconds)
 
 
 def _route_point(cart, member, slot, count, pushing, arena, result, group, task, now):
     center = cart.position_at(now) if cart.alive else cart.spawn
-    end = cart.route[min(cart.route_index, len(cart.route)-1)] if cart.route else center
+    end = cart.route[min(cart.route_index, len(cart.route) - 1)] if cart.route else center
     cart_center = center
     if not pushing and cart.info.get('bomb_cart') and cart.alive:
         center, next_point = _cart_intercept_center(cart, member, now)
         if next_point is not None:
             end = next_point
     facing = _unit(center, end)
-    side = (slot-(count-1)/2)*72
+    side = (slot - (count - 1) / 2) * 72
     wanted = _offset(center, facing, 48 if pushing else 96, side)
     radius = 200 if cart.info.get('bomb_cart') else 240
-    _order(arena, result, member, task, wanted, group,
-           stance='hold' if pushing else 'defend', radius=400 if radius == 240 else 360,
-           center=center, hold_radius=radius,
-           rationale='Keep contributing bodies in the native circle; fight escorts before chasing.',
-           route_intercept=center != cart_center, cart_center=cart_center)
+    _order(
+        arena,
+        result,
+        member,
+        task,
+        wanted,
+        group,
+        stance='hold' if pushing else 'defend',
+        radius=400 if radius == 240 else 360,
+        center=center,
+        hold_radius=radius,
+        rationale='Keep contributing bodies in the native circle; fight escorts before chasing.',
+        route_intercept=center != cart_center,
+        cart_center=cart_center,
+    )
 
 
 def _escort_continuity(cart, bots, previous, now, urgent):
@@ -710,18 +1079,22 @@ def _escort_continuity(cart, bots, previous, now, urgent):
     held = {}
     for member in bots:
         old = old_orders.get(member['id'], {})
-        if (member['eligible'] or member['hp'] < .6 or member.get('recovering')
-                or math.dist(member['pos'], center) > 200
-                or old.get('group') != 'bomb:escort'
-                or old.get('cart_generation') != cart.generation
-                or old.get('member_generation') != member['generation']):
+        if (
+            member['eligible']
+            or member['hp'] < 0.6
+            or member.get('recovering')
+            or math.dist(member['pos'], center) > 200
+            or old.get('group') != 'bomb:escort'
+            or old.get('cart_generation') != cart.generation
+            or old.get('member_generation') != member['generation']
+        ):
             continue
         if old.get('escort_continuity'):
             deadline = old.get('elite_order_until', 0)
             if now >= deadline:
                 continue
         elif old.get('escort_eligible') is True:
-            deadline = now+6000
+            deadline = now + 6000
         else:
             continue
         held[member['id']] = deadline
@@ -730,10 +1103,11 @@ def _escort_continuity(cart, bots, previous, now, urgent):
 
 def _escort_plan(arena, camp, members, bots, reports, previous, now):
     from escort_mode import progress
+
     carts = {a.camp: a for a in arena.actors.values() if a.info.get('bomb_cart')}
-    if camp not in carts or 3-camp not in carts:
+    if camp not in carts or 3 - camp not in carts:
         return {}
-    own, enemy = carts[camp], carts[3-camp]
+    own, enemy = carts[camp], carts[3 - camp]
     own_pos = own.position_at(now) if own.alive else own.spawn
     enemy_pos = enemy.position_at(now) if enemy.alive else enemy.spawn
     enemies = _tanks(reports)
@@ -743,17 +1117,17 @@ def _escort_plan(arena, camp, members, bots, reports, previous, now):
     guards = sum(_capture_body(s) and math.dist(s['pos'], enemy_pos) <= 280 for s in enemies)
     own_progress, enemy_progress = progress(own, now), progress(enemy, now)
     actual = len(_uncontrolled_on(members, own_pos, 200))
-    count = max(1, 3-actual, pressure+1-actual)
-    urgent = enemy_progress > own_progress+.15 or enemy_progress > .8
+    count = max(1, 3 - actual, pressure + 1 - actual)
+    urgent = enemy_progress > own_progress + 0.15 or enemy_progress > 0.8
     if urgent:
-        count = max(1, min(count, len(bots)-max(2, guards)))
-    if own_progress > .87:
+        count = max(1, min(count, len(bots) - max(2, guards)))
+    if own_progress > 0.87:
         # A nearly finished cart needs an actual finisher even if the other
         # cart is a little ahead. Swapping four escorts into interception at
         # 98% abandons an attainable win and repeatedly changes their route.
-        count = max(count, len(bots)-1)
+        count = max(count, len(bots) - 1)
     if pressure >= 3:
-        majority = max(count, min(len(bots), pressure+1-actual))
+        majority = max(count, min(len(bots), pressure + 1 - actual))
         count = len(bots)
     if not enemy.alive:
         count = len(bots)
@@ -767,18 +1141,29 @@ def _escort_plan(arena, camp, members, bots, reports, previous, now):
         # Preserve an existing contributor at the opposing cart only when
         # enough eligible, nonrecovering backups can supply our requested majority.
         # A distant respawn or a recovering/ineligible body is not that spare.
-        local = [member for member in available
-                 if member['eligible'] and not member.get('recovering')
-                 and math.dist(member['pos'], enemy_pos) <= 200
-                 and previous.get('orders', {}).get(member['id'], {}).get('group') == 'bomb:intercept']
-        if local and sum(member['eligible'] and not member.get('recovering') for member in available) > majority:
-            interceptor = min(local, key=lambda member: (math.dist(member['pos'], enemy_pos), member['id']))
+        local = [
+            member
+            for member in available
+            if member['eligible']
+            and not member.get('recovering')
+            and math.dist(member['pos'], enemy_pos) <= 200
+            and previous.get('orders', {}).get(member['id'], {}).get('group') == 'bomb:intercept'
+        ]
+        if (
+            local
+            and sum(member['eligible'] and not member.get('recovering') for member in available)
+            > majority
+        ):
+            interceptor = min(
+                local, key=lambda member: (math.dist(member['pos'], enemy_pos), member['id'])
+            )
             available.remove(interceptor)
             count = majority
     # Ineligible retained defenders never satisfy the requested contributing
     # squad size. Bring eligible backups while preserving their short lease.
-    escorts = retained + _pick(available, min(len(available), count), own_pos,
-                               'bomb:escort', previous, now, holders=True)
+    escorts = retained + _pick(
+        available, min(len(available), count), own_pos, 'bomb:escort', previous, now, holders=True
+    )
     if interceptor is not None:
         available.append(interceptor)
     # _pick ranks by current distance to select a squad, not a formation lane.
@@ -789,26 +1174,54 @@ def _escort_plan(arena, camp, members, bots, reports, previous, now):
     available.sort(key=lambda member: member['id'])
     result = {}
     for i, member in enumerate(escorts):
-        _route_point(own, member, i, len(escorts), True, arena, result, 'bomb:escort', 'bomb_escort', now)
+        _route_point(
+            own, member, i, len(escorts), True, arena, result, 'bomb:escort', 'bomb_escort', now
+        )
         if member['id'] in result:
-            result[member['id']].update(cart_generation=own.generation,
-                member_generation=member['generation'], escort_eligible=member['eligible'])
+            result[member['id']].update(
+                cart_generation=own.generation,
+                member_generation=member['generation'],
+                escort_eligible=member['eligible'],
+            )
             if member['id'] in continuity:
-                result[member['id']].update(escort_continuity=True,
-                    elite_order_until=continuity[member['id']])
+                result[member['id']].update(
+                    escort_continuity=True, elite_order_until=continuity[member['id']]
+                )
     for i, member in enumerate(available):
-        _route_point(enemy, member, i, len(available), False, arena, result, 'bomb:intercept', 'bomb_intercept', now)
-    if own.alive and own_progress > .87:
+        _route_point(
+            enemy,
+            member,
+            i,
+            len(available),
+            False,
+            arena,
+            result,
+            'bomb:intercept',
+            'bomb_intercept',
+            now,
+        )
+    if own.alive and own_progress > 0.87:
         # Commit only already-present, healthy contributors, not a distant
         # healing bot nominated as a phantom carrier. Opposition is estimated
         # solely from aged team sightings; never call cart.nearby() here.
         on = sum(_capture_body(s) and math.dist(s['pos'], own_pos) <= 200 for s in enemies)
         need = max(0, on + 1 - actual)
-        contributors = [m for m in escorts if m['eligible'] and m['hp'] >= .40
-                        and not m.get('recovering')
-                        and math.dist(m['pos'], own_pos) <= 200]
-        contributors.sort(key=lambda m: (m['id'] not in getattr(own, 'herders', ()),
-                                         math.dist(m['pos'], own_pos), -m['hp'], m['id']))
+        contributors = [
+            m
+            for m in escorts
+            if m['eligible']
+            and m['hp'] >= 0.40
+            and not m.get('recovering')
+            and math.dist(m['pos'], own_pos) <= 200
+        ]
+        contributors.sort(
+            key=lambda m: (
+                m['id'] not in getattr(own, 'herders', ()),
+                math.dist(m['pos'], own_pos),
+                -m['hp'],
+                m['id'],
+            )
+        )
         for member in contributors[:need]:
             if member['id'] in result:
                 result[member['id']]['final_push'] = True
@@ -817,9 +1230,9 @@ def _escort_plan(arena, camp, members, bots, reports, previous, now):
 
 def _cow_plan(arena, camp, members, bots, reports, previous, now):
     cows = {a.camp: a for a in arena.actors.values() if a.info.get('cow_object') and a.route}
-    if camp not in cows or 3-camp not in cows:
+    if camp not in cows or 3 - camp not in cows:
         return {}
-    own, enemy = cows[camp], cows[3-camp]
+    own, enemy = cows[camp], cows[3 - camp]
     offense = enemy.position_at(now) if enemy.alive else enemy.spawn
     defense = own.position_at(now) if own.alive else own.spawn
     threats = sum(math.dist(s['pos'], defense) <= 400 for s in _tanks(reports))
@@ -827,53 +1240,86 @@ def _cow_plan(arena, camp, members, bots, reports, previous, now):
     stealing = bool(own.alive and (own.motion or threats))
     available = list(bots)
     actual = len(_uncontrolled_on(members, offense, 240))
-    count = max(1, 2-actual)
+    count = max(1, 2 - actual)
     if not stealing:
-        count = max(count, len(bots)-1)
+        count = max(count, len(bots) - 1)
     if not enemy.alive:
         count = 0
-    escorts = _pick(available, min(len(bots), count), offense, 'cow:escort', previous, now, holders=True)
+    escorts = _pick(
+        available, min(len(bots), count), offense, 'cow:escort', previous, now, holders=True
+    )
     result = {}
     for i, member in enumerate(escorts):
-        _route_point(enemy, member, i, len(escorts), True, arena, result, 'cow:escort', 'escort', now)
+        _route_point(
+            enemy, member, i, len(escorts), True, arena, result, 'cow:escort', 'escort', now
+        )
     if stealing or not enemy.alive:
         for i, member in enumerate(available):
-            _route_point(own, member, i, len(available), False, arena, result, 'cow:defend', 'defend', now)
+            _route_point(
+                own, member, i, len(available), False, arena, result, 'cow:defend', 'defend', now
+            )
     elif available:
         # Extra firepower screens the escort rather than idling at the own cow.
         for i, member in enumerate(available, len(escorts)):
-            _route_point(enemy, member, i, len(bots), True, arena, result, 'cow:escort', 'escort', now)
+            _route_point(
+                enemy, member, i, len(bots), True, arena, result, 'cow:escort', 'escort', now
+            )
     return result
 
 
 def _survival_plan(arena, camp, members, bots, reports, previous, now):
     center = (1092, 840) if arena.geometry.id == 40 else (1092, 852)
     enemies = _tanks(reports)
-    towards = (min(enemies, key=lambda s: (math.dist(s['pos'], center), s['id']))['pos']
-               if enemies else arena.geometry.spawn(3-camp))
+    towards = (
+        min(enemies, key=lambda s: (math.dist(s['pos'], center), s['id']))['pos']
+        if enemies
+        else arena.geometry.spawn(3 - camp)
+    )
     facing = _unit(center, towards)
     # Enemy alive counts are public S1736 scoreboard state.  No enemy pose, HP,
     # cooldown or future event is read to decide whether to conserve the team.
-    alive = {c: sum(arena.actors[i].alive and arena.actors[i].camp == c
-                    for i in arena.pk.get('stats', ()) if i in arena.actors) for c in (1, 2)}
-    conservative = alive[camp] < alive[3-camp]
+    alive = {
+        c: sum(
+            arena.actors[i].alive and arena.actors[i].camp == c
+            for i in arena.pk.get('stats', ())
+            if i in arena.actors
+        )
+        for c in (1, 2)
+    }
+    conservative = alive[camp] < alive[3 - camp]
     warned = bool(arena.pk.get('collapse_warned') or arena.pk.get('collapse_started'))
     result = {}
-    ordered = sorted(bots, key=lambda m: (m['role'] != 'frontline', m['role'] == 'support', m['id']))
+    ordered = sorted(
+        bots, key=lambda m: (m['role'] != 'frontline', m['role'] == 'support', m['id'])
+    )
     for i, member in enumerate(ordered):
-        forward = {'frontline': 105, 'fighter': 35, 'skirmisher': 60,
-                   'support': -100, 'artillery': -120}[member['role']]
+        forward = {
+            'frontline': 105,
+            'fighter': 35,
+            'skirmisher': 60,
+            'support': -100,
+            'artillery': -120,
+        }[member['role']]
         if conservative:
             forward -= 45
-        lateral = (i-(len(ordered)-1)/2)*70
+        lateral = (i - (len(ordered) - 1) / 2) * 70
         point = _offset(center, facing, forward, lateral)
         # Before the public collapse warning, retain the native kit's combat
         # range instead of leashing a ranged tank back into the central fight.
         # The warned/active collapse still uses the original survival orders.
-        _order(arena, result, member, 'survive' if warned else 'skirmish', point, 'survive:team',
-               stance='regroup' if conservative else 'hold', radius=450 if warned else 720,
-               center=center, hold_radius=250 if warned else 310,
-               rationale='One life: meet inside the safe area, protect teammates, do not trickle after deaths.')
+        _order(
+            arena,
+            result,
+            member,
+            'survive' if warned else 'skirmish',
+            point,
+            'survive:team',
+            stance='regroup' if conservative else 'hold',
+            radius=450 if warned else 720,
+            center=center,
+            hold_radius=250 if warned else 310,
+            rationale='One life: meet inside the safe area, protect teammates, do not trickle after deaths.',
+        )
     return result
 
 
@@ -887,71 +1333,133 @@ def _pk_plan(arena, camp, members, bots, reports, previous, now):
     if not nearby_fight and arena.geometry.id in (1, 18, 21):
         objective = None
         if arena.geometry.id == 18:
-            target = next((a for a in arena.actors.values() if a.info.get('totem') and a.camp == 3-camp and a.alive), None)
+            target = next(
+                (
+                    a
+                    for a in arena.actors.values()
+                    if a.info.get('totem') and a.camp == 3 - camp and a.alive
+                ),
+                None,
+            )
             if target is not None:
                 objective = ('totem', target.spawn)
         elif arena.geometry.id == 21:
             from lightning_map import goal
+
             objective = goal(arena, bots[0]['actor'], now)
         else:
             quest = arena.pk.get('maya_quest', {})
             if quest.get('announced') and not quest.get('finished'):
                 hunting = quest.get('hunter') == camp
-                chief = next((a for a in arena.actors.values() if a.info.get('chieftain')
-                              and a.camp == (3-camp if hunting else camp)), None)
+                chief = next(
+                    (
+                        a
+                        for a in arena.actors.values()
+                        if a.info.get('chieftain') and a.camp == (3 - camp if hunting else camp)
+                    ),
+                    None,
+                )
                 if chief is not None:
                     seen = next((s for s in reports if s['id'] == chief.id), None)
-                    point = (seen['pos'] if seen else chief.spawn) if hunting else chief.position_at(now)
+                    point = (
+                        (seen['pos'] if seen else chief.spawn)
+                        if hunting
+                        else chief.position_at(now)
+                    )
                     objective = ('maya_quest', point)
         if objective is not None:
             count = 1 if len(bots) < 4 else 2
             squad = _pick(available, count, objective[1], 'pk:objective', previous, now)
             for i, member in enumerate(squad):
-                facing = _unit(objective[1], arena.geometry.spawn(3-camp))
-                point = _offset(objective[1], facing, -120, (i-(len(squad)-1)/2)*96)
-                _order(arena, result, member, objective[0], point, 'pk:objective',
-                       radius=600, center=objective[1], rationale='Secure a public scoring/buff objective with a small squad.')
+                facing = _unit(objective[1], arena.geometry.spawn(3 - camp))
+                point = _offset(objective[1], facing, -120, (i - (len(squad) - 1) / 2) * 96)
+                _order(
+                    arena,
+                    result,
+                    member,
+                    objective[0],
+                    point,
+                    'pk:objective',
+                    radius=600,
+                    center=objective[1],
+                    rationale='Secure a public scoring/buff objective with a small squad.',
+                )
     if not available:
         return result
     core = _formation_core(available)
     team_center = _centroid(core)
     near = [s for s in enemies if math.dist(s['pos'], team_center) < 1100]
     if near:
-        target = min(near, key=lambda s: (math.dist(s['pos'], team_center)+s['hp']*300, s['id']))
+        target = min(
+            near, key=lambda s: (math.dist(s['pos'], team_center) + s['hp'] * 300, s['id'])
+        )
         facing = _unit(team_center, target['pos'])
         # Meet at combat range together, not on the enemy's exact body.
         center = _offset(target['pos'], facing, -280)
     else:
-        start, end = arena.geometry.spawn(camp), arena.geometry.spawn(3-camp)
+        start, end = arena.geometry.spawn(camp), arena.geometry.spawn(3 - camp)
         stage = previous.get('advance', 0)
-        fraction = (.50, .70, .86)[min(2, stage)]
-        center = (start[0]+(end[0]-start[0])*fraction, start[1]+(end[1]-start[1])*fraction)
+        fraction = (0.50, 0.70, 0.86)[min(2, stage)]
+        center = (
+            start[0] + (end[0] - start[0]) * fraction,
+            start[1] + (end[1] - start[1]) * fraction,
+        )
         if math.dist(team_center, center) < 180:
-            previous['advance'] = min(2, stage+1)
+            previous['advance'] = min(2, stage + 1)
         facing = _unit(start, end)
     spread = max(math.dist(m['pos'], team_center) for m in available)
-    separated = len(available) > 1 and spread > 540 and not any(s['hp'] < .25 for s in near)
+    separated = len(available) > 1 and spread > 540 and not any(s['hp'] < 0.25 for s in near)
     if separated and not near:
         # A returning bot rejoins a nearby living squad; an idle human is not
         # its leader and cannot indefinitely pin all bots at the spawn.
-        anchor = min(available, key=lambda m: (sum(math.dist(m['pos'], n['pos']) for n in available),
-                                               m['role'] != 'frontline', m['id']))
+        anchor = min(
+            available,
+            key=lambda m: (
+                sum(math.dist(m['pos'], n['pos']) for n in available),
+                m['role'] != 'frontline',
+                m['id'],
+            ),
+        )
         center = _offset(anchor['pos'], facing, 72)
-    ordered = sorted(available, key=lambda m: (m['role'] != 'frontline', m['role'] == 'support', m['id']))
+    ordered = sorted(
+        available, key=lambda m: (m['role'] != 'frontline', m['role'] == 'support', m['id'])
+    )
     for i, member in enumerate(ordered):
-        forward = {'frontline': 100, 'fighter': 20, 'skirmisher': 55,
-                   'support': -100, 'artillery': -120}[member['role']]
-        point = _offset(center, facing, forward, (i-(len(ordered)-1)/2)*90)
+        forward = {
+            'frontline': 100,
+            'fighter': 20,
+            'skirmisher': 55,
+            'support': -100,
+            'artillery': -120,
+        }[member['role']]
+        point = _offset(center, facing, forward, (i - (len(ordered) - 1) / 2) * 90)
         # The ready core keeps fighting while a respawn/recovery straggler
         # rejoins it. Do not order the whole frontline to turn back toward
         # one far-away teammate, or order a bot already engaged to disengage
         # solely because someone else has just respawned.
-        regroup = (separated and math.dist(member['pos'], team_center) > 420
-                   and not any(math.dist(member['pos'], s['pos']) < 360 for s in near))
-        task = 'regroup' if regroup else 'clear_path' if not near and arena.geometry.id in (34, 35) else 'skirmish'
-        _order(arena, result, member, task, point, 'pk:team',
-               stance='regroup' if regroup else 'engage' if near else 'rotate', radius=720,
-               rationale='Fight as a squad, reserve room for frontline/support, rejoin rather than feed alone.')
+        regroup = (
+            separated
+            and math.dist(member['pos'], team_center) > 420
+            and not any(math.dist(member['pos'], s['pos']) < 360 for s in near)
+        )
+        task = (
+            'regroup'
+            if regroup
+            else 'clear_path'
+            if not near and arena.geometry.id in (34, 35)
+            else 'skirmish'
+        )
+        _order(
+            arena,
+            result,
+            member,
+            task,
+            point,
+            'pk:team',
+            stance='regroup' if regroup else 'engage' if near else 'rotate',
+            radius=720,
+            rationale='Fight as a squad, reserve room for frontline/support, rejoin rather than feed alone.',
+        )
     return result
 
 
@@ -965,57 +1473,92 @@ def _focus(result, reports, members, previous, now):
         ready = [m for m in squad if not m.get('recovering')] or squad
         center = _centroid(ready)
         orders_here = [result[i] for i in ids]
-        contacts = [s for s in _tanks(reports)
-                    if any(math.dist(s['pos'], o['goal']) <= o['target_radius'] for o in orders_here)]
+        contacts = [
+            s
+            for s in _tanks(reports)
+            if any(math.dist(s['pos'], o['goal']) <= o['target_radius'] for o in orders_here)
+        ]
         if not contacts:
             # Native objective NPCs remain valid only once actually reported.
             siege_ids = {o.get('siege_target') for o in orders_here}
-            contacts = [s for s in reports if s['id'] in siege_ids
-                        or (s.get('bomb_cart') and group == 'bomb:intercept')
-                        or (s.get('robo') and math.dist(s['pos'], center) < 500)]
+            contacts = [
+                s
+                for s in reports
+                if s['id'] in siege_ids
+                or (s.get('bomb_cart') and group == 'bomb:intercept')
+                or (s.get('robo') and math.dist(s['pos'], center) < 500)
+            ]
         if not contacts:
             continue
+
         def value(contact):
             support = sum(math.dist(m['pos'], contact['pos']) <= 650 for m in ready)
             opposition = sum(math.dist(s['pos'], contact['pos']) <= 350 for s in _tanks(reports))
-            peel = any(m['hp'] < .5 and math.dist(m['pos'], contact['pos']) < 260 for m in members)
-            sticking = sum(old_orders.get(i, {}).get('focus') == contact['id']
-                           and old_orders.get(i, {}).get('focus_generation') == contact['generation'] for i in ids)
-            control = contact.get('elite_control_ms', 0) > now-contact['observed_at']+180
-            return (math.dist(center, contact['pos']) + contact['hp']*270
-                    + contact.get('elite_shield', 0)*220
-                    + (650 if contact.get('elite_guarded') else 0)
-                    - (100 if control else 0)
-                    + max(0, opposition-support)*130 - support*40
-                    - (180 if peel else 0) - min(100, sticking*25), contact['id'])
+            peel = any(m['hp'] < 0.5 and math.dist(m['pos'], contact['pos']) < 260 for m in members)
+            sticking = sum(
+                old_orders.get(i, {}).get('focus') == contact['id']
+                and old_orders.get(i, {}).get('focus_generation') == contact['generation']
+                for i in ids
+            )
+            control = contact.get('elite_control_ms', 0) > now - contact['observed_at'] + 180
+            return (
+                math.dist(center, contact['pos'])
+                + contact['hp'] * 270
+                + contact.get('elite_shield', 0) * 220
+                + (650 if contact.get('elite_guarded') else 0)
+                - (100 if control else 0)
+                + max(0, opposition - support) * 130
+                - support * 40
+                - (180 if peel else 0)
+                - min(100, sticking * 25),
+                contact['id'],
+            )
+
         focus = min(contacts, key=value)
         for ident in ids:
             order = result[ident]
             if math.dist(focus['pos'], order['goal']) > order['target_radius']:
                 continue
-            order.update(focus=focus['id'], focus_generation=focus['generation'],
-                         observed_at=focus['observed_at'])
+            order.update(
+                focus=focus['id'],
+                focus_generation=focus['generation'],
+                observed_at=focus['observed_at'],
+            )
 
 
 def _signature(arena, members):
     # No hidden enemy lookup belongs in a signature/cache invalidation either.
-    team = tuple((m['id'], m['generation'], m['controlled'], m['eligible'],
-                  bool(m.get('recovering'))) for m in members)
+    team = tuple(
+        (m['id'], m['generation'], m['controlled'], m['eligible'], bool(m.get('recovering')))
+        for m in members
+    )
     mode = arena.geometry.id
     public = ()
     if mode in FLAG_MAPS:
         camp = members[0]['actor'].camp if members else 0
-        public = tuple((f['index'], f['camp'], f.get('locked', 0),
-                        f['camp'] == camp and _published_flag_capture(f) == 3-camp)
-                       for f in arena.pk.get('flags', ()))
+        public = tuple(
+            (
+                f['index'],
+                f['camp'],
+                f.get('locked', 0),
+                f['camp'] == camp and _published_flag_capture(f) == 3 - camp,
+            )
+            for f in arena.pk.get('flags', ())
+        )
     elif mode in BASE_MAPS:
-        public = tuple((a.id, a.alive) for a in arena.actors.values()
-                       if a.info.get('base') or a.info.get('map_turret'))
+        public = tuple(
+            (a.id, a.alive)
+            for a in arena.actors.values()
+            if a.info.get('base') or a.info.get('map_turret')
+        )
     elif mode == 70:
         public = tuple((a.id, a.alive) for a in arena.actors.values() if a.info.get('bomb_cart'))
     elif mode in DEATH_MAPS:
-        public = (arena.pk.get('round_number'), bool(arena.pk.get('collapse_warned')),
-                  bool(arena.pk.get('collapse_started')))
+        public = (
+            arena.pk.get('round_number'),
+            bool(arena.pk.get('collapse_warned')),
+            bool(arena.pk.get('collapse_started')),
+        )
     return team, public
 
 
@@ -1051,16 +1594,28 @@ def resolve_order(arena, actor, order, own_delivered, now):
     if result.get('task') not in ('base_push', 'clear_path'):
         return result
     from base_mode import firing_position
+
     pos = actor.position_at(now)
-    structures = [a for a in arena.actors.values() if a.camp == 3-actor.camp
-                  and (a.info.get('base') or a.info.get('map_turret'))
-                  and a.alive and not a.turret_locked()]
-    home = next((a for a in arena.actors.values()
-                 if a.camp == 3-actor.camp and a.info.get('base')), None)
+    structures = [
+        a
+        for a in arena.actors.values()
+        if a.camp == 3 - actor.camp
+        and (a.info.get('base') or a.info.get('map_turret'))
+        and a.alive
+        and not a.turret_locked()
+    ]
+    home = next(
+        (a for a in arena.actors.values() if a.camp == 3 - actor.camp and a.info.get('base')), None
+    )
     chosen = result.get('siege_target')
-    structures.sort(key=lambda a: (a.id != chosen,
-                                   0 if a.info.get('base') else 1 if home is not None and a.id in home.unlocked_by else 2,
-                                   math.dist(pos, a.position), a.id))
+    structures.sort(
+        key=lambda a: (
+            a.id != chosen,
+            0 if a.info.get('base') else 1 if home is not None and a.id in home.unlocked_by else 2,
+            math.dist(pos, a.position),
+            a.id,
+        )
+    )
     result.pop('hold_radius', None)
     result.pop('siege_target', None)
     # Do not formation-snap the actor's exact native firing coordinate: that
@@ -1068,13 +1623,22 @@ def resolve_order(arena, actor, order, own_delivered, now):
     for target in structures:
         point = firing_position(arena, actor, target, now)
         if point is not None:
-            result.update(task='base_push', goal=point, stance='engage',
-                          siege_target=target.id, objective_center=tuple(target.position))
+            result.update(
+                task='base_push',
+                goal=point,
+                stance='engage',
+                siege_target=target.id,
+                objective_center=tuple(target.position),
+            )
             return result
     target = structures[0] if structures else home
     if target is not None:
-        result.update(task='clear_path', goal=tuple(target.position), stance='engage',
-                      objective_center=tuple(target.position))
+        result.update(
+            task='clear_path',
+            goal=tuple(target.position),
+            stance='engage',
+            objective_center=tuple(target.position),
+        )
     return result
 
 
@@ -1085,10 +1649,15 @@ def orders(arena, camp, now):
     stance, group and target_radius (chase leash). Contribution tasks also
     expose objective_center/hold_radius; base pushes expose siege_target.
     """
-    if (camp not in (1, 2) or not arena.pk or arena.pk.get('finished')
-            or arena.pk.get('round_phase') == 'result' or arena.geometry.id not in MAPS
-            or getattr(arena, 'tank_test', False)
-            or (arena.state.get('room') or {}).get('room_type') == 4):
+    if (
+        camp not in (1, 2)
+        or not arena.pk
+        or arena.pk.get('finished')
+        or arena.pk.get('round_phase') == 'result'
+        or arena.geometry.id not in MAPS
+        or getattr(arena, 'tank_test', False)
+        or (arena.state.get('room') or {}).get('room_type') == 4
+    ):
         return {}
     members = _members(arena, camp, now)
     bots = [m for m in members if m['controlled']]
@@ -1097,8 +1666,11 @@ def orders(arena, camp, now):
     teams = arena.pk.setdefault('elite_teams', {})
     previous = teams.get(camp, {})
     signature = _signature(arena, members)
-    if (previous.get('version') == VERSION and previous.get('signature') == signature
-            and now < previous.get('elite_plan_at', 0)):
+    if (
+        previous.get('version') == VERSION
+        and previous.get('signature') == signature
+        and now < previous.get('elite_plan_at', 0)
+    ):
         return _fresh_orders(previous['orders'], now)
     reports = _reports(arena, members, previous, now)
     mode = arena.geometry.id
@@ -1116,10 +1688,15 @@ def orders(arena, camp, now):
         result = _pk_plan(arena, camp, members, bots, reports, previous, now)
     _focus(result, reports, members, previous, now)
     lease = previous.get('elite_order_until', 0)
-    teams[camp] = dict(version=VERSION, signature=signature, contacts=reports,
-                       orders=result, advance=previous.get('advance', 0),
-                       elite_plan_at=now+PLAN_MS,
-                       elite_order_until=lease if now < lease else now+ORDER_MS)
+    teams[camp] = dict(
+        version=VERSION,
+        signature=signature,
+        contacts=reports,
+        orders=result,
+        advance=previous.get('advance', 0),
+        elite_plan_at=now + PLAN_MS,
+        elite_order_until=lease if now < lease else now + ORDER_MS,
+    )
     if mode in BASE_MAPS and previous.get('base_watch') is not None:
         teams[camp]['base_watch'] = previous['base_watch']
     return _fresh_orders(result, now)

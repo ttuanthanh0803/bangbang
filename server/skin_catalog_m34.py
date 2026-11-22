@@ -5,6 +5,7 @@ candidate skins remain unavailable because exact inventory icons/portrait
 are missing. Their proposed source graphs are evidence, not runtime unlocks.
 Native combat remains353xxx; only final presentation IDs are mapped.
 """
+
 from __future__ import annotations
 
 from copy import deepcopy
@@ -15,11 +16,23 @@ APPROVED_ITEMS = {(10000079, 10651): frozenset((2907913,))}
 # Explicit reviewed pairs, never a numeric prefix/offset transformation.
 HAI_LINH_EFFECTS = {
     'tank': 10000079,
-    'skill': {'353100': 477100, '353101': 477101, '353111': 477111,
-              '353201': 477201, '353301': 477301, '353501': 477501,
-              '353701': 477701},
-    'buff': {'353300': 477300, '353304': 477304, '353401': 477401,
-             '353403': 477403, '353501': 477501, '353601': 477601},
+    'skill': {
+        '353100': 477100,
+        '353101': 477101,
+        '353111': 477111,
+        '353201': 477201,
+        '353301': 477301,
+        '353501': 477501,
+        '353701': 477701,
+    },
+    'buff': {
+        '353300': 477300,
+        '353304': 477304,
+        '353401': 477401,
+        '353403': 477403,
+        '353501': 477501,
+        '353601': 477601,
+    },
     'scene': {'353205': 477205, '353301': 477301, '353801': 477801},
     # Native passive water-wall ObjInfo(type3), not the unused AINpc graph.
     'npc': {'353201': 477201},
@@ -34,11 +47,15 @@ def item_matches(template_id, tank, exterior):
 
 
 def _matches_map(value):
-    return (isinstance(value, dict)
-            and not set(value) - {'tank', 'skill', 'buff', 'scene', 'npc'}
-            and value.get('tank') == HAI_LINH_EFFECTS['tank']
-            and all(value.get(kind, {}) == HAI_LINH_EFFECTS[kind]
-                    for kind in ('skill', 'buff', 'scene', 'npc')))
+    return (
+        isinstance(value, dict)
+        and not set(value) - {'tank', 'skill', 'buff', 'scene', 'npc'}
+        and value.get('tank') == HAI_LINH_EFFECTS['tank']
+        and all(
+            value.get(kind, {}) == HAI_LINH_EFFECTS[kind]
+            for kind in ('skill', 'buff', 'scene', 'npc')
+        )
+    )
 
 
 def effective_settings(support, effects):
@@ -64,6 +81,8 @@ def validate_source_rows(db):
     """Read on the caller connection, honor last ordinal, never write SQL."""
     row = db.execute(
         'SELECT nType,nContType,iReuseA,iReuseB FROM client_ItemTemplate_table '
-        'WHERE nItemId=? ORDER BY _ordinal DESC LIMIT 1', ('2907913',)).fetchone()
+        'WHERE nItemId=? ORDER BY _ordinal DESC LIMIT 1',
+        ('2907913',),
+    ).fetchone()
     if row is None or tuple(str(v) for v in row) != ('29', '6', '10000079', '10651'):
         raise ValueError('M34: vật phẩm Phù Thủy Hải Linh2907913 khác nguồn đã kiểm.')

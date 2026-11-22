@@ -1,23 +1,25 @@
 """Linux entry point for BangBang Offline."""
+
 from __future__ import annotations
+
 import argparse
 import contextlib
 import fcntl
 import json
 import os
-from pathlib import Path
 import platform
 import socket
 import sqlite3
 import sys
 import threading
-import time
 import uuid
 import webbrowser
-from urllib.request import urlopen, build_opener, ProxyHandler
+from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'server'))
+
 
 def available_port(start):
     for port in range(start, start + 30):
@@ -29,6 +31,7 @@ def available_port(start):
             return port
     raise RuntimeError('Không tìm được cổng local còn trống. Đóng server cũ rồi thử lại.')
 
+
 def health(url, instance):
     if not url.startswith('http://127.0.0.1:'):
         return False
@@ -39,12 +42,14 @@ def health(url, instance):
     except (OSError, ValueError):
         return False
 
+
 def open_pages(url):
     for route in ('/html5/', '/admin/buff/'):
         try:
             webbrowser.open(url + route, new=2)
         except OSError:
             print('Mở trình duyệt tại:', url + route, flush=True)
+
 
 @contextlib.contextmanager
 def project_lock(directory):
@@ -60,6 +65,7 @@ def project_lock(directory):
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+
 def main():
     parser = argparse.ArgumentParser(description='BangBang portable')
     parser.add_argument('--no-browser', action='store_true')
@@ -74,16 +80,24 @@ def main():
         raise RuntimeError('Yêu cầu Python 3.11 trở lên.')
     database = args.database.resolve()
     if not database.is_file():
-        raise RuntimeError('Thiếu database mẫu. Giải nén đầy đủ gói game; không tự tạo hoặc ghi đè save.')
+        raise RuntimeError(
+            'Thiếu database mẫu. Giải nén đầy đủ gói game; không tự tạo hoặc ghi đè save.'
+        )
     os.environ['BB_DATABASE'] = str(database)
     os.environ['BB_ACCELERATION'] = 'auto'
     from cpp_backend import initialize, status
+
     initialize()
     if args.check:
         with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
             if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise RuntimeError('Database không vượt qua kiểm tra toàn vẹn.')
-        print(json.dumps({'python': platform.python_version(), 'database': 'ok', 'combat': status()}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {'python': platform.python_version(), 'database': 'ok', 'combat': status()},
+                ensure_ascii=False,
+            )
+        )
         return 0
     args.state_dir = args.state_dir.resolve()
     ready_file = args.state_dir / 'ready.json'
@@ -98,12 +112,15 @@ def main():
                 if not args.no_browser:
                     open_pages(existing['url'])
                 return 0
-            raise RuntimeError('Bản game này đang chạy hoặc đang khởi động. Xem cửa sổ server đã mở.')
+            raise RuntimeError(
+                'Bản game này đang chạy hoặc đang khởi động. Xem cửa sổ server đã mở.'
+            )
         http_port, native_port = available_port(19083), available_port(49119)
         instance = uuid.uuid4().hex
         os.environ['BB_LAUNCH_ID'] = instance
         base = f'http://127.0.0.1:{http_port}'
-        ready = threading.Event(); stopping = threading.Event()
+        ready = threading.Event()
+        stopping = threading.Event()
         print('BANG BANG — M45 portable + xác nhận EXP dư', flush=True)
         print('Đang khởi động. Giữ cửa sổ này trong khi chơi.', flush=True)
         print('Game:', base + '/html5/', flush=True)
@@ -111,31 +128,56 @@ def main():
         print('Khóa mở web buff:', args.admin_key.resolve(), flush=True)
         print('Ghi log mặc định TẮT. Có thể bật/tắt trong web buff.', flush=True)
         print('Thoát game về sảnh rồi nhấn Ctrl+C tại đây để dừng.', flush=True)
+
         def when_ready():
             for _ in range(180):
-                if stopping.wait(.5):
+                if stopping.wait(0.5):
                     return
                 if not health(base, instance):
                     continue
-                ready_file.write_text(json.dumps(dict(url=base, instance=instance, pid=os.getpid(), native_port=native_port)), encoding='utf-8')
+                ready_file.write_text(
+                    json.dumps(
+                        dict(url=base, instance=instance, pid=os.getpid(), native_port=native_port)
+                    ),
+                    encoding='utf-8',
+                )
                 ready.set()
                 print('SẴN SÀNG — đóng cửa sổ này sẽ dừng server.', flush=True)
                 if not args.no_browser:
                     open_pages(base)
                 return
-            print('Chưa sẵn sàng sau 90 giây. Xem lỗi ở cửa sổ này; chưa tự mở trình duyệt.', flush=True)
+            print(
+                'Chưa sẵn sàng sau 90 giây. Xem lỗi ở cửa sổ này; chưa tự mở trình duyệt.',
+                flush=True,
+            )
+
         worker = threading.Thread(target=when_ready, daemon=True)
         worker.start()
         import app
-        sys.argv = [str(ROOT / 'server/app.py'), '--bind', '127.0.0.1', '--port', str(http_port),
-                    '--html5-local', '--native-port', str(native_port), '--enable-admin-buff',
-                    '--admin-key-file', str(args.admin_key.resolve()), '--log-level', 'WARNING']
+
+        sys.argv = [
+            str(ROOT / 'server/app.py'),
+            '--bind',
+            '127.0.0.1',
+            '--port',
+            str(http_port),
+            '--html5-local',
+            '--native-port',
+            str(native_port),
+            '--enable-admin-buff',
+            '--admin-key-file',
+            str(args.admin_key.resolve()),
+            '--log-level',
+            'WARNING',
+        ]
         try:
             app.main()
         finally:
-            stopping.set();worker.join(timeout=2)
+            stopping.set()
+            worker.join(timeout=2)
             ready_file.unlink(missing_ok=True)
         return 0 if ready.is_set() else 1
+
 
 if __name__ == '__main__':
     try:

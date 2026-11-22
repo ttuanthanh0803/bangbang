@@ -4,12 +4,12 @@ Recipients are actor IDs assigned by the room authority, never client input.
 Packets remain ordinary two-item tuples for the legacy single-player path.
 The shared service removes metadata before presentation/framing.
 """
+
 import struct
 
 
 def human(actor):
-    return bool(not actor.info.get('npc_template')
-                and actor.info.get('human', actor.id == 1))
+    return bool(not actor.info.get('npc_template') and actor.info.get('human', actor.id == 1))
 
 
 class TargetedPacket(tuple):
@@ -31,8 +31,14 @@ def other_viewers(actor, packet):
 def friendly(actor, packet):
     """Hidden traps are visible only to the placing actor's own camp."""
     if actor.arena.state.get('multiplayer_players'):
-        return [TargetedPacket(*packet, viewers=(a.id for a in actor.arena.actors.values()
-                                                  if human(a) and a.camp == actor.camp))]
+        return [
+            TargetedPacket(
+                *packet,
+                viewers=(
+                    a.id for a in actor.arena.actors.values() if human(a) and a.camp == actor.camp
+                ),
+            )
+        ]
     return [packet] if actor.camp == actor.arena.player.camp else []
 
 
@@ -40,7 +46,9 @@ def for_viewer(packets, actor):
     result = []
     for packet in packets:
         viewers = getattr(packet, 'viewers', None)
-        if (viewers is not None and actor.id not in viewers) or actor.id in getattr(packet, 'exclude', ()):
+        if (viewers is not None and actor.id not in viewers) or actor.id in getattr(
+            packet, 'exclude', ()
+        ):
             continue
         mid, body = packet
         # Existing kits use the native local-slot form for actor 1. Every

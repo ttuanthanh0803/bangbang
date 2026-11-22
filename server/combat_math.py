@@ -9,9 +9,11 @@ Python 3.10+; standard library only. Numeric inputs are int, str, Decimal.
 Float/None/non-finite values fail rather than silently choosing a coefficient.
 See tai_lieu/01_LUAT_TOAN_HIEU_LUC.md for scope, ordering and authored design choices.
 """
+
 from __future__ import annotations
+
 from dataclasses import dataclass, replace
-from decimal import Decimal, Context, ROUND_HALF_UP, localcontext
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 from functools import wraps
 from typing import Callable, Iterable, Mapping, TypeAlias, TypeVar
 
@@ -24,6 +26,7 @@ K = Decimal('300')
 F = TypeVar('F', bound=Callable)
 RULESET_SOURCE = 'balance_v1_provisional'
 
+
 class UnresolvedFormula(ValueError):
     """A semantic decision is missing. Do not run the associated skill branch."""
 
@@ -33,6 +36,7 @@ def deterministic(fn: F) -> F:
     def call(*args, **kwargs):
         with localcontext(CTX):
             return fn(*args, **kwargs)
+
     return call  # type: ignore[return-value]
 
 
@@ -48,7 +52,9 @@ def D(value: Number) -> Decimal:
 def positive(value: Number, *, allow_zero: bool = True) -> Decimal:
     n = D(value)
     if n < 0 or (not allow_zero and n == 0):
-        raise ValueError('Expected a nonnegative number.' if allow_zero else 'Expected a positive number.')
+        raise ValueError(
+            'Expected a nonnegative number.' if allow_zero else 'Expected a positive number.'
+        )
     return n
 
 
@@ -71,14 +77,20 @@ def quantize(value: Number) -> Decimal:
 
 
 @deterministic
-def stat(base: Number, *, flat_pre: Iterable[Number] = (),
-         percent_add: Iterable[Number] = (), independent_multipliers: Iterable[Number] = (),
-         flat_post: Iterable[Number] = (), lower_bound: Number | None = 0) -> Decimal:
+def stat(
+    base: Number,
+    *,
+    flat_pre: Iterable[Number] = (),
+    percent_add: Iterable[Number] = (),
+    independent_multipliers: Iterable[Number] = (),
+    flat_post: Iterable[Number] = (),
+    lower_bound: Number | None = 0,
+) -> Decimal:
     """One stat. Generic and specific modifiers enter the same additive pool.
     Use lower_bound=None for armor debuffs that are allowed to make armor negative.
     The caller must resolve modifier stacking/deduplication before this function.
     """
-    value = (D(base) + sum((D(x) for x in flat_pre), ZERO))
+    value = D(base) + sum((D(x) for x in flat_pre), ZERO)
     value *= max(ZERO, ONE + sum((D(x) for x in percent_add), ZERO))
     for factor in independent_multipliers:
         value *= positive(factor)
@@ -89,9 +101,14 @@ def stat(base: Number, *, flat_pre: Iterable[Number] = (),
 
 
 @deterministic
-def effective_armor(armor: Number, *, reduction_pct: Number = 0,
-                    reduction_flat: Number = 0, penetration_pct: Number = 0,
-                    penetration_flat: Number = 0) -> Decimal:
+def effective_armor(
+    armor: Number,
+    *,
+    reduction_pct: Number = 0,
+    reduction_flat: Number = 0,
+    penetration_pct: Number = 0,
+    penetration_flat: Number = 0,
+) -> Decimal:
     a = D(armor) * (ONE - fraction(reduction_pct)) - positive(reduction_flat)
     pp, pf = fraction(penetration_pct), positive(penetration_flat)
     # Penetration cannot create negative armor or strengthen an existing negative debuff.
@@ -112,16 +129,27 @@ def armor_multiplier(effective: Number, *, armor_constant: Number = K) -> Decima
 
 
 @deterministic
-def damage_amount(raw: Number, *, school: str, armor: Number = 0,
-                  reduction_pct: Number = 0, reduction_flat: Number = 0,
-                  penetration_pct: Number = 0, penetration_flat: Number = 0,
-                  source_condition_multiplier: Number = 1,
-                  target_class_multiplier: Number = 1,
-                  outgoing_bonus: Number = 0, incoming_bonus: Number = 0,
-                  reductions: Iterable[Number] = (), critical: bool = False,
-                  can_critical: bool = False, critical_multiplier: Number = 2,
-                  immune: bool = False, inverse_armor: bool = False,
-                  armor_constant: Number = K) -> Decimal:
+def damage_amount(
+    raw: Number,
+    *,
+    school: str,
+    armor: Number = 0,
+    reduction_pct: Number = 0,
+    reduction_flat: Number = 0,
+    penetration_pct: Number = 0,
+    penetration_flat: Number = 0,
+    source_condition_multiplier: Number = 1,
+    target_class_multiplier: Number = 1,
+    outgoing_bonus: Number = 0,
+    incoming_bonus: Number = 0,
+    reductions: Iterable[Number] = (),
+    critical: bool = False,
+    can_critical: bool = False,
+    critical_multiplier: Number = 2,
+    immune: bool = False,
+    inverse_armor: bool = False,
+    armor_constant: Number = K,
+) -> Decimal:
     """Returns potential damage BEFORE shields and HP, rounded at event commit.
 
     For true damage V1 bypasses armor/critical/general amps/reductions, but retains
@@ -142,10 +170,13 @@ def damage_amount(raw: Number, *, school: str, armor: Number = 0,
     if critical and (not can_critical or school == 'true'):
         raise ValueError('This packet is not eligible to critical strike.')
     # Validate even in immune branches, so bad data cannot hide behind immunity.
-    armor_value = effective_armor(armor, reduction_pct=reduction_pct,
-                                  reduction_flat=reduction_flat,
-                                  penetration_pct=penetration_pct,
-                                  penetration_flat=penetration_flat)
+    armor_value = effective_armor(
+        armor,
+        reduction_pct=reduction_pct,
+        reduction_flat=reduction_flat,
+        penetration_pct=penetration_pct,
+        penetration_flat=penetration_flat,
+    )
     rs = [fraction(x) for x in reductions]
     value = raw * positive(source_condition_multiplier) * positive(target_class_multiplier)
     out_factor, in_factor = max(ZERO, ONE + D(outgoing_bonus)), max(ZERO, ONE + D(incoming_bonus))
@@ -155,8 +186,11 @@ def damage_amount(raw: Number, *, school: str, armor: Number = 0,
         value *= cm if critical else ONE
         if inverse_armor:
             # Q69: use reduced armor before penetration; replace this stage.
-            a = max(ZERO,effective_armor(armor,reduction_pct=reduction_pct,reduction_flat=reduction_flat))
-            armor_factor = ONE+a/(armor_k+a)
+            a = max(
+                ZERO,
+                effective_armor(armor, reduction_pct=reduction_pct, reduction_flat=reduction_flat),
+            )
+            armor_factor = ONE + a / (armor_k + a)
         else:
             armor_factor = armor_multiplier(armor_value, armor_constant=armor_k)
         value *= out_factor * armor_factor * in_factor
@@ -186,8 +220,15 @@ class HitResult:
 
 
 @deterministic
-def apply_damage(amount: Number, hp: Number, shields: Iterable[Shield] = (), *,
-                 school: str, now_ms: int = 0, hp_floor: Number = 0) -> HitResult:
+def apply_damage(
+    amount: Number,
+    hp: Number,
+    shields: Iterable[Shield] = (),
+    *,
+    school: str,
+    now_ms: int = 0,
+    hp_floor: Number = 0,
+) -> HitResult:
     """Specialized shields -> all shields; each group earlier expiry -> stable id.
     This pure reducer emits break/kill facts. It does not dispatch combat triggers.
     Expired shields are removed without a break event. Dead targets stay dead.
@@ -212,10 +253,20 @@ def apply_damage(amount: Number, hp: Number, shields: Iterable[Shield] = (), *,
         if s.expires_ms > now_ms and value > 0:
             remaining[s.shield_id] = replace(s, remaining=value)
     if health == 0:
-        return HitResult(potential, quantize(0), quantize(0), health, quantize(0), False,
-                         tuple(remaining.values()), ())
-    matching = sorted((s for s in remaining.values() if s.school in {'all', school}),
-                      key=lambda s: (s.school == 'all', s.expires_ms, s.shield_id))
+        return HitResult(
+            potential,
+            quantize(0),
+            quantize(0),
+            health,
+            quantize(0),
+            False,
+            tuple(remaining.values()),
+            (),
+        )
+    matching = sorted(
+        (s for s in remaining.values() if s.school in {'all', school}),
+        key=lambda s: (s.school == 'all', s.expires_ms, s.shield_id),
+    )
     left, absorbed, broken = potential, ZERO, []
     for s in matching:
         used = min(D(s.remaining), left)
@@ -231,8 +282,16 @@ def apply_damage(amount: Number, hp: Number, shields: Iterable[Shield] = (), *,
             break
     lost = min(left, max(ZERO, health - floor))
     after = health - lost
-    return HitResult(potential, absorbed, lost, after, left - lost, after == 0 and health > 0,
-                     tuple(remaining.values()), tuple(broken))
+    return HitResult(
+        potential,
+        absorbed,
+        lost,
+        after,
+        left - lost,
+        after == 0 and health > 0,
+        tuple(remaining.values()),
+        tuple(broken),
+    )
 
 
 @dataclass(frozen=True)
@@ -244,10 +303,21 @@ class HealResult:
 
 
 @deterministic
-def heal(raw: Number, hp: Number, max_hp: Number, *, outgoing_bonus: Number = 0,
-         incoming_bonus: Number = 0, wound_reductions: Iterable[Number] = ()) -> HealResult:
+def heal(
+    raw: Number,
+    hp: Number,
+    max_hp: Number,
+    *,
+    outgoing_bonus: Number = 0,
+    incoming_bonus: Number = 0,
+    wound_reductions: Iterable[Number] = (),
+) -> HealResult:
     """No revival, critical strikes, armor, or automatic overheal-to-shield conversion."""
-    amount, current, maximum = positive(raw), quantize(positive(hp)), quantize(positive(max_hp, allow_zero=False))
+    amount, current, maximum = (
+        positive(raw),
+        quantize(positive(hp)),
+        quantize(positive(max_hp, allow_zero=False)),
+    )
     if maximum <= 0 or current > maximum:
         raise ValueError('Invalid HP state.')
     amount *= max(ZERO, ONE + D(outgoing_bonus)) * max(ZERO, ONE + D(incoming_bonus))
@@ -269,7 +339,11 @@ def heal_conversion(actual_enemy_hp_loss: Number, ratio: Number) -> Decimal:
 
 @deterministic
 def hp_after_max_change(hp: Number, old_max: Number, new_max: Number) -> Decimal:
-    current, old, new = positive(hp), positive(old_max, allow_zero=False), positive(new_max, allow_zero=False)
+    current, old, new = (
+        positive(hp),
+        positive(old_max, allow_zero=False),
+        positive(new_max, allow_zero=False),
+    )
     if current > old:
         raise ValueError('HP exceeds old maximum.')
     # Arithmetic only; does not emit a heal/loss event.
@@ -277,7 +351,9 @@ def hp_after_max_change(hp: Number, old_max: Number, new_max: Number) -> Decimal
 
 
 @deterministic
-def atomic_ratio_swap(hp_a: Number, max_a: Number, hp_b: Number, max_b: Number) -> tuple[Decimal, Decimal]:
+def atomic_ratio_swap(
+    hp_a: Number, max_a: Number, hp_b: Number, max_b: Number
+) -> tuple[Decimal, Decimal]:
     """Abstract ally-ratio primitive; Dracula's enemy branch is in mechanics.py.
     Input states must be captured simultaneously by the skill executor.
     """
@@ -330,7 +406,9 @@ def reduce_cooldown_flat(remaining_ms: int, amount_ms: int) -> int:
 
 
 @deterministic
-def reduce_cooldown_percent(remaining_ms: int, ratio: Number, *, basis: str, base_ms: int | None = None) -> int:
+def reduce_cooldown_percent(
+    remaining_ms: int, ratio: Number, *, basis: str, base_ms: int | None = None
+) -> int:
     int_ms(remaining_ms)
     r = fraction(ratio)
     if basis == 'remaining':
@@ -338,7 +416,9 @@ def reduce_cooldown_percent(remaining_ms: int, ratio: Number, *, basis: str, bas
     elif basis == 'base' and base_ms is not None:
         b = int_ms(base_ms)
     else:
-        raise UnresolvedFormula('A percent cooldown reduction requires explicit base/remaining basis.')
+        raise UnresolvedFormula(
+            'A percent cooldown reduction requires explicit base/remaining basis.'
+        )
     value = max(ZERO, D(remaining_ms) - D(b) * r)
     return int(value.to_integral_value(rounding='ROUND_CEILING'))
 
@@ -352,7 +432,9 @@ class Charges:
     gap_remaining_ms: int = 0
 
     def __post_init__(self):
-        if any(isinstance(x, bool) or not isinstance(x, int) for x in [self.maximum, self.available]):
+        if any(
+            isinstance(x, bool) or not isinstance(x, int) for x in [self.maximum, self.available]
+        ):
             raise ValueError('Charges must be integers.')
         if not self.maximum >= self.available >= 0 or self.maximum < 1:
             raise ValueError('Invalid charge count.')
@@ -370,9 +452,12 @@ class Charges:
         int_ms(use_gap_ms)
         if self.available == 0 or self.gap_remaining_ms > 0:
             raise ValueError('Skill is not ready.')
-        return replace(self, available=self.available - 1,
-                       remaining_ms=self.recharge_ms if self.available == self.maximum else self.remaining_ms,
-                       gap_remaining_ms=use_gap_ms)
+        return replace(
+            self,
+            available=self.available - 1,
+            remaining_ms=self.recharge_ms if self.available == self.maximum else self.remaining_ms,
+            gap_remaining_ms=use_gap_ms,
+        )
 
     def advance(self, elapsed_ms: int) -> Charges:
         dt = int_ms(elapsed_ms)
@@ -387,8 +472,12 @@ class Charges:
         return replace(self, available=available, remaining_ms=timer, gap_remaining_ms=gap)
 
     def reset(self, *, clear_gap: bool) -> Charges:
-        return replace(self, available=self.maximum, remaining_ms=None,
-                       gap_remaining_ms=0 if clear_gap else self.gap_remaining_ms)
+        return replace(
+            self,
+            available=self.maximum,
+            remaining_ms=None,
+            gap_remaining_ms=0 if clear_gap else self.gap_remaining_ms,
+        )
 
 
 @dataclass(frozen=True)
@@ -404,12 +493,20 @@ def active_skin_types(tank_id: str, skins: Iterable[OwnedSkin]) -> frozenset[int
     Ownership/time validity are external inputs, not guessed from item lifetime.
     The equipped skin is deliberately absent from this API.
     """
-    qualities = {s.quality for s in skins if s.tank_id == tank_id and s.owned and s.activity_valid and s.quality in {2,3,4,5}}
+    qualities = {
+        s.quality
+        for s in skins
+        if s.tank_id == tank_id and s.owned and s.activity_valid and s.quality in {2, 3, 4, 5}
+    }
     active = {q - 1 for q in qualities}
-    if len(qualities) >= 1: active.add(11)
-    if len(qualities) >= 2: active.add(12)
-    if len(qualities) >= 3 and 5 in qualities: active.add(13)
-    if len(qualities) == 4: active.add(14)
+    if len(qualities) >= 1:
+        active.add(11)
+    if len(qualities) >= 2:
+        active.add(12)
+    if len(qualities) >= 3 and 5 in qualities:
+        active.add(13)
+    if len(qualities) == 4:
+        active.add(14)
     return frozenset(active)
 
 
@@ -439,5 +536,4 @@ def skin_bonuses(tank_id: str, active_types: Iterable[int], typed_rows: Iterable
             bucket[attr] = bucket.get(attr, ZERO) + D(row['amount'])
         else:
             raise UnresolvedFormula('Triggered skin row has no reviewed adapter.')
-    return {'percent_add':pct, 'flat_pre':flat, 'born_buff_ids':sorted(buffs)}
-
+    return {'percent_add': pct, 'flat_pre': flat, 'born_buff_ids': sorted(buffs)}

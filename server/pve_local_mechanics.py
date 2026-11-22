@@ -27,7 +27,10 @@ def enabled(arena):
     profile = arena.state.get('battle', {}).get('pve_balance') or {}
     version = profile.get('local_mechanics_version')
     expected = SOURCE_SHA256.get(arena.geometry.id)
-    return (type(version) is int and version == VERSION
-            and profile.get('map_id') == arena.geometry.id
-            and expected is not None
-            and arena.geometry.data.get('source', {}).get('sha256') == expected)
+    return (
+        type(version) is int
+        and version == VERSION
+        and profile.get('map_id') == arena.geometry.id
+        and expected is not None
+        and arena.geometry.data.get('source', {}).get('sha256') == expected
+    )

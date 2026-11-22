@@ -5,6 +5,7 @@ not a perception decision: advance it when the current native 24px walk ends,
 and invalidate only the path to an obsolete patrol waypoint. Previously the
 ordinary 1s A* cache left each short leg waiting after its path was exhausted.
 """
+
 import math
 import struct
 
@@ -20,10 +21,16 @@ def patrol_goal(arena, actor, now, *, air_arrival=12):
         return advance(arena, actor, now)
     # Do not consume authored points or random graph edges during a movement,
     # CC or stationary state. Continue the selected route at the next boundary.
-    if (actor.motion and actor.motion[3] > now or actor.blocked('move', now)
-            or actor.info.get('pve_stationary') or actor._speed(now) <= 0):
+    if (
+        actor.motion
+        and actor.motion[3] > now
+        or actor.blocked('move', now)
+        or actor.info.get('pve_stationary')
+        or actor._speed(now) <= 0
+    ):
         return brain.get('goal', actor.position_at(now))
     from bot_ai import Navigation
+
     flying = actor.info.get('pve_flying')
     if not flying and not hasattr(arena, 'navigation'):
         arena.navigation = Navigation(arena.geometry)
@@ -61,39 +68,56 @@ def flight_move(arena, actor, brain, goal, now):
     make an overshooting24px endpoint legal. Never shorten MOVE_NORMAL or snap
     the aircraft to an arbitrary point.
     """
-    if (arena.pk['finished'] or not actor.alive or actor.in_stasis()
-            or goal is None or not actor.info.get('pve_flying')
-            or actor.info.get('pve_stationary') or actor.blocked('move', now)
-            or actor.motion and actor.motion[3] > now or actor._speed(now) <= 0):
+    if (
+        arena.pk['finished']
+        or not actor.alive
+        or actor.in_stasis()
+        or goal is None
+        or not actor.info.get('pve_flying')
+        or actor.info.get('pve_stationary')
+        or actor.blocked('move', now)
+        or actor.motion
+        and actor.motion[3] > now
+        or actor._speed(now) <= 0
+    ):
         return []
     if len(goal) != 2 or not all(math.isfinite(v) for v in goal):
         return []
     from battle_runtime import DIRECTIONS
     from combat_protocol import scene
+
     pos = actor.position_at(now)
     goal = arena.geometry.clamp_tank_position(goal)
     distance = math.dist(pos, goal)
     if distance <= 12:
         return []
-    friends = [a.position_at(now) for a in arena.actors.values()
-               if a is not actor and a.alive and a.camp == actor.camp
-               and not a.info.get('map_object') and math.dist(pos, a.position_at(now)) < 240]
+    friends = [
+        a.position_at(now)
+        for a in arena.actors.values()
+        if a is not actor
+        and a.alive
+        and a.camp == actor.camp
+        and not a.info.get('map_object')
+        and math.dist(pos, a.position_at(now)) < 240
+    ]
     choices = []
     for direction, (dx, dy) in enumerate(DIRECTIONS[:8]):
-        end = (pos[0]+24*dx, pos[1]+24*dy)
-        if (arena.geometry.clamp_tank_position(end) != end
-                or not arena.geometry.in_playable_region(end)
-                or math.dist(end, goal) >= distance):
+        end = (pos[0] + 24 * dx, pos[1] + 24 * dy)
+        if (
+            arena.geometry.clamp_tank_position(end) != end
+            or not arena.geometry.in_playable_region(end)
+            or math.dist(end, goal) >= distance
+        ):
             continue
-        if any(math.dist(end, p) < min(64, math.dist(pos, p)-1) for p in friends):
+        if any(math.dist(end, p) < min(64, math.dist(pos, p) - 1) for p in friends):
             continue
         choices.append((math.dist(end, goal), direction, end))
     if not choices:
         return []
     _, direction, end = min(choices)
     speed = actor._speed(now)
-    duration = max(1, round(math.dist(pos, end)*1000/speed))
-    actor.position, actor.motion = end, (pos, end, now, now+duration)
+    duration = max(1, round(math.dist(pos, end) * 1000 / speed))
+    actor.position, actor.motion = end, (pos, end, now, now + duration)
     actor.motion_kind = 0
     return [scene(moves=(struct.pack('<IhhhBB', actor.id, *pos, speed, direction, 0),))]
 
@@ -101,10 +125,10 @@ def flight_move(arena, actor, brain, goal, now):
 def move(arena, actor, brain, now):
     """Execute the selected PvE goal using native speed/CC/collision/spacing."""
     goal = brain.get('goal')
-    if (arena.pk['finished'] or not actor.alive or goal is None
-            or actor.info.get('pve_stationary')):
+    if arena.pk['finished'] or not actor.alive or goal is None or actor.info.get('pve_stationary'):
         return []
     from bot_ai import walk
+
     # Traps already have their separately verified boundary-advance policy in
     # bot_ai.walk. Do not modify it or turn combat movement into patrol.
     patrol = brain.get('pve_patrolling', False) and not actor.info.get('pve_trap')
@@ -126,18 +150,26 @@ def move(arena, actor, brain, now):
         return []
     pos = actor.position_at(now)
     correction = []
-    if (ready and not actor.blocked('move', now) and actor._speed(now) > 0
-            and tuple(pos) == tuple(actor.spawn) and math.dist(pos, goal) >= 20
-            and not actor.info.get('pve_trap') and not arena.geometry.can_walk_to(pos)):
+    if (
+        ready
+        and not actor.blocked('move', now)
+        and actor._speed(now) > 0
+        and tuple(pos) == tuple(actor.spawn)
+        and math.dist(pos, goal) >= 20
+        and not actor.info.get('pve_trap')
+        and not arena.geometry.can_walk_to(pos)
+    ):
         # A strict swept walk cannot start inside an object. Preserve M41's
         # authored-spawn egress (31303/601 clips its cover by2px) through the
         # shared shallow-overlap repair, never by allowing a walk through it.
         # Only an exact initial pose can take this route. Deep/multi-wall or
         # occupied exits stay blocked; scripted traps keep their own placement.
         water = arena.water_rects(now)
-        occupied = [a.position_at(now) for a in arena.actors.values()
-                    if a is not actor and a.alive and a.camp == actor.camp
-                    and not a.info.get('map_object')]
+        occupied = [
+            a.position_at(now)
+            for a in arena.actors.values()
+            if a is not actor and a.alive and a.camp == actor.camp and not a.info.get('map_object')
+        ]
         repaired = arena.geometry.recover_walk_position(pos, water, occupied)
         if repaired is not None and tuple(repaired) != tuple(pos):
             actor.position, actor.motion = tuple(repaired), None

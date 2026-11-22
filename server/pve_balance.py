@@ -5,9 +5,10 @@ and the exact final-boss HP reference, not claimed as recovered server code.
 Each new run freezes its five rows and multipliers before BattleArena starts.
 Old runs lacking that contract keep the old role-only lookup on resume.
 """
+
+import json
 from copy import deepcopy
 from functools import lru_cache
-import json
 from pathlib import Path
 
 from combat_data import table_row
@@ -38,6 +39,7 @@ def _positive(value, label):
 @lru_cache(maxsize=1)
 def _config():
     path = Path(__file__).with_name('pve_balance_config.json')
+
     def unique(pairs):
         out = {}
         for key, value in pairs:
@@ -45,16 +47,26 @@ def _config():
                 raise ValueError('Duplicate PvE balance key: ' + key)
             out[key] = value
         return out
+
     config = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
-    if (type(config.get('schema')) is not int or config['schema'] != 1
-            or type(config.get('version')) is not int or config['version'] not in (1, 2)):
+    if (
+        type(config.get('schema')) is not int
+        or config['schema'] != 1
+        or type(config.get('version')) is not int
+        or config['version'] not in (1, 2)
+    ):
         raise ValueError('Unsupported PvE balance configuration')
     if config.get('npc_armor_curve') != 'source_iK_target_only_v1':
         raise ValueError('Unsupported PvE armor curve')
-    result = dict(npc_armor_curve=config['npc_armor_curve'],
-                  **{key: _positive(config[key], key) for key in MULTIPLIERS})
+    result = dict(
+        npc_armor_curve=config['npc_armor_curve'],
+        **{key: _positive(config[key], key) for key in MULTIPLIERS},
+    )
     if config['version'] == 2:
-        if type(config.get('bomb_puzzles_version')) is not int or config['bomb_puzzles_version'] != 1:
+        if (
+            type(config.get('bomb_puzzles_version')) is not int
+            or config['bomb_puzzles_version'] != 1
+        ):
             raise ValueError('Unsupported PvE bomb puzzle rule')
         result.update({key: _positive(config[key], key) for key in ENEMY_MULTIPLIERS})
         result['bomb_puzzles_version'] = config['bomb_puzzles_version']
@@ -94,15 +106,21 @@ def profile_for_room(room):
             row[field] = str(value)
         row['nLevelId'] = str(key)
         levels[str(role)] = row
-    return dict(version=1, map_id=room['map_id'], requested_map_id=requested,
-                local_mechanics_version=1,
-                pve_tactics_version=1,
-                pve_boss_tactics_version=1,
-                pve_mob_tactics_version=1,
-                difficulty=room.get('pve_difficulty', 0), quality=quality,
-                recommended_power=int(map_row.get('nBoosterAttack') or 489),
-                minimum_power=int(map_row.get('nBoosterAttackMin') or 489),
-                levels=levels, **deepcopy(_config()))
+    return dict(
+        version=1,
+        map_id=room['map_id'],
+        requested_map_id=requested,
+        local_mechanics_version=1,
+        pve_tactics_version=1,
+        pve_boss_tactics_version=1,
+        pve_mob_tactics_version=1,
+        difficulty=room.get('pve_difficulty', 0),
+        quality=quality,
+        recommended_power=int(map_row.get('nBoosterAttack') or 489),
+        minimum_power=int(map_row.get('nBoosterAttackMin') or 489),
+        levels=levels,
+        **deepcopy(_config()),
+    )
 
 
 def frozen_profile(arena):
@@ -110,10 +128,13 @@ def frozen_profile(arena):
     if profile is None:
         return None
     room = arena.state.get('room') or {}
-    if (profile.get('version') != 1 or profile.get('map_id') != arena.geometry.id
-            or profile.get('requested_map_id') != requested_map(room)
-            or profile.get('difficulty') != room.get('pve_difficulty', 0)
-            or profile.get('npc_armor_curve') != 'source_iK_target_only_v1'):
+    if (
+        profile.get('version') != 1
+        or profile.get('map_id') != arena.geometry.id
+        or profile.get('requested_map_id') != requested_map(room)
+        or profile.get('difficulty') != room.get('pve_difficulty', 0)
+        or profile.get('npc_armor_curve') != 'source_iK_target_only_v1'
+    ):
         raise ValueError('Invalid frozen PvE balance contract')
     return profile
 

@@ -1,4 +1,5 @@
 """Native avatar/background shop. One permanent item for 100 silver, SQLite atomicity."""
+
 from __future__ import annotations
 
 import json
@@ -19,20 +20,24 @@ CAPACITY = {4: 100, 7: 80}
 
 
 def _get(db, key, default=None):
-    row = db.execute('SELECT value FROM settings WHERE name=?', (storage.setting_key(key),)).fetchone()
+    row = db.execute(
+        'SELECT value FROM settings WHERE name=?', (storage.setting_key(key),)
+    ).fetchone()
     return json.loads(row[0]) if row else default
 
 
 def _set(db, key, value):
-    db.execute('INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',
-               (storage.setting_key(key), json.dumps(value, ensure_ascii=False, separators=(',', ':'))))
+    db.execute(
+        'INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',
+        (storage.setting_key(key), json.dumps(value, ensure_ascii=False, separators=(',', ':'))),
+    )
 
 
 def currency_offset(body):
     # CHAR_BASIC: 126 fixed bytes followed by name and character UUID (UTF).
     pos = 126
     for _ in range(2):
-        size, = struct.unpack_from('<H', body, pos)
+        (size,) = struct.unpack_from('<H', body, pos)
         pos += 2 + size
     if pos + 24 > len(body):
         raise ValueError('Truncated native character data')
@@ -44,12 +49,22 @@ def initialize():
     with storage.connection(write=True) as db:
         if _get(db, PROFILE) is not None:
             return
-        frame = next(bytes(r[0]) for r in db.execute('SELECT frame FROM lobby_frames ORDER BY ordinal')
-                     if struct.unpack_from('<H', r[0], 2)[0] == 1016)
+        frame = next(
+            bytes(r[0])
+            for r in db.execute('SELECT frame FROM lobby_frames ORDER BY ordinal')
+            if struct.unpack_from('<H', r[0], 2)[0] == 1016
+        )
         body = frame[8:]
         avatar, decorate = struct.unpack_from('<II', body, 52)
-        _set(db, PROFILE, dict(avatar=avatar, decorate=decorate,
-                              currency=list(struct.unpack_from('<6i', body, currency_offset(body)))))
+        _set(
+            db,
+            PROFILE,
+            dict(
+                avatar=avatar,
+                decorate=decorate,
+                currency=list(struct.unpack_from('<6i', body, currency_offset(body))),
+            ),
+        )
 
 
 def snapshot(db=None):
@@ -76,8 +91,9 @@ def login_payload(mid, body, profile):
 def shop_query(qs):
     """Zero-based paging, native first/second labels; only the two cosmetic tabs."""
     try:
-        gt, st, page, size = (int(qs.get(k, [str(d)])[0]) for k, d in
-                              (('gt', 3), ('st', 1), ('p', 0), ('r', 3)))
+        gt, st, page, size = (
+            int(qs.get(k, [str(d)])[0]) for k, d in (('gt', 3), ('st', 1), ('p', 0), ('r', 3))
+        )
     except (ValueError, TypeError, IndexError):
         gt, st, page, size = 0, 0, 0, 3
     size, page = max(1, min(size, 100)), max(0, page)
@@ -86,13 +102,31 @@ def shop_query(qs):
         rows = [r for r in catalog.values() if r['label'] == gt and st == 1]
     rows.sort(key=lambda r: r['id'])
     xml = ET.Element('query', amount=str(len(rows)), cur_time=str(int(time.time())))
-    for row in rows[page * size:(page + 1) * size]:
-        values = dict(goods_id=GOODS_BASE + row['id'], template_oid=row['id'],
-                      slot_no=0, first_label=gt, second_label=1,
-                      goods_type=3 if gt == 3 else 8, coin_type=SILVER,
-                      price1=PRICE, price2=0, price3=0, count_1=0, count_2=0, count_3=0,
-                      coin_type2=0, is_agio=0, is_new=0, is_hot=0, is_limit_time=0,
-                      is_limit_count=0, limit_level=0, vip_level=0, can_use_gift=0)
+    for row in rows[page * size : (page + 1) * size]:
+        values = dict(
+            goods_id=GOODS_BASE + row['id'],
+            template_oid=row['id'],
+            slot_no=0,
+            first_label=gt,
+            second_label=1,
+            goods_type=3 if gt == 3 else 8,
+            coin_type=SILVER,
+            price1=PRICE,
+            price2=0,
+            price3=0,
+            count_1=0,
+            count_2=0,
+            count_3=0,
+            coin_type2=0,
+            is_agio=0,
+            is_new=0,
+            is_hot=0,
+            is_limit_time=0,
+            is_limit_count=0,
+            limit_level=0,
+            vip_level=0,
+            can_use_gift=0,
+        )
         ET.SubElement(xml, 'row', {k: str(v) for k, v in values.items()})
     return ET.tostring(xml, encoding='utf-8', xml_declaration=True)
 
@@ -118,8 +152,14 @@ def _buy(payload):
             raise ValueError('Yêu cầu thanh toán không hợp lệ.')
         coins[key] = val
     _end(payload, 22 + n * 8)
-    if (kind != 1 or coin != SILVER or price != PRICE or count != 1
-            or coins.get(SILVER) != PRICE or any(v for k, v in coins.items() if k != SILVER)):
+    if (
+        kind != 1
+        or coin != SILVER
+        or price != PRICE
+        or count != 1
+        or coins.get(SILVER) != PRICE
+        or any(v for k, v in coins.items() if k != SILVER)
+    ):
         raise ValueError('Mỗi avatar/nền mua một lần, giá 100 bạc và sở hữu vĩnh viễn.')
     return goods - GOODS_BASE
 
@@ -128,11 +168,16 @@ def _use(payload, state):
     container, slot, size = struct.unpack_from('<IhH', payload)
     if size > 200:
         raise ValueError('Yêu cầu sử dụng không hợp lệ.')
-    target = payload[8:8 + size].decode('utf-8')
+    target = payload[8 : 8 + size].decode('utf-8')
     count, auto = struct.unpack_from('<iB', payload, 8 + size)
     _end(payload, 13 + size)
-    if (container not in CAPACITY or slot < (-1 if container == 7 else 0) or count not in (0, 1) or auto
-            or target not in ('', state['char_uuid'])):
+    if (
+        container not in CAPACITY
+        or slot < (-1 if container == 7 else 0)
+        or count not in (0, 1)
+        or auto
+        or target not in ('', state['char_uuid'])
+    ):
         raise ValueError('Chỉ hỗ trợ chọn avatar/nền đã sở hữu cho nhân vật của bạn.')
     return container, slot
 
@@ -161,12 +206,19 @@ def apply(state, mid, payload, db):
             if slot is None:
                 raise ValueError('Túi avatar/nền đã đầy.')
             item = dict.fromkeys(inventory.FIELDS, 0)
-            item.update(uuid='cosmetic-' + uuid.uuid4().hex, template_id=request, count=1,
-                        create_time=int(time.time()), slot_no=slot)
+            item.update(
+                uuid='cosmetic-' + uuid.uuid4().hex,
+                template_id=request,
+                count=1,
+                create_time=int(time.time()),
+                slot_no=slot,
+            )
             items.append(item)
             profile['currency'][1] -= PRICE
-            packets = [(1039, struct.pack('<HH6i', 2, 0, *profile['currency'])),
-                       (1100, inventory.list_payload(container, [item], notify_type=2))]
+            packets = [
+                (1039, struct.pack('<HH6i', 2, 0, *profile['currency'])),
+                (1100, inventory.list_payload(container, [item], notify_type=2)),
+            ]
             packets.append(tip(mid, 'Đã mua vĩnh viễn. Vào Túi đồ để chọn sử dụng.'))
         else:
             container, slot = request
@@ -182,9 +234,12 @@ def apply(state, mid, payload, db):
             profile[key] = 0 if removing else item['template_id']
             for other in items:
                 other['ext_flag'] = (other['ext_flag'] & ~32) | (32 if other is item else 0)
-            packets = [(1100, inventory.list_payload(container, items)),
-                       (1023, struct.pack('<I', profile[key])) if container == 4 else
-                       (85, struct.pack('<BIH', 1, profile[key], 0))]
+            packets = [
+                (1100, inventory.list_payload(container, items)),
+                (1023, struct.pack('<I', profile[key]))
+                if container == 4
+                else (85, struct.pack('<BIH', 1, profile[key], 0)),
+            ]
         inventory.save(containers, db)
         _set(db, PROFILE, profile)
         db.commit()
@@ -192,7 +247,11 @@ def apply(state, mid, payload, db):
         return packets, None
     except (ValueError, UnicodeError, struct.error) as exc:
         db.rollback()
-        message = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else 'Yêu cầu shop không hợp lệ.'
+        message = (
+            str(exc)
+            if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+            else 'Yêu cầu shop không hợp lệ.'
+        )
         return [tip(mid, message)], message
     except BaseException:
         db.rollback()

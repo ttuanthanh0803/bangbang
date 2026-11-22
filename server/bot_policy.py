@@ -22,12 +22,12 @@ def validate(value):
 def prepare_match(state):
     """Called once by the native new-battle path, never by restore/respawn."""
     from bot_setup import BOT_MAPS
+
     room = state.get('room') or {}
     battle = state.get('battle')
     if battle is None:
         raise ValueError('Chưa có trận để chốt bộ AI.')
-    if (room.get('map_id') not in BOT_MAPS or room.get('room_type') == 4
-            or room.get('tank_test')):
+    if room.get('map_id') not in BOT_MAPS or room.get('room_type') == 4 or room.get('tank_test'):
         return
     policy = validate(room.get('bot_ai', LEGACY))
     if policy == ELITE:
@@ -36,15 +36,21 @@ def prepare_match(state):
     if overrides is not None:
         if not isinstance(overrides, dict) or set(map(str, overrides)) - {'1', '2'}:
             raise ValueError('Invalid camp-policy map')
-        battle['bot_ai_camps'] = {str(camp): validate(overrides.get(str(camp), overrides.get(camp, policy)))
-                                  for camp in (1, 2)}
+        battle['bot_ai_camps'] = {
+            str(camp): validate(overrides.get(str(camp), overrides.get(camp, policy)))
+            for camp in (1, 2)
+        }
     # Policy freezing never consumes combat RNG.
 
 
 def policy_for(arena, actor):
-    if (actor.info.get('human', actor.id == 1) or actor.info.get('npc_template') or not arena.pk
-            or getattr(arena, 'tank_test', False)
-            or (arena.state.get('room') or {}).get('room_type') == 4):
+    if (
+        actor.info.get('human', actor.id == 1)
+        or actor.info.get('npc_template')
+        or not arena.pk
+        or getattr(arena, 'tank_test', False)
+        or (arena.state.get('room') or {}).get('room_type') == 4
+    ):
         return LEGACY
     battle = arena.state.get('battle') or {}
     overrides = battle.get('bot_ai_camps')

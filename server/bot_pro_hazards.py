@@ -5,11 +5,11 @@ authored template is Chu Du's stationary S1556 warning388311. Other objects
 can be hidden traps or invisible logic markers even when arena.objects holds
 them. No caster, enemy intent, cooldown, queue or exact detonation is read.
 """
+
 from __future__ import annotations
 
 import math
 import struct
-
 
 MIN_AGE = 180
 MAX_AGE = 1000
@@ -19,15 +19,18 @@ OBJECT = struct.Struct('<IIhhiBiIiH')
 # within120px. The additional24px below is a conservative tactical margin,
 # not a change to native collision, hurt radius, speed or warning lifetime.
 PUBLIC_WARNINGS = {388311: 120}
-DIRECTIONS = ((-1,-1), (0,-1), (1,-1), (1,0),
-              (1,1), (0,1), (-1,1), (-1,0))
+DIRECTIONS = ((-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0))
 
 
 def _enabled(arena, actor, brain):
     from bot_policy import ELITE, policy_for
-    return (actor.alive and brain.get('generation') == actor.generation
-            and not actor.info.get('npc_template')
-            and policy_for(arena, actor) == ELITE)
+
+    return (
+        actor.alive
+        and brain.get('generation') == actor.generation
+        and not actor.info.get('npc_template')
+        and policy_for(arena, actor) == ELITE
+    )
 
 
 def _parse(ident, body):
@@ -37,8 +40,13 @@ def _parse(ident, body):
         if len(raw) < OBJECT.size:
             return None
         key, template, x, y, hp, camp, level, owner, maximum, count = OBJECT.unpack_from(raw)
-        if (key != ident or key >> 26 != 4 or template not in PUBLIC_WARNINGS
-                or camp not in (1, 2) or len(raw) != OBJECT.size + 13 * count):
+        if (
+            key != ident
+            or key >> 26 != 4
+            or template not in PUBLIC_WARNINGS
+            or camp not in (1, 2)
+            or len(raw) != OBJECT.size + 13 * count
+        ):
             return None
         return dict(id=key, template=template, pos=(x, y), camp=camp, body=body)
     except (TypeError, ValueError, struct.error):
@@ -60,16 +68,20 @@ def observe(arena, actor, brain, now):
         return
     if not _enabled(arena, actor, brain):
         return
-    previous = {sample['id']: sample for sample in old
-                if sample.get('generation') == actor.generation}
+    previous = {
+        sample['id']: sample for sample in old if sample.get('generation') == actor.generation
+    }
     rows = []
     found = set()
     pos = actor.position_at(now)
     for ident, body in objects.items():
         sample = _parse(ident, body)
-        if (sample is None or sample['camp'] == actor.camp
-                or math.dist(pos, sample['pos']) > SENSOR_RADIUS
-                or arena.geometry.wall_contact(pos, sample['pos']) is not None):
+        if (
+            sample is None
+            or sample['camp'] == actor.camp
+            or math.dist(pos, sample['pos']) > SENSOR_RADIUS
+            or arena.geometry.wall_contact(pos, sample['pos']) is not None
+        ):
             continue
         # Client SceneItemRenderer uses cover/camp and viewport, not caster
         # stealth or wall LOS. Local600px+LOS are deliberately stricter policy
@@ -82,7 +94,7 @@ def observe(arena, actor, brain, now):
         rows.append(sample)
         found.add(ident)
     for ident, sample in previous.items():
-        if ident not in found and 0 <= now-sample.get('observed_at', now) <= MAX_AGE:
+        if ident not in found and 0 <= now - sample.get('observed_at', now) <= MAX_AGE:
             rows.append(sample)
     if rows:
         brain['elite_hazards'] = rows
@@ -91,29 +103,41 @@ def observe(arena, actor, brain, now):
 
 
 def mature(brain, actor, now):
-    return [sample for sample in brain.get('elite_hazards', ())
-            if (sample.get('generation') == actor.generation
-                and sample.get('template') in PUBLIC_WARNINGS
-                and sample.get('camp') in (1, 2) and sample['camp'] != actor.camp
-                and MIN_AGE <= now-sample.get('observed_at', now) <= MAX_AGE)]
+    return [
+        sample
+        for sample in brain.get('elite_hazards', ())
+        if (
+            sample.get('generation') == actor.generation
+            and sample.get('template') in PUBLIC_WARNINGS
+            and sample.get('camp') in (1, 2)
+            and sample['camp'] != actor.camp
+            and MIN_AGE <= now - sample.get('observed_at', now) <= MAX_AGE
+        )
+    ]
 
 
 def _segment_distance(start, end, point):
-    dx, dy = end[0]-start[0], end[1]-start[1]
-    length2 = dx*dx+dy*dy
-    fraction = (max(0.0, min(1.0, ((point[0]-start[0])*dx+(point[1]-start[1])*dy)/length2))
-                if length2 else 0.0)
-    return math.dist((start[0]+dx*fraction, start[1]+dy*fraction), point)
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length2 = dx * dx + dy * dy
+    fraction = (
+        max(0.0, min(1.0, ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length2))
+        if length2
+        else 0.0
+    )
+    return math.dist((start[0] + dx * fraction, start[1] + dy * fraction), point)
 
 
 def _risk(point, hazards):
-    return sum(max(0.0, PUBLIC_WARNINGS[h['template']]+24-math.dist(point,h['pos']))
-               for h in hazards)
+    return sum(
+        max(0.0, PUBLIC_WARNINGS[h['template']] + 24 - math.dist(point, h['pos'])) for h in hazards
+    )
 
 
 def _crosses(start, end, hazards):
-    return any(_segment_distance(start, end, h['pos']) < PUBLIC_WARNINGS[h['template']]+24
-               for h in hazards)
+    return any(
+        _segment_distance(start, end, h['pos']) < PUBLIC_WARNINGS[h['template']] + 24
+        for h in hazards
+    )
 
 
 def evade(arena, actor, brain, now):
@@ -128,12 +152,18 @@ def evade(arena, actor, brain, now):
     if not _enabled(arena, actor, brain):
         return False
     motion = getattr(actor, 'motion', None)
-    if (actor.blocked('move', now) or getattr(actor, 'channel', None)
-            or getattr(actor, 'ready', None) or brain.get('elite_native_goal')
-            or brain.get('repair_goal') or brain.get('repair_box')
-            or (motion and motion[3] > now and getattr(actor, 'motion_kind', 0) != 0)
-            or arena.pk.get('finished') or arena.pk.get('round_phase', 'playing') != 'playing'
-            or now < arena.pk.get('intro_until', 0)):
+    if (
+        actor.blocked('move', now)
+        or getattr(actor, 'channel', None)
+        or getattr(actor, 'ready', None)
+        or brain.get('elite_native_goal')
+        or brain.get('repair_goal')
+        or brain.get('repair_box')
+        or (motion and motion[3] > now and getattr(actor, 'motion_kind', 0) != 0)
+        or arena.pk.get('finished')
+        or arena.pk.get('round_phase', 'playing') != 'playing'
+        or now < arena.pk.get('intro_until', 0)
+    ):
         return False
     hazards = mature(brain, actor, now)
     if not hazards:
@@ -144,20 +174,28 @@ def evade(arena, actor, brain, now):
         return False
     goal = brain.get('goal') or pos
     distance = math.dist(pos, goal)
-    lookahead = (tuple(pos[i]+(goal[i]-pos[i])*min(1.0,240/distance) for i in range(2))
-                 if distance else pos)
+    lookahead = (
+        tuple(pos[i] + (goal[i] - pos[i]) * min(1.0, 240 / distance) for i in range(2))
+        if distance
+        else pos
+    )
     stay_risk = _risk(pos, hazards)
     if not stay_risk and not _crosses(pos, lookahead, hazards):
         brain.pop('elite_hazard_goal', None)
         return False
     water = arena.water_rects(now)
-    friends = [ally.position_at(now) for ally in arena.actors.values()
-               if ally is not actor and ally.camp == actor.camp and ally.alive
-               and not any(ally.info.get(k) for k in
-                           ('map_object','cow_object','bomb_cart','totem'))]
+    friends = [
+        ally.position_at(now)
+        for ally in arena.actors.values()
+        if ally is not actor
+        and ally.camp == actor.camp
+        and ally.alive
+        and not any(ally.info.get(k) for k in ('map_object', 'cow_object', 'bomb_cart', 'totem'))
+    ]
     safe_center = None
     if arena.geometry.id in (30, 40) and arena.pk.get('collapse_warned'):
         from death_mode import RADIUS, center
+
         safe_center, safe_radius = center(arena), RADIUS
     hold_center = brain.get('elite_hold_center')
     hold_radius = brain.get('elite_hold_radius', 0)
@@ -167,8 +205,9 @@ def evade(arena, actor, brain, now):
             return False
         # Match ordinary walking's64px ally clearance, including friendly
         # summons. If already crowded, allow only non-worsening separation.
-        if any(_segment_distance(pos, point, p)+.01 < min(64,math.dist(pos,p))
-               for p in friends):
+        if any(
+            _segment_distance(pos, point, p) + 0.01 < min(64, math.dist(pos, p)) for p in friends
+        ):
             return False
         if safe_center is not None:
             old, new = math.dist(pos, safe_center), math.dist(point, safe_center)
@@ -187,26 +226,30 @@ def evade(arena, actor, brain, now):
     previous = brain.get('elite_hazard_goal')
     candidates = []
     # Keep a still-valid escape rather than reversing sides each reaction.
-    if (previous is not None and legal(tuple(previous))
-            and _risk(previous, hazards) <= max(0,stay_risk-24)):
+    if (
+        previous is not None
+        and legal(tuple(previous))
+        and _risk(previous, hazards) <= max(0, stay_risk - 24)
+    ):
         chosen = tuple(previous)
     else:
         points = [pos] if not stay_risk else []
         for radius in (96, 168, 240):
             for dx, dy in DIRECTIONS:
                 length = math.hypot(dx, dy)
-                points.append((round(pos[0]+dx*radius/length),
-                               round(pos[1]+dy*radius/length)))
+                points.append(
+                    (round(pos[0] + dx * radius / length), round(pos[1] + dy * radius / length))
+                )
         for point in points:
             risk = _risk(point, hazards)
-            if not legal(point) or (stay_risk and risk > max(0,stay_risk-24)):
+            if not legal(point) or (stay_risk and risk > max(0, stay_risk - 24)):
                 continue
-            penalty = math.dist(point, goal)*.025
+            penalty = math.dist(point, goal) * 0.025
             if hold_center is not None and hold_radius:
-                penalty += max(0,math.dist(point,hold_center)-hold_radius)*.35
+                penalty += max(0, math.dist(point, hold_center) - hold_radius) * 0.35
             # Leaving every sampled circle is the first priority. Within that
             # group, prefer short walks and the current objective direction.
-            candidates.append((risk, math.dist(pos,point)*.05+penalty, point))
+            candidates.append((risk, math.dist(pos, point) * 0.05 + penalty, point))
         if not candidates:
             return False
         chosen = min(candidates)[2]

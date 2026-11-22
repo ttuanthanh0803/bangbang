@@ -12,6 +12,7 @@ Perception is bounded to 200ms and planning to native step boundaries/600ms.
 Memory stores a last seen point for 1600ms, never an invisible actor's position.
 All state is checkpoint data; absolute clocks use existing persistence names.
 """
+
 import math
 
 from combat_math import D
@@ -23,20 +24,36 @@ NOTICE_RANGE = 600
 # Map + template, not template alone: e.g. helicopter1331 is an ordinary
 # reinforcement on306. Likewise the two later Hunter aliases are ordinary mobs.
 BINDINGS = {
-    (211, 614): 'heavy', (212, 625): 'skirmisher', (213, 633): 'air',
-    (401, 413): 'air', (403, 422): 'skirmisher',
-    (405, 1437): 'skirmisher', (406, 1430): 'heavy',
-    (302, 346): 'siege', (303, 347): 'siege', (303, 359): 'siege',
-    (304, 1331): 'air', (306, 1332): 'heavy',
-    (702, 2641): 'heavy', (703, 2610): 'air',
-    (503, 515): 'hunter', (506, 566): 'skirmisher',
-    (602, 710): 'heavy', (603, 715): 'skirmisher',
-    (30101, 3110108): 'skirmisher', (30102, 3110211): 'skirmisher',
-    (31201, 3120106): 'hunter', (31202, 3120209): 'skirmisher',
-    (31203, 3120309): 'skirmisher', (31302, 3130209): 'skirmisher',
-    (31303, 3130313): 'skirmisher', (31401, 3140111): 'hunter',
-    (31402, 3140209): 'skirmisher', (31403, 3140314): 'skirmisher',
-    (31501, 3150109): 'skirmisher', (31502, 3150208): 'skirmisher',
+    (211, 614): 'heavy',
+    (212, 625): 'skirmisher',
+    (213, 633): 'air',
+    (401, 413): 'air',
+    (403, 422): 'skirmisher',
+    (405, 1437): 'skirmisher',
+    (406, 1430): 'heavy',
+    (302, 346): 'siege',
+    (303, 347): 'siege',
+    (303, 359): 'siege',
+    (304, 1331): 'air',
+    (306, 1332): 'heavy',
+    (702, 2641): 'heavy',
+    (703, 2610): 'air',
+    (503, 515): 'hunter',
+    (506, 566): 'skirmisher',
+    (602, 710): 'heavy',
+    (603, 715): 'skirmisher',
+    (30101, 3110108): 'skirmisher',
+    (30102, 3110211): 'skirmisher',
+    (31201, 3120106): 'hunter',
+    (31202, 3120209): 'skirmisher',
+    (31203, 3120309): 'skirmisher',
+    (31302, 3130209): 'skirmisher',
+    (31303, 3130313): 'skirmisher',
+    (31401, 3140111): 'hunter',
+    (31402, 3140209): 'skirmisher',
+    (31403, 3140314): 'skirmisher',
+    (31501, 3150109): 'skirmisher',
+    (31502, 3150208): 'skirmisher',
     (31503, 3150314): 'skirmisher',
 }
 SOURCE_SHA256 = {
@@ -74,9 +91,22 @@ SOURCE_SHA256 = {
 
 # These weapons already track a target or resolve instantly. Predictive aim
 # would not improve their actual executor and must not change their semantics.
-NO_LEAD = frozenset((1000009, 1000015, 1000025, 1000026, 1000031,
-                     1000032, 1000033, 1000039, 1000056, 1000088,
-                     1000120, 1000123))
+NO_LEAD = frozenset(
+    (
+        1000009,
+        1000015,
+        1000025,
+        1000026,
+        1000031,
+        1000032,
+        1000033,
+        1000039,
+        1000056,
+        1000088,
+        1000120,
+        1000123,
+    )
+)
 # Only source weapons with these real splash radii receive cluster scoring.
 SPLASH = {1000004: 144, 1000010: 108, 1000017: 108, 1000030: 216}
 
@@ -86,39 +116,64 @@ def handles(actor):
     arena = actor.arena
     profile = frozen_profile(arena) or {}
     version = profile.get('pve_boss_tactics_version')
-    return bool(type(version) is int and version == 1
-                and actor.info.get('pve_npc') and actor.camp != arena.player.camp
-                and (arena.geometry.id, actor.info.get('npc_template')) in BINDINGS
-                and profile.get('map_id') == arena.geometry.id
-                and arena.geometry.data.get('source', {}).get('sha256')
-                    == SOURCE_SHA256.get(arena.geometry.id)
-                and not any(actor.info.get(key) for key in (
-                    'pve_hostage', 'pve_trap', 'pve_fortification',
-                    'pve_local_forklift', 'map_object')))
+    return bool(
+        type(version) is int
+        and version == 1
+        and actor.info.get('pve_npc')
+        and actor.camp != arena.player.camp
+        and (arena.geometry.id, actor.info.get('npc_template')) in BINDINGS
+        and profile.get('map_id') == arena.geometry.id
+        and arena.geometry.data.get('source', {}).get('sha256')
+        == SOURCE_SHA256.get(arena.geometry.id)
+        and not any(
+            actor.info.get(key)
+            for key in (
+                'pve_hostage',
+                'pve_trap',
+                'pve_fortification',
+                'pve_local_forklift',
+                'map_object',
+            )
+        )
+    )
 
 
 def _state(actor, brain, now):
     state = brain.get('pve_boss_tactics_v2')
     if not isinstance(state, dict) or state.get('generation') != actor.generation:
-        state = dict(version=1, generation=actor.generation, phase=1,
-                     notice_at=0, next_tick_at=0, end=0, observed_at=0,
-                     phase_end=now+ORBIT_MS, side=1 if actor.id % 2 else -1,
-                     target=None)
+        state = dict(
+            version=1,
+            generation=actor.generation,
+            phase=1,
+            notice_at=0,
+            next_tick_at=0,
+            end=0,
+            observed_at=0,
+            phase_end=now + ORBIT_MS,
+            side=1 if actor.id % 2 else -1,
+            target=None,
+        )
         brain['pve_boss_tactics_v2'] = state
         brain['path'], brain['repath_at'] = [], 0
         brain['goal'] = actor.position_at(now)
         brain['pve_patrolling'] = False
-    phase = 3 if actor.hp <= actor.max_hp*D('.35') else 2 if actor.hp <= actor.max_hp*D('.70') else 1
+    phase = (
+        3
+        if actor.hp <= actor.max_hp * D('.35')
+        else 2
+        if actor.hp <= actor.max_hp * D('.70')
+        else 1
+    )
     if phase > state['phase']:
         state['phase'] = phase
         state['next_tick_at'] = now
     # Healing/lifesteal never awards the same phase again. Direction changes
     # are movement choices, not a timer that grants another attack.
     if now >= state['phase_end']:
-        turns = 1 + (now-state['phase_end']) // ORBIT_MS
+        turns = 1 + (now - state['phase_end']) // ORBIT_MS
         if turns % 2:
             state['side'] = -state['side']
-        state['phase_end'] += turns*ORBIT_MS
+        state['phase_end'] += turns * ORBIT_MS
     return state
 
 
@@ -129,10 +184,15 @@ def _target(actor, state, now):
     arena, pos = actor.arena, actor.position_at(now)
     # Only observable actors contribute position/HP/cluster information. Do not
     # consult a hidden actor's motion while deciding to change targets.
-    visible = [a for a in arena.actors.values()
-               if not a.info.get('map_object') and not a.info.get('pve_hostage')
-               and not a.in_stasis() and a.is_area_targetable()
-               and observable(arena, actor, a, now, NOTICE_RANGE)]
+    visible = [
+        a
+        for a in arena.actors.values()
+        if not a.info.get('map_object')
+        and not a.info.get('pve_hostage')
+        and not a.in_stasis()
+        and a.is_area_targetable()
+        and observable(arena, actor, a, now, NOTICE_RANGE)
+    ]
     visible.sort(key=lambda a: (math.dist(pos, a.position_at(now)), a.id))
     visible = visible[:16]
     if not visible:
@@ -147,16 +207,35 @@ def _target(actor, state, now):
         # into water. Proximity still makes an adjacent threat important.
         blocked = 900 if not weapon_line(actor, pos, point, now) else 0
         out_of_range = 180 if distance > actor.pve_fire_range else 0
-        group = (sum(1 for other in visible if other is not target
-                     and math.dist(point, points[other.id]) <= radius
-                     and weapon_line(actor, point, points[other.id], now))
-                 if radius else 0)
-        return blocked + out_of_range + distance + (48 if target.info.get('npc_template') else 0) - min(3, group)*56
+        group = (
+            sum(
+                1
+                for other in visible
+                if other is not target
+                and math.dist(point, points[other.id]) <= radius
+                and weapon_line(actor, point, points[other.id], now)
+            )
+            if radius
+            else 0
+        )
+        return (
+            blocked
+            + out_of_range
+            + distance
+            + (48 if target.info.get('npc_template') else 0)
+            - min(3, group) * 56
+        )
 
     selected = min(visible, key=lambda a: (score(a), a.id))
-    current = next((a for a in visible if a.id == state.get('target')
-                    and a.generation == state.get('target_generation')), None)
-    if current is not None and score(current) <= score(selected)+72:
+    current = next(
+        (
+            a
+            for a in visible
+            if a.id == state.get('target') and a.generation == state.get('target_generation')
+        ),
+        None,
+    )
+    if current is not None and score(current) <= score(selected) + 72:
         return current
     return selected
 
@@ -167,11 +246,14 @@ def _lead(actor, target, now, *, limit, horizon):
     if not limit or not motion or motion[3] <= now or motion[3] <= motion[2]:
         return point
     start, end, began, finish = motion
-    dx, dy = (end[0]-start[0])*horizon/(finish-began), (end[1]-start[1])*horizon/(finish-began)
+    dx, dy = (
+        (end[0] - start[0]) * horizon / (finish - began),
+        (end[1] - start[1]) * horizon / (finish - began),
+    )
     distance = math.hypot(dx, dy)
     if distance > limit:
-        dx, dy = dx*limit/distance, dy*limit/distance
-    wish = actor.arena.geometry.clamp_tank_position((round(point[0]+dx), round(point[1]+dy)))
+        dx, dy = dx * limit / distance, dy * limit / distance
+    wish = actor.arena.geometry.clamp_tank_position((round(point[0] + dx), round(point[1] + dy)))
     return actor.arena.geometry.walk_end(point, wish, actor.arena.water_rects(now))
 
 
@@ -190,19 +272,31 @@ def _goal(actor, state, target, now, archetype):
     if archetype == 'siege':
         return actor.position_at(now)
     if archetype == 'hunter':
-        intercept = _lead(actor, target, now, limit=(0, 48, 72)[phase-1], horizon=240)
-        return choose_goal(actor, intercept, now,
-                           preferred_range=max(48, radius*(.68, .60, .52)[phase-1]))
+        intercept = _lead(actor, target, now, limit=(0, 48, 72)[phase - 1], horizon=240)
+        return choose_goal(
+            actor, intercept, now, preferred_range=max(48, radius * (0.68, 0.60, 0.52)[phase - 1])
+        )
     if archetype == 'air':
-        return choose_air_goal(actor, point, now,
-                               preferred_range=radius*(.80, .68, .56)[phase-1],
-                               strafe=True, strafe_side=state['side'])
-    factors = (.78, .70, .60) if archetype == 'heavy' else (.76, .64, .52)
+        return choose_air_goal(
+            actor,
+            point,
+            now,
+            preferred_range=radius * (0.80, 0.68, 0.56)[phase - 1],
+            strafe=True,
+            strafe_side=state['side'],
+        )
+    factors = (0.78, 0.70, 0.60) if archetype == 'heavy' else (0.76, 0.64, 0.52)
     # Heavy vehicles make short firing-lane corrections during the native
     # cooldown; agile ranged bosses orbit even while their volley is active.
-    strafe = archetype != 'heavy' or actor.cooldowns[0] > now+PERCEPTION_MS
-    return choose_goal(actor, point, now, preferred_range=max(120, radius*factors[phase-1]),
-                       strafe=strafe, strafe_side=state['side'])
+    strafe = archetype != 'heavy' or actor.cooldowns[0] > now + PERCEPTION_MS
+    return choose_goal(
+        actor,
+        point,
+        now,
+        preferred_range=max(120, radius * factors[phase - 1]),
+        strafe=strafe,
+        strafe_side=state['side'],
+    )
 
 
 def tick(actor, brain, now):
@@ -219,24 +313,38 @@ def tick(actor, brain, now):
     state = _state(actor, brain, now)
     packets = []
     if now >= state['notice_at']:
-        state['notice_at'] = now+PERCEPTION_MS
+        state['notice_at'] = now + PERCEPTION_MS
         brain['notice_at'] = state['notice_at']
         target = _target(actor, state, now)
         boundary = not (actor.motion and actor.motion[3] > now)
         if target is not None:
-            changed = (state.get('target'), state.get('target_generation')) != (target.id, target.generation)
+            changed = (state.get('target'), state.get('target_generation')) != (
+                target.id,
+                target.generation,
+            )
             point = tuple(target.position_at(now))
-            state.update(target=target.id, target_generation=target.generation,
-                         position=point, observed_at=now, end=now+MEMORY_MS)
+            state.update(
+                target=target.id,
+                target_generation=target.generation,
+                position=point,
+                observed_at=now,
+                end=now + MEMORY_MS,
+            )
             if boundary and (changed or now >= state['next_tick_at']):
                 _set_goal(brain, _goal(actor, state, target, now, archetype))
-                state['next_tick_at'] = now+PLAN_MS
+                state['next_tick_at'] = now + PLAN_MS
             pos = actor.position_at(now)
-            if math.dist(pos, point) <= actor.pve_fire_range and weapon_line(actor, pos, point, now):
+            if math.dist(pos, point) <= actor.pve_fire_range and weapon_line(
+                actor, pos, point, now
+            ):
                 aim = point
                 if archetype != 'hunter' and actor.shot_skill not in NO_LEAD:
-                    proposal = _lead(actor, target, now, limit=(0, 48, 96)[state['phase']-1], horizon=450)
-                    if math.dist(pos, proposal) <= actor.pve_fire_range and weapon_line(actor, pos, proposal, now):
+                    proposal = _lead(
+                        actor, target, now, limit=(0, 48, 96)[state['phase'] - 1], horizon=450
+                    )
+                    if math.dist(pos, proposal) <= actor.pve_fire_range and weapon_line(
+                        actor, pos, proposal, now
+                    ):
                         aim = proposal
                 # Native cast owns attack/slot locks, burst timing, cooldown,
                 # effects and damage. Subsequent native burst rounds retain
@@ -244,18 +352,25 @@ def tick(actor, brain, now):
                 packets += actor.cast(0, pos, aim, target.id, now)
         else:
             prior = arena.actors.get(state.get('target'))
-            remembered = (prior is not None and prior.alive
-                          and prior.generation == state.get('target_generation')
-                          and now < state['end'] and 'position' in state)
+            remembered = (
+                prior is not None
+                and prior.alive
+                and prior.generation == state.get('target_generation')
+                and now < state['end']
+                and 'position' in state
+            )
             if remembered and archetype != 'siege':
                 if boundary and now >= state['next_tick_at']:
                     _set_goal(brain, state['position'])
-                    state['next_tick_at'] = now+PLAN_MS
+                    state['next_tick_at'] = now + PLAN_MS
             else:
                 state['target'], state['end'] = None, 0
                 state['next_tick_at'] = now
-                brain['goal'] = (patrol_goal(arena, actor, now, air_arrival=24)
-                                 if archetype == 'air' else patrol_goal(arena, actor, now))
+                brain['goal'] = (
+                    patrol_goal(arena, actor, now, air_arrival=24)
+                    if archetype == 'air'
+                    else patrol_goal(arena, actor, now)
+                )
     if arena.pk['finished']:
         return packets
     if archetype == 'air':

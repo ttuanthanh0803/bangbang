@@ -1,4 +1,5 @@
 """UI1 tank progression: C204 strengthens, C203 advances one tank level."""
+
 from __future__ import annotations
 
 import json
@@ -6,16 +7,20 @@ import struct
 import time
 
 import inventory
-import storage
 import military_rank
+import storage
 from combat_data import table_row
 from storage_import import tank_instance_payload
 
 
 def next_strength(record):
     try:
-        return table_row('TankStrengthenTemplate_table.xml', nTankId=record['tank_id'],
-                         nTankLevel=record['level'], nLevel=record['stth_level'] + 1)
+        return table_row(
+            'TankStrengthenTemplate_table.xml',
+            nTankId=record['tank_id'],
+            nTankLevel=record['level'],
+            nLevel=record['stth_level'] + 1,
+        )
     except ValueError:
         return None
 
@@ -33,13 +38,13 @@ def apply(state, message_id, payload, db):
     """Commit level, material consumption and selected tank together before replying."""
     uuid = ''
     try:
-        size, = struct.unpack_from('<H', payload)
+        (size,) = struct.unpack_from('<H', payload)
         if not 0 < size <= 200 or len(payload) < 2 + size:
             raise ValueError('Malformed tank UUID')
-        uuid = payload[2:2 + size].decode('utf-8')
+        uuid = payload[2 : 2 + size].decode('utf-8')
         end = 2 + size
         if message_id == 204:
-            mode, = struct.unpack_from('<I', payload, end)
+            (mode,) = struct.unpack_from('<I', payload, end)
             end += 4
             if mode != 0:
                 raise ValueError('Only native material strengthening is supported')
@@ -54,8 +59,9 @@ def apply(state, message_id, payload, db):
         if state.get('battle'):
             raise ValueError('Cannot upgrade during a battle')
         db.execute('BEGIN IMMEDIATE')
-        saved = db.execute('SELECT data FROM garage WHERE profile_id=? AND uuid=?',
-                           (storage.profile_id(), uuid)).fetchone()
+        saved = db.execute(
+            'SELECT data FROM garage WHERE profile_id=? AND uuid=?', (storage.profile_id(), uuid)
+        ).fetchone()
         if saved is None:
             raise ValueError('Tank is not owned')
         record = json.loads(saved[0])
@@ -71,8 +77,12 @@ def apply(state, message_id, payload, db):
                 raise ValueError('Strengthen this level first, as required by UI1')
             if record['level'] >= 6:
                 raise ValueError('Tank is already level 6')
-            table_row('TankUpTemplate_table.xml', nTankId=record['tank_id'], nLevel=record['level'] + 1)
-            row = table_row('TankUpTemplate_table.xml', nTankId=record['tank_id'], nLevel=record['level'])
+            table_row(
+                'TankUpTemplate_table.xml', nTankId=record['tank_id'], nLevel=record['level'] + 1
+            )
+            row = table_row(
+                'TankUpTemplate_table.xml', nTankId=record['tank_id'], nLevel=record['level']
+            )
             op = 2  # TIOT_UP_SUCCEED
         if int(row.get('nWinRate1', 0)) != 100:
             raise ValueError('Unverified success rate')
@@ -81,8 +91,12 @@ def apply(state, message_id, payload, db):
             raise ValueError('Missing upgrade recipe')
         containers = inventory.load(db)
         for item_id, count in required.items():
-            available = sum(item['count'] for items in containers.values() for item in items
-                            if item['template_id'] == item_id)
+            available = sum(
+                item['count']
+                for items in containers.values()
+                for item in items
+                if item['template_id'] == item_id
+            )
             if available < count:
                 raise ValueError(f'Not enough material {item_id}')
         changed = []
@@ -103,27 +117,45 @@ def apply(state, message_id, payload, db):
             record['stth_level'] = 0
             record['stth_count'] = 0
             record['n_exp'] = 0
-        selected = (state.get('selected_tank_uuid') == uuid or
-                    not state.get('selected_tank_uuid') and state['tank_id'] == record['tank_id'])
+        selected = (
+            state.get('selected_tank_uuid') == uuid
+            or not state.get('selected_tank_uuid')
+            and state['tank_id'] == record['tank_id']
+        )
         new_state = dict(state)
         if selected:
-            new_state.update(selected_tank_uuid=uuid, tank_level=record['level'],
-                             tank_strength=record['stth_level'])
-        db.execute('UPDATE garage SET data=? WHERE profile_id=? AND uuid=?',
-                   (json.dumps(record, ensure_ascii=False, separators=(',', ':')),
-                    storage.profile_id(), uuid))
+            new_state.update(
+                selected_tank_uuid=uuid,
+                tank_level=record['level'],
+                tank_strength=record['stth_level'],
+            )
+        db.execute(
+            'UPDATE garage SET data=? WHERE profile_id=? AND uuid=?',
+            (
+                json.dumps(record, ensure_ascii=False, separators=(',', ':')),
+                storage.profile_id(),
+                uuid,
+            ),
+        )
         if message_id == 203:
             new_state['military_star'] = military_rank.stars(db)
             military_rank.record_stars(db, storage.profile_id(), new_state['military_star'])
         inventory.save(containers, db)
-        db.execute('UPDATE worlds SET state=?,updated_ms=? WHERE profile_id=?',
-                   (json.dumps(new_state, ensure_ascii=False, separators=(',', ':')),
-                    time.time_ns() // 1_000_000, storage.profile_id()))
+        db.execute(
+            'UPDATE worlds SET state=?,updated_ms=? WHERE profile_id=?',
+            (
+                json.dumps(new_state, ensure_ascii=False, separators=(',', ':')),
+                time.time_ns() // 1_000_000,
+                storage.profile_id(),
+            ),
+        )
         db.commit()
         state.update(new_state)
         # Refresh affected containers: this also removes empty stacks correctly.
-        packets = [(1100, inventory.list_payload(c, containers[str(c)], 3))
-                   for c in sorted({c for c, _ in changed})]
+        packets = [
+            (1100, inventory.list_payload(c, containers[str(c)], 3))
+            for c in sorted({c for c, _ in changed})
+        ]
         if message_id == 203:
             # Set stars before LEVEL_UPDATE refreshes the native garage panel.
             packets.append(military_rank.update_packet(state['military_star']))
@@ -133,7 +165,9 @@ def apply(state, message_id, payload, db):
     except (ValueError, UnicodeError, struct.error) as exc:
         db.rollback()
         raw = uuid.encode('utf-8')
-        failure = struct.pack('<H', len(raw)) + raw + struct.pack('<I', 5 if message_id == 204 else 3)
+        failure = (
+            struct.pack('<H', len(raw)) + raw + struct.pack('<I', 5 if message_id == 204 else 3)
+        )
         return None, [(1153, failure)], str(exc)
     except BaseException:
         db.rollback()

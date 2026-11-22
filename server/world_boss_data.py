@@ -5,18 +5,21 @@ World Boss buff corrections and one new scene item enter combat table copies.
 Geometry is a packaged sidecar, not a new mutable SQLite setting. SHA pins
 cover the delivered UTF-8 files (the JSON source is newline-normalized).
 """
-from copy import deepcopy
-from functools import lru_cache
+
 import hashlib
 import json
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 PINS = {
     'world_boss_map_40002.json': '030a19ca33a817ec503061c457787807c7be6f8de4d360e34be4509eec7f795b',
     'world_boss_template_changes.json': 'eb4cc4034c85bc7b743f976d1630a01f4051a89ef82746694af062497617d518',
 }
-TABLES = {'BuffTemplate_table.xml': 'client_BuffTemplate_table',
-          'SceneItem_Templet.xml': 'client_SceneItem_Templet'}
+TABLES = {
+    'BuffTemplate_table.xml': 'client_BuffTemplate_table',
+    'SceneItem_Templet.xml': 'client_SceneItem_Templet',
+}
 FIELDS = frozenset(('iAspect', 'iPersistTime', 'nEffectType'))
 
 

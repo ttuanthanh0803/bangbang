@@ -4,7 +4,9 @@ Maps are loaded once from SQLite plus guarded cosmetic overrides at startup.
 The protocol boundary is deliberate:
 damage, buff ownership, pending events and checkpoints never use cosmetic IDs.
 """
+
 import struct
+
 import skin_catalog_overrides
 from combat_protocol import immediate_positions, team_space_cooldowns
 
@@ -15,31 +17,62 @@ _maps = {}
 def preload(db):
     global _maps
     _support, effects = skin_catalog_overrides.load(db)
-    _maps = {int(ext): {**spec, **{kind: {int(k): int(v) for k, v in spec.get(kind, {}).items()}
-              for kind in ('skill', 'buff', 'scene', 'npc')}}
-             for ext, spec in effects.items()}
+    _maps = {
+        int(ext): {
+            **spec,
+            **{
+                kind: {int(k): int(v) for k, v in spec.get(kind, {}).items()}
+                for kind in ('skill', 'buff', 'scene', 'npc')
+            },
+        }
+        for ext, spec in effects.items()
+    }
 
 
 def present_packets(packets, state, arena=None, viewer=None):
     """Final native wire presentation, including authoritative position snaps."""
     if arena is not None:
-        packets=team_space_cooldowns(packets,arena,viewer)
-        packets=immediate_positions(packets,arena.scene_id)
-    return translate_packets(packets,state,arena,viewer)
+        packets = team_space_cooldowns(packets, arena, viewer)
+        packets = immediate_positions(packets, arena.scene_id)
+    return translate_packets(packets, state, arena, viewer)
 
 
 def translate_packets(packets, state, arena=None, viewer=None):
     # CHAR_BRIEF already carries each fighter's exterior. Equipment cannot
     # change during a battle, including a checkpoint restored after restart.
     fighters = {1: state, 2: state.get('bot', {}), 3: state.get('ally_bot', {})}
-    if state.get('room') and state['room']['map_id'] in (1,4,7,9,10,12,14,17,18,19,20,21,30,40,34,35,36,37,50,70,169,170):
-        fighters={1:state,**{b['object_id']:b for b in state.get('bots',[])}}
+    if state.get('room') and state['room']['map_id'] in (
+        1,
+        4,
+        7,
+        9,
+        10,
+        12,
+        14,
+        17,
+        18,
+        19,
+        20,
+        21,
+        30,
+        40,
+        34,
+        35,
+        36,
+        37,
+        50,
+        70,
+        169,
+        170,
+    ):
+        fighters = {1: state, **{b['object_id']: b for b in state.get('bots', [])}}
     if arena is not None and arena.state.get('multiplayer_players'):
-        fighters={actor.id:actor.info for actor in arena.actors.values()}
-    selected = {owner: _maps[info.get('tank_ext')]
-                for owner, info in fighters.items()
-                if info.get('tank_ext') in _maps
-                and _maps[info['tank_ext']]['tank'] == info.get('tank_id')}
+        fighters = {actor.id: actor.info for actor in arena.actors.values()}
+    selected = {
+        owner: _maps[info.get('tank_ext')]
+        for owner, info in fighters.items()
+        if info.get('tank_ext') in _maps and _maps[info['tank_ext']]['tank'] == info.get('tank_id')
+    }
     if not selected:
         return packets
 
@@ -106,7 +139,7 @@ def translate_packets(packets, state, arena=None, viewer=None):
             owner, template = u32(25), u32(8)
             kind = 'npc' if template in selected.get(owner, {}).get('npc', {}) else 'scene'
             replace(8, owner, kind)  # scene ID + ObjInfo.owner
-            for pos in range(35, 35 + 13*u16(33), 13):
+            for pos in range(35, 35 + 13 * u16(33), 13):
                 caster = u32(pos + 9)
                 # Existing Minion device snapshots put3000 in casterId;
                 # this is its self visual335321, owned by the summoner.
@@ -117,7 +150,9 @@ def translate_packets(packets, state, arena=None, viewer=None):
         elif mid == 1572:
             replace(0, u32(22), 'skill')
         elif mid == 1579:
-            replace(0, viewer.id if viewer is not None else 1, 'skill')  # native local-slot notification
+            replace(
+                0, viewer.id if viewer is not None else 1, 'skill'
+            )  # native local-slot notification
         elif mid == 1583:
             replace(4, u32(0), 'skill')
         elif mid == 1550:

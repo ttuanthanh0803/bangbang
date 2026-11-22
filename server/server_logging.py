@@ -3,11 +3,13 @@
 Default: no log files. Console warnings/errors remain visible. Enabling file
 logging uses INFO, not raw DEBUG protocol payloads; rotation bounds disk use.
 """
+
 from __future__ import annotations
+
 import logging
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-import threading
 
 LOG_DIR = Path(__file__).resolve().parents[1] / 'data' / 'packet_log'
 LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR')
@@ -16,13 +18,21 @@ _handler = None
 _base_level = 'WARNING'
 _directory = LOG_DIR
 
+
 def get_logger(name):
     return logging.getLogger('bangbang.' + name)
 
+
 def status():
     with _lock:
-        return dict(enabled=_handler is not None, level='INFO',
-                    location='data/packet_log/diagnostic.log', max_bytes=5*1024*1024, backups=2)
+        return dict(
+            enabled=_handler is not None,
+            level='INFO',
+            location='data/packet_log/diagnostic.log',
+            max_bytes=5 * 1024 * 1024,
+            backups=2,
+        )
+
 
 def set_file_logging(enabled):
     global _handler
@@ -32,8 +42,13 @@ def set_file_logging(enabled):
         logger = logging.getLogger('bangbang')
         if enabled and _handler is None:
             _directory.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(_directory / 'diagnostic.log', maxBytes=5*1024*1024,
-                                          backupCount=2, encoding='utf-8', delay=False)
+            handler = RotatingFileHandler(
+                _directory / 'diagnostic.log',
+                maxBytes=5 * 1024 * 1024,
+                backupCount=2,
+                encoding='utf-8',
+                delay=False,
+            )
             handler.setLevel(logging.INFO)
             handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
             logger.addHandler(handler)
@@ -46,6 +61,7 @@ def set_file_logging(enabled):
             _handler = None
             logger.setLevel(_base_level)
         return status()
+
 
 def configure(level='WARNING', log_dir=None, stream=None):
     global _handler, _base_level, _directory

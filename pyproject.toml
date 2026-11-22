@@ -20,7 +20,11 @@ src = ["server"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
 ignore = [
+    "E402",  # sys.path.insert before imports; revisit in Phase 3
     "E501",  # handled gradually during refactor
+    "E731",  # revisit in Phase 4
+    "E741",  # l, t, r, b rect unpacking in geometry code
+    "F841",  # revisit in Phase 4
 ]
 
 [tool.ruff.format]

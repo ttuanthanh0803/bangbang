@@ -1,16 +1,17 @@
 """Native crystal ownership, boards and crafting; no live-battle writes."""
-from collections import Counter, defaultdict
-from copy import deepcopy
-from functools import lru_cache
+
 import json
 import random
 import struct
 import time
 import uuid
+from collections import Counter, defaultdict
+from copy import deepcopy
+from functools import lru_cache
 
-import storage
-import inventory
 import cosmetic_shop as shop
+import inventory
+import storage
 from storage_import import tank_instance_payload
 
 SETTING = 'crystal_profile'
@@ -26,7 +27,10 @@ def _catalog(database):
     crystals = {i: r for i, r in items.items() if int(r.get('nType', 0)) == 56 and i % 10000 >= 100}
     if len(crystals) != 53:
         raise ValueError('Expected the approved 53 modern crystals')
-    slots = {int(r['nPosId']): int(r['nCrystalType']) for r in storage.template_rows('CrystalSchemeTemplate_table.xml')}
+    slots = {
+        int(r['nPosId']): int(r['nCrystalType'])
+        for r in storage.template_rows('CrystalSchemeTemplate_table.xml')
+    }
     drops = defaultdict(list)
     for r in storage.template_rows('SecondDropTemplate_table.xml'):
         if r['nID'] not in ('301', '311', '321', '331'):
@@ -42,10 +46,16 @@ def _catalog(database):
         raise ValueError('Crystal drop weights changed')
     attrs = defaultdict(list)
     for r in storage.template_rows('CrystalAttrTemplate_table.xml'):
-        attrs[int(r['nAttrGroupId'])].append((int(r['nAttrType']), int(r['nValueType']), r['fAttrValue']))
-    recipes = {int(r['nId']): r for r in storage.template_rows('ItemConvertTemplate_table.xml')
-               if int(r.get('nType', 0)) == 29 and int(r['nNewItemId']) in crystals
-               and int(crystals[int(r['nNewItemId'])]['iReuseD']) in (4, 5)}
+        attrs[int(r['nAttrGroupId'])].append(
+            (int(r['nAttrType']), int(r['nValueType']), r['fAttrValue'])
+        )
+    recipes = {
+        int(r['nId']): r
+        for r in storage.template_rows('ItemConvertTemplate_table.xml')
+        if int(r.get('nType', 0)) == 29
+        and int(r['nNewItemId']) in crystals
+        and int(crystals[int(r['nNewItemId'])]['iReuseD']) in (4, 5)
+    }
     return items, crystals, slots, drops, attrs, recipes
 
 
@@ -57,8 +67,14 @@ def initialize():
     catalog()
     with storage.connection(write=True) as db:
         if shop._get(db, SETTING) is None:
-            shop._set(db, SETTING, {'boards': {str(i): {'name': '', 'items': [0] * 30} for i in (1, 2)},
-                                    'rolls': [0, 0]})
+            shop._set(
+                db,
+                SETTING,
+                {
+                    'boards': {str(i): {'name': '', 'items': [0] * 30} for i in (1, 2)},
+                    'rolls': [0, 0],
+                },
+            )
 
 
 def snapshot(db):
@@ -83,13 +99,17 @@ def board_packets(profile):
 
 def limit_packet(profile):
     # Client adds one itself when describing the next guaranteed roll.
-    return 1045, struct.pack('<HIiIi', 2, 284, profile['rolls'][0] % 5, 285, profile['rolls'][1] % 5)
+    return 1045, struct.pack(
+        '<HIiIi', 2, 284, profile['rolls'][0] % 5, 285, profile['rolls'][1] % 5
+    )
 
 
 def login_packets(db):
     profile = snapshot(db)
-    return board_packets(profile) + [limit_packet(profile),
-        (1100, inventory.list_payload(10, inventory.load(db).get('10', [])))]
+    return board_packets(profile) + [
+        limit_packet(profile),
+        (1100, inventory.list_payload(10, inventory.load(db).get('10', []))),
+    ]
 
 
 def owned(containers):
@@ -138,8 +158,14 @@ def change_items(containers, ident, delta):
             raise ValueError('Túi đã đầy.')
         take = min(maximum, delta)
         item = dict.fromkeys(inventory.FIELDS, 0)
-        item.update(uuid='crystal-' + uuid.uuid4().hex, template_id=ident, count=take,
-                    create_time=int(time.time()), slot_no=slot, ext_flag=1)
+        item.update(
+            uuid='crystal-' + uuid.uuid4().hex,
+            template_id=ident,
+            count=take,
+            create_time=int(time.time()),
+            slot_no=slot,
+            ext_flag=1,
+        )
         items.append(item)
         occupied.add(slot)
         delta -= take
@@ -204,7 +230,7 @@ def apply(state, mid, payload, db, *, rng=None):
             shop._end(payload, 0)
             return board_packets(snapshot(db)), None
         if mid == 560:
-            kind, = struct.unpack_from('<I', payload)
+            (kind,) = struct.unpack_from('<I', payload)
             shop._end(payload, 4)
             if kind != 20:
                 return [], None
@@ -226,7 +252,7 @@ def apply(state, mid, payload, db, *, rng=None):
             packets = board_packets(profile) + [(1456, struct.pack('<I', 0))]
         elif mid == 425:
             ident, size = struct.unpack_from('<IH', payload)
-            name = payload[6:6 + size].decode('utf-8')
+            name = payload[6 : 6 + size].decode('utf-8')
             shop._end(payload, 6 + size)
             if len(name) > 32 or any(ord(c) < 32 for c in name):
                 raise ValueError('Tên bảng tinh thể không hợp lệ.')
@@ -239,24 +265,31 @@ def apply(state, mid, payload, db, *, rng=None):
             packets = board_packets(profile) + [(1457, struct.pack('<I', 0))]
         elif mid == 427:
             ident, size = struct.unpack_from('<IH', payload)
-            tank_uuid = payload[6:6 + size].decode('utf-8')
+            tank_uuid = payload[6 : 6 + size].decode('utf-8')
             shop._end(payload, 6 + size)
             if str(ident) not in boards:
                 raise ValueError('Bảng tinh thể chưa tồn tại.')
-            row = db.execute('SELECT data FROM garage WHERE profile_id=? AND uuid=?',
-                             (storage.profile_id(), tank_uuid)).fetchone()
+            row = db.execute(
+                'SELECT data FROM garage WHERE profile_id=? AND uuid=?',
+                (storage.profile_id(), tank_uuid),
+            ).fetchone()
             if row is None:
                 raise ValueError('Tank không thuộc sở hữu của bạn.')
             record = json.loads(row[0])
             record['crystal_scheme_id'] = ident
-            db.execute('UPDATE garage SET data=? WHERE profile_id=? AND uuid=?',
-                       (json.dumps(record, ensure_ascii=False), storage.profile_id(), tank_uuid))
-            selected = (state.get('selected_tank_uuid') == tank_uuid or
-                        not state.get('selected_tank_uuid') and state.get('tank_id') == record['tank_id'])
+            db.execute(
+                'UPDATE garage SET data=? WHERE profile_id=? AND uuid=?',
+                (json.dumps(record, ensure_ascii=False), storage.profile_id(), tank_uuid),
+            )
+            selected = (
+                state.get('selected_tank_uuid') == tank_uuid
+                or not state.get('selected_tank_uuid')
+                and state.get('tank_id') == record['tank_id']
+            )
             visible = dict(record, ext_flag=(record['ext_flag'] & ~2) | (2 if selected else 0))
             packets = [(1151, tank_instance_payload(visible) + b'\x13')]
         elif mid == 430:
-            kind, = struct.unpack_from('<I', payload)
+            (kind,) = struct.unpack_from('<I', payload)
             shop._end(payload, 4)
             ids = craft(profile, containers, wallet, kind, rng or random.SystemRandom())
             changed_containers.add(10)
@@ -272,7 +305,9 @@ def apply(state, mid, payload, db, *, rng=None):
             for board in boards.values():
                 reserved |= Counter(i for i in board['items'] if i)
             selling = Counter(ids)
-            if selling - (owned(containers) - reserved) or any(i not in catalog()[1] for i in selling):
+            if selling - (owned(containers) - reserved) or any(
+                i not in catalog()[1] for i in selling
+            ):
                 raise ValueError('Tinh thể đang dùng trong bảng hoặc không đủ để bán.')
             pieces = 0
             for ident, amount in selling.items():
@@ -282,12 +317,12 @@ def apply(state, mid, payload, db, *, rng=None):
             changed_containers.update((3, 10))
             packets = [(1459, struct.pack('<I', 0))]
         elif mid == 155:
-            count, = struct.unpack_from('<H', payload)
+            (count,) = struct.unpack_from('<H', payload)
             if not 0 < count <= 100:
                 raise ValueError('Yêu cầu đổi tinh thể không hợp lệ.')
             requests = [struct.unpack_from('<II', payload, 2 + 8 * i) for i in range(count)]
             offset = 2 + 8 * count
-            coins, = struct.unpack_from('<H', payload, offset)
+            (coins,) = struct.unpack_from('<H', payload, offset)
             shop._end(payload, offset + 2)
             if coins:
                 raise ValueError('Đổi tinh thể chỉ dùng mảnh tinh thể.')
@@ -315,7 +350,9 @@ def apply(state, mid, payload, db, *, rng=None):
         message = str(exc) if type(exc) is ValueError else 'Yêu cầu tinh thể không hợp lệ.'
         packets = [shop.tip(mid, message)]
         if mid in (424, 425):
-            packets += board_packets(snapshot(db)) + [(1456 if mid == 424 else 1457, struct.pack('<I', 1))]
+            packets += board_packets(snapshot(db)) + [
+                (1456 if mid == 424 else 1457, struct.pack('<I', 1))
+            ]
         return packets, message
     except BaseException:
         db.rollback()
@@ -324,8 +361,9 @@ def apply(state, mid, payload, db, *, rng=None):
 
 def battle_build(db, tank_uuid):
     """Snapshot once at battle entry, never read SQLite in combat ticks."""
-    row = db.execute('SELECT data FROM garage WHERE profile_id=? AND uuid=?',
-                     (storage.profile_id(), tank_uuid)).fetchone()
+    row = db.execute(
+        'SELECT data FROM garage WHERE profile_id=? AND uuid=?', (storage.profile_id(), tank_uuid)
+    ).fetchone()
     if row is None:
         return []
     ident = json.loads(row[0]).get('crystal_scheme_id') or 1

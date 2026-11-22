@@ -4,13 +4,13 @@ There is no anonymous grant route, URL secret, direct inventory grant or CORS.
 The random operator key is created outside www only by --enable-admin-buff.
 Successful HTTP sends enqueue durable mail; a game GATE claim delivers it.
 """
+
 from __future__ import annotations
 
 import hashlib
 import ipaddress
 import json
 import os
-from pathlib import Path
 import posixpath
 import re
 import secrets
@@ -18,11 +18,12 @@ import ssl
 import stat
 import threading
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import storage
-import offline_mail
 import mail_rewards
+import offline_mail
+import storage
 from mail_rewards import RewardError
 
 COOKIE = 'bb_admin_session'
@@ -55,7 +56,9 @@ class Access:
         with self.lock:
             self.failures = [stamp for stamp in self.failures if now - stamp < 60]
             if len(self.failures) >= 5:
-                raise AdminError(429, 'rate_limited', 'Đã nhập sai nhiều lần. Chờ một phút rồi thử lại.')
+                raise AdminError(
+                    429, 'rate_limited', 'Đã nhập sai nhiều lần. Chờ một phút rồi thử lại.'
+                )
             valid = isinstance(secret, str) and _TOKEN.fullmatch(secret)
             hashed = hashlib.sha256(secret.encode('ascii')).digest() if valid else b''
             if not valid or not secrets.compare_digest(hashed, self.secret_hash):
@@ -63,10 +66,18 @@ class Access:
                 raise AdminError(401, 'unlock_failed', 'Khóa quản trị không đúng.')
             self._prune(now)
             if len(self.sessions) >= 8:
-                raise AdminError(429, 'session_limit', 'Đã mở đủ 8 phiên quản trị. Đăng xuất phiên cũ hoặc chờ hết hạn.')
+                raise AdminError(
+                    429,
+                    'session_limit',
+                    'Đã mở đủ 8 phiên quản trị. Đăng xuất phiên cũ hoặc chờ hết hạn.',
+                )
             token = secrets.token_hex(32)
-            entry = dict(csrf=secrets.token_hex(32), expires_at=int(now) + SESSION_SECONDS,
-                         previews={}, session_id=secrets.token_hex(16))
+            entry = dict(
+                csrf=secrets.token_hex(32),
+                expires_at=int(now) + SESSION_SECONDS,
+                previews={},
+                session_id=secrets.token_hex(16),
+            )
             self.sessions[hashlib.sha256(token.encode('ascii')).digest()] = entry
             self.failures.clear()
             return token, entry
@@ -107,8 +118,11 @@ class Access:
             return False
         with self.lock:
             proof = session['previews'].get(token)
-            return bool(proof and proof['expires_at'] > time.time() and
-                        secrets.compare_digest(proof['payload_hash'], payload_hash))
+            return bool(
+                proof
+                and proof['expires_at'] > time.time()
+                and secrets.compare_digest(proof['payload_hash'], payload_hash)
+            )
 
 
 def _safe_key_path(path):
@@ -141,7 +155,13 @@ def enable(key_path=None):
         fd = os.open(path, flags)
     except FileNotFoundError:
         value = secrets.token_hex(32).encode('ascii') + b'\n'
-        create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        create = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_BINARY', 0)
+        )
         fd = os.open(path, create, 0o600)
         try:
             os.write(fd, value)
@@ -164,6 +184,7 @@ def enable(key_path=None):
         secret = stream.read(129).strip().decode('ascii')
     _access = Access(secret)
     import admin_accounts
+
     admin_accounts.initialize()
     return path
 
@@ -209,7 +230,9 @@ def guard(handler, *, mutation=False):
     if port == (443 if secure else 80):
         allowed.update(('127.0.0.1', 'localhost', '[::1]'))
     if host not in allowed:
-        raise AdminError(403, 'host_invalid', 'Dùng đúng địa chỉ localhost hoặc 127.0.0.1 và cổng server.')
+        raise AdminError(
+            403, 'host_invalid', 'Dùng đúng địa chỉ localhost hoặc 127.0.0.1 và cổng server.'
+        )
     origin = _single(handler, 'Origin', mutation)
     expected = ('https://' if secure else 'http://') + host
     if origin is not None and origin != expected:
@@ -248,11 +271,14 @@ def _json_body(handler):
         handler.connection.settimeout(10)
         raw = handler.rfile.read(int(value))
     except TimeoutError as exc:
-        raise AdminError(408, 'body_timeout', 'Yêu cầu quản trị gửi quá chậm; chưa thực hiện thao tác.') from exc
+        raise AdminError(
+            408, 'body_timeout', 'Yêu cầu quản trị gửi quá chậm; chưa thực hiện thao tác.'
+        ) from exc
     finally:
         handler.connection.settimeout(previous_timeout)
     if len(raw) != int(value):
         raise AdminError(400, 'body_invalid', 'Nội dung yêu cầu chưa đầy đủ.')
+
     def pairs(values):
         result = {}
         for key, item in values:
@@ -260,9 +286,13 @@ def _json_body(handler):
                 raise ValueError('Duplicate JSON key')
             result[key] = item
         return result
+
     try:
-        body = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs,
-                          parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite')))
+        body = json.loads(
+            raw.decode('utf-8'),
+            object_pairs_hook=pairs,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite')),
+        )
     except (UnicodeError, ValueError) as exc:
         raise AdminError(400, 'json_invalid', 'JSON không hợp lệ.') from exc
     if not isinstance(body, dict):
@@ -282,9 +312,15 @@ def _send(handler, status, value, *, cookie=None, clear=False):
     handler.send_header('Content-Length', str(len(raw)))
     if cookie is not None or clear:
         suffix = '; Secure' if isinstance(handler.connection, ssl.SSLSocket) else ''
-        handler.send_header('Set-Cookie', COOKIE + '=' + (cookie or '') +
-                            '; Path=/api/admin/; HttpOnly; SameSite=Strict; Max-Age=' +
-                            ('0' if clear else str(SESSION_SECONDS)) + suffix)
+        handler.send_header(
+            'Set-Cookie',
+            COOKIE
+            + '='
+            + (cookie or '')
+            + '; Path=/api/admin/; HttpOnly; SameSite=Strict; Max-Age='
+            + ('0' if clear else str(SESSION_SECONDS))
+            + suffix,
+        )
     handler.end_headers()
     if handler.command != 'HEAD':
         handler.wfile.write(raw)
@@ -311,7 +347,7 @@ def _page(values, default=25, maximum=100):
         offset, limit = int(values.get('offset', '0')), int(values.get('limit', str(default)))
     except ValueError as exc:
         raise AdminError(400, 'query_invalid', 'Phân trang không hợp lệ.') from exc
-    if not 0 <= offset <= 0x7fffffff or not 1 <= limit <= maximum:
+    if not 0 <= offset <= 0x7FFFFFFF or not 1 <= limit <= maximum:
         raise AdminError(400, 'query_invalid', 'Phân trang vượt giới hạn.')
     return offset, limit
 
@@ -329,8 +365,14 @@ def handle(handler):
             raise AdminError(400, 'query_invalid', 'Không truyền dữ liệu quản trị trong URL.')
         if _access is None:
             if path == PREFIX + 'session' and not mutation:
-                return _send(handler, 200, dict(ok=True, enabled=False, authenticated=False, version='m29'))
-            raise AdminError(503, 'admin_disabled', 'Dừng server rồi mở bằng --enable-admin-buff để bật quản trị local.')
+                return _send(
+                    handler, 200, dict(ok=True, enabled=False, authenticated=False, version='m29')
+                )
+            raise AdminError(
+                503,
+                'admin_disabled',
+                'Dừng server rồi mở bằng --enable-admin-buff để bật quản trị local.',
+            )
         token = _cookie(handler)
         session = _access.session(token)
         if path == PREFIX + 'session':
@@ -341,21 +383,54 @@ def handle(handler):
                 new_token, session = _access.unlock(body['secret'])
                 if token:
                     _access.logout(token)
-                return _send(handler, 200, dict(ok=True, enabled=True, authenticated=True, version='m29',
-                                               csrf=session['csrf'], expires_at=session['expires_at']), cookie=new_token)
+                return _send(
+                    handler,
+                    200,
+                    dict(
+                        ok=True,
+                        enabled=True,
+                        authenticated=True,
+                        version='m29',
+                        csrf=session['csrf'],
+                        expires_at=session['expires_at'],
+                    ),
+                    cookie=new_token,
+                )
             if parsed.query:
-                raise AdminError(400, 'query_invalid', 'Trạng thái quản trị không nhận tham số URL.')
-            return _send(handler, 200, dict(ok=True, enabled=True, authenticated=session is not None, version='m29',
-                                           **(dict(csrf=session['csrf'], expires_at=session['expires_at']) if session else {})))
+                raise AdminError(
+                    400, 'query_invalid', 'Trạng thái quản trị không nhận tham số URL.'
+                )
+            return _send(
+                handler,
+                200,
+                dict(
+                    ok=True,
+                    enabled=True,
+                    authenticated=session is not None,
+                    version='m29',
+                    **(
+                        dict(csrf=session['csrf'], expires_at=session['expires_at'])
+                        if session
+                        else {}
+                    ),
+                ),
+            )
         if session is None:
             raise AdminError(401, 'admin_required', 'Mở khóa quản trị trước khi tiếp tục.')
         if mutation:
             csrf = _single(handler, 'X-CSRF-Token', True)
-            if not isinstance(csrf, str) or not _TOKEN.fullmatch(csrf) or not secrets.compare_digest(csrf, session['csrf']):
-                raise AdminError(403, 'csrf_invalid', 'Phiên xác nhận đã đổi; tải lại trang quản trị.')
+            if (
+                not isinstance(csrf, str)
+                or not _TOKEN.fullmatch(csrf)
+                or not secrets.compare_digest(csrf, session['csrf'])
+            ):
+                raise AdminError(
+                    403, 'csrf_invalid', 'Phiên xác nhận đã đổi; tải lại trang quản trị.'
+                )
             body = _json_body(handler)
         if path == PREFIX + 'logging':
             import server_logging
+
             if parsed.query:
                 raise AdminError(400, 'query_invalid', 'Log không nhận tham số URL.')
             if mutation:
@@ -364,7 +439,11 @@ def handle(handler):
                 try:
                     result = server_logging.set_file_logging(body['enabled'])
                 except OSError:
-                    raise AdminError(500, 'log_unavailable', 'Không mở được file log. Kiểm tra quyền ghi thư mục game.')
+                    raise AdminError(
+                        500,
+                        'log_unavailable',
+                        'Không mở được file log. Kiểm tra quyền ghi thư mục game.',
+                    )
             else:
                 result = server_logging.status()
             return _send(handler, 200, dict(ok=True, **result))
@@ -375,32 +454,48 @@ def handle(handler):
             return _send(handler, 200, dict(ok=True, authenticated=False), clear=True)
         if path == PREFIX + 'accounts' and not mutation:
             import admin_accounts
+
             values = _query(parsed.query, {'q', 'status', 'offset', 'limit'})
             offset, limit = _page(values, maximum=100)
             query = values.get('q', '').strip()
             if len(query) > 128:
                 raise AdminError(400, 'query_invalid', 'Từ khóa tài khoản quá dài.')
             with storage.connection() as db:
-                result = admin_accounts.accounts(db, _access.secret_hash, query, values.get('status', 'active'), offset, limit)
+                result = admin_accounts.accounts(
+                    db, _access.secret_hash, query, values.get('status', 'active'), offset, limit
+                )
             return _send(handler, 200, dict(ok=True, **result))
         if path == PREFIX + 'accounts/receipt' and not mutation:
             import admin_accounts
+
             values = _query(parsed.query, {'request_id'})
-            return _send(handler, 200, dict(ok=True, **admin_accounts.receipt(values.get('request_id'))))
+            return _send(
+                handler, 200, dict(ok=True, **admin_accounts.receipt(values.get('request_id')))
+            )
         if path == PREFIX + 'accounts/preview' and mutation:
             import admin_accounts
+
             result, payload_hash = admin_accounts.preview(body, _access.secret_hash)
             proof, expiry = _access.prove(session, payload_hash) if payload_hash else (None, None)
-            return _send(handler, 200, dict(ok=True, preview_token=proof, expires_at=expiry, **result))
+            return _send(
+                handler, 200, dict(ok=True, preview_token=proof, expires_at=expiry, **result)
+            )
         if path == PREFIX + 'accounts/execute' and mutation:
             import admin_accounts
-            result = admin_accounts.execute(body, _access.secret_hash,
-                                            lambda proof, digest: _access.check_proof(session, proof, digest))
+
+            result = admin_accounts.execute(
+                body,
+                _access.secret_hash,
+                lambda proof, digest: _access.check_proof(session, proof, digest),
+            )
             return _send(handler, 200, dict(ok=True, **result))
         if path == PREFIX + 'accounts/cancel' and mutation:
             import admin_accounts
+
             if set(body) != {'request_id'}:
-                raise AdminError(400, 'payload_invalid', 'Nội dung hủy thao tác tài khoản không hợp lệ.')
+                raise AdminError(
+                    400, 'payload_invalid', 'Nội dung hủy thao tác tài khoản không hợp lệ.'
+                )
             return _send(handler, 200, dict(ok=True, **admin_accounts.cancel(body['request_id'])))
         if path == PREFIX + 'recipients' and not mutation:
             values = _query(parsed.query, {'q', 'offset', 'limit'})
@@ -415,31 +510,68 @@ def handle(handler):
             values = _query(parsed.query, {'q', 'category', 'offset', 'limit'})
             offset, limit = _page(values, 100, 200)
             category, query = values.get('category', 'all'), values.get('q', '').casefold()
-            if category not in {'all', *(k for k, _ in mail_rewards.CATEGORIES)} or len(query) > 128:
+            if (
+                category not in {'all', *(k for k, _ in mail_rewards.CATEGORIES)}
+                or len(query) > 128
+            ):
                 raise AdminError(400, 'query_invalid', 'Bộ lọc danh mục không hợp lệ.')
             with storage.connection() as db:
                 available = mail_rewards.catalog(db)
-            selected = sorted((r for r in available.values() if (category == 'all' or category == r['category']) and
-                               (not query or query in r['name'].casefold() or query in str(r['id']).casefold())),
-                              key=lambda r: (r['category'], r['name'].casefold(), str(r['id'])))
-            return _send(handler, 200, dict(ok=True, rows=selected[offset:offset + limit], total=len(selected),
-                                           offset=offset, limit=limit,
-                                           categories=[dict(id=k, label=v) for k, v in mail_rewards.CATEGORIES]))
+            selected = sorted(
+                (
+                    r
+                    for r in available.values()
+                    if (category == 'all' or category == r['category'])
+                    and (
+                        not query
+                        or query in r['name'].casefold()
+                        or query in str(r['id']).casefold()
+                    )
+                ),
+                key=lambda r: (r['category'], r['name'].casefold(), str(r['id'])),
+            )
+            return _send(
+                handler,
+                200,
+                dict(
+                    ok=True,
+                    rows=selected[offset : offset + limit],
+                    total=len(selected),
+                    offset=offset,
+                    limit=limit,
+                    categories=[dict(id=k, label=v) for k, v in mail_rewards.CATEGORIES],
+                ),
+            )
         if path == PREFIX + 'mail/preview' and mutation:
             payload = offline_mail.canonical(body)
             with storage.connection() as db:
                 db.execute('BEGIN')
                 result = offline_mail.preview(db, payload)
                 db.commit()
-            proof, expiry = _access.prove(session, offline_mail.digest(payload)) if result['can_send'] else (None, None)
-            return _send(handler, 200, dict(ok=True, preview_token=proof, expires_at=expiry, **result))
+            proof, expiry = (
+                _access.prove(session, offline_mail.digest(payload))
+                if result['can_send']
+                else (None, None)
+            )
+            return _send(
+                handler, 200, dict(ok=True, preview_token=proof, expires_at=expiry, **result)
+            )
         if path == PREFIX + 'mail/send' and mutation:
-            if set(body) != {'recipient', 'subject', 'body', 'rewards', 'request_id', 'preview_token'}:
+            if set(body) != {
+                'recipient',
+                'subject',
+                'body',
+                'rewards',
+                'request_id',
+                'preview_token',
+            }:
                 raise AdminError(400, 'payload_invalid', 'Nội dung gửi thư không hợp lệ.')
             request_id = body['request_id']
             if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
                 raise AdminError(400, 'request_id_invalid', 'Mã yêu cầu không hợp lệ.')
-            payload = offline_mail.canonical({k: body[k] for k in ('recipient', 'subject', 'body', 'rewards')})
+            payload = offline_mail.canonical(
+                {k: body[k] for k in ('recipient', 'subject', 'body', 'rewards')}
+            )
             payload_hash = offline_mail.digest(payload)
             with storage.connection(write=True) as db:
                 # The persisted idempotency lookup is always first, including
@@ -454,18 +586,51 @@ def handle(handler):
             return _send(handler, 200, dict(ok=True, **result))
         raise AdminError(404, 'route_missing', 'Không có chức năng quản trị này.')
     except RewardError as exc:
-        status = getattr(exc, 'status', 409 if exc.code in ('idempotency_conflict', 'recipient_changed',
-                                                          'already_owned', 'bag_full', 'wallet_overflow',
-                                                          'preview_required') else 400)
+        status = getattr(
+            exc,
+            'status',
+            409
+            if exc.code
+            in (
+                'idempotency_conflict',
+                'recipient_changed',
+                'already_owned',
+                'bag_full',
+                'wallet_overflow',
+                'preview_required',
+            )
+            else 400,
+        )
         error = exc.envelope()
         not_created = getattr(exc, 'send_not_created_request_id', None)
-        if (400 <= status < 500 and handler.command == 'POST' and
-                urlsplit(handler.path).path == PREFIX + 'mail/send' and
-                isinstance(not_created, str) and _REQUEST_ID.fullmatch(not_created)):
+        if (
+            400 <= status < 500
+            and handler.command == 'POST'
+            and urlsplit(handler.path).path == PREFIX + 'mail/send'
+            and isinstance(not_created, str)
+            and _REQUEST_ID.fullmatch(not_created)
+        ):
             error.update(not_created=True, request_id=not_created)
         return _send(handler, status, dict(ok=False, error=error))
     except (ValueError, UnicodeError):
-        return _send(handler, 400, dict(ok=False, error=dict(code='request_invalid', message='Yêu cầu quản trị không hợp lệ.')))
+        return _send(
+            handler,
+            400,
+            dict(
+                ok=False,
+                error=dict(code='request_invalid', message='Yêu cầu quản trị không hợp lệ.'),
+            ),
+        )
     except Exception:
         # No body, cookie, secret or private database values in HTTP error text.
-        return _send(handler, 500, dict(ok=False, error=dict(code='admin_error', message='Không hoàn tất thao tác. Giữ nguyên mã yêu cầu và thử lại để kiểm tra biên nhận.')))
+        return _send(
+            handler,
+            500,
+            dict(
+                ok=False,
+                error=dict(
+                    code='admin_error',
+                    message='Không hoàn tất thao tác. Giữ nguyên mã yêu cầu và thử lại để kiểm tra biên nhận.',
+                ),
+            ),
+        )

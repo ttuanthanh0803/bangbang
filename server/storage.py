@@ -1,4 +1,5 @@
 """SQLite persistence. Legacy files are import sources, never runtime fallbacks."""
+
 from __future__ import annotations
 
 import json
@@ -15,9 +16,18 @@ DEFAULT_DATABASE = ROOT / 'data' / 'bangbang.sqlite3'
 PROFILE_ID = 30000791  # Existing single-character TCP sandbox, not web account auth.
 _profile = ContextVar('bangbang_profile', default=PROFILE_ID)
 # Old keys remain valid for Vua36; other characters get independent records.
-PERSONAL_SETTINGS = frozenset(('inventory', 'cosmetic_shop_profile', 'crystal_profile',
-                               'pk_bot_setup', 'guild_skills', 'booster_profile', 'pve_progress',
-                               'pve_stamina'))
+PERSONAL_SETTINGS = frozenset(
+    (
+        'inventory',
+        'cosmetic_shop_profile',
+        'crystal_profile',
+        'pk_bot_setup',
+        'guild_skills',
+        'booster_profile',
+        'pve_progress',
+        'pve_stamina',
+    )
+)
 
 
 def profile_id():
@@ -38,6 +48,8 @@ def setting_key(name, ident=None):
     if name in PERSONAL_SETTINGS and ident != PROFILE_ID:
         return f'profile:{ident}:{name}'
     return name
+
+
 SCHEMA_VERSION = 1
 # All 91 native tanks now have checked resources, combat handlers and AI.
 # Keep the shared gate for future incomplete entries; saved ownership is unchanged.
@@ -83,11 +95,15 @@ def quote(name):
 
 def template_rows(filename):
     with connection() as db:
-        rec = db.execute('SELECT sql_table FROM template_sources WHERE filename=?', (filename,)).fetchone()
+        rec = db.execute(
+            'SELECT sql_table FROM template_sources WHERE filename=?', (filename,)
+        ).fetchone()
         if rec is None:
             raise ValueError(f'Missing template source {filename}')
-        return tuple({k: row[k] for k in row.keys() if k != '_ordinal' and row[k] is not None}
-                     for row in db.execute(f'SELECT * FROM {quote(rec[0])} ORDER BY _ordinal'))
+        return tuple(
+            {k: row[k] for k in row.keys() if k != '_ordinal' and row[k] is not None}
+            for row in db.execute(f'SELECT * FROM {quote(rec[0])} ORDER BY _ordinal')
+        )
 
 
 def setting(name):
@@ -111,14 +127,21 @@ def lobby_frames():
 
 def garage():
     with connection() as db:
-        return [json.loads(data) for tank_id,data in db.execute(
-            'SELECT tank_id,data FROM garage WHERE profile_id=? ORDER BY ordinal', (profile_id(),))
-                if tank_id not in DEFERRED_TANKS]
+        return [
+            json.loads(data)
+            for tank_id, data in db.execute(
+                'SELECT tank_id,data FROM garage WHERE profile_id=? ORDER BY ordinal',
+                (profile_id(),),
+            )
+            if tank_id not in DEFERRED_TANKS
+        ]
 
 
 def load_world():
     with connection() as db:
-        row = db.execute('SELECT state,arena FROM worlds WHERE profile_id=?', (profile_id(),)).fetchone()
+        row = db.execute(
+            'SELECT state,arena FROM worlds WHERE profile_id=?', (profile_id(),)
+        ).fetchone()
         if row is None:
             raise RuntimeError('Missing local character state')
         return json.loads(row[0]), row[1]
@@ -136,9 +159,15 @@ def save_world(state, arena_snapshot, *, db=None, before_write=None):
     try:
         db.execute('BEGIN IMMEDIATE')
         result = before_write(db) if before_write else None
-        db.execute('UPDATE worlds SET state=?,arena=?,updated_ms=? WHERE profile_id=?',
-                   (json.dumps(clean, ensure_ascii=False, separators=(',', ':')),
-                    arena_snapshot, time.time_ns() // 1_000_000, profile_id()))
+        db.execute(
+            'UPDATE worlds SET state=?,arena=?,updated_ms=? WHERE profile_id=?',
+            (
+                json.dumps(clean, ensure_ascii=False, separators=(',', ':')),
+                arena_snapshot,
+                time.time_ns() // 1_000_000,
+                profile_id(),
+            ),
+        )
         db.commit()
         return result
     except BaseException:

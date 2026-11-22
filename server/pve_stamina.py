@@ -6,6 +6,7 @@ account reset, or schema migration is introduced. Both balances commit before
 the acknowledgement; the client must never automatically retry an unknown
 outcome because native C78 does not carry an idempotency key.
 """
+
 from __future__ import annotations
 
 import json
@@ -35,8 +36,9 @@ def _validate(value):
 
 
 def _load(db):
-    row = db.execute('SELECT value FROM settings WHERE name=?',
-                     (storage.setting_key(PROFILE),)).fetchone()
+    row = db.execute(
+        'SELECT value FROM settings WHERE name=?', (storage.setting_key(PROFILE),)
+    ).fetchone()
     if row is not None:
         return _validate(json.loads(row[0]))
     # Bootstrap only the new personal key from the same native login record
@@ -50,9 +52,11 @@ def _load(db):
 
 
 def _save(db, value):
-    db.execute('INSERT INTO settings(name,value) VALUES(?,?) '
-               'ON CONFLICT(name) DO UPDATE SET value=excluded.value',
-               (storage.setting_key(PROFILE), json.dumps(value, separators=(',', ':'))))
+    db.execute(
+        'INSERT INTO settings(name,value) VALUES(?,?) '
+        'ON CONFLICT(name) DO UPDATE SET value=excluded.value',
+        (storage.setting_key(PROFILE), json.dumps(value, separators=(',', ':'))),
+    )
 
 
 def initialize():
@@ -82,17 +86,22 @@ def notify(value):
 def apply(state, payload, db):
     """Authenticated GATE owner only; atomic wallet + personal stamina update."""
     try:
-        if (state.get('battle') or state.get('tank_selection')
-                or (state.get('room') and state['room'].get('state', 0) != 0)):
+        if (
+            state.get('battle')
+            or state.get('tank_selection')
+            or (state.get('room') and state['room'].get('state', 0) != 0)
+        ):
             raise ValueError('Chỉ mua thể lực ở sảnh hoặc phòng chờ.')
         if len(payload) != 10 or struct.unpack('<HIi', payload) != (1, CASH, PRICE):
             raise ValueError('Mỗi lần mua 100 thể lực giá 1 xu vàng.')
         db.execute('BEGIN IMMEDIATE')
         wallet, value = cosmetic_shop.snapshot(db), _load(db)
         currency = wallet.get('currency')
-        if (not isinstance(currency, list) or len(currency) != 6
-                or any(type(v) is not int or not -0x80000000 <= v <= 0x7fffffff
-                       for v in currency)):
+        if (
+            not isinstance(currency, list)
+            or len(currency) != 6
+            or any(type(v) is not int or not -0x80000000 <= v <= 0x7FFFFFFF for v in currency)
+        ):
             raise ValueError('Dữ liệu xu chưa hợp lệ; chưa trừ xu.')
         if currency[CASH - 1] < PRICE:
             raise ValueError('Bạn không đủ 1 xu vàng để mua 100 thể lực.')
@@ -109,7 +118,11 @@ def apply(state, payload, db):
         return packets, None
     except (ValueError, UnicodeError, struct.error) as exc:
         db.rollback()
-        message = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else 'Yêu cầu mua thể lực không hợp lệ.'
+        message = (
+            str(exc)
+            if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+            else 'Yêu cầu mua thể lực không hợp lệ.'
+        )
         return [cosmetic_shop.tip(REQUEST, message)], message
     except BaseException:
         db.rollback()

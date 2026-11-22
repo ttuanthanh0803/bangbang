@@ -1,35 +1,44 @@
 """Native helper progression and frozen PvE-only bonuses (PVE01/PVE03)."""
-from collections import Counter
-from copy import deepcopy
-from functools import lru_cache
+
+import secrets
 import struct
 import time
 import uuid
-import secrets
+from collections import Counter
+from copy import deepcopy
+from functools import lru_cache
 
-import storage
-import inventory
 import cosmetic_shop as shop
-from crystals import bag_updates, pstr
+import inventory
+import storage
 from combat_math import D
+from crystals import bag_updates, pstr
 from pve_catalog import MAPS as PVE_MAPS
 
 SETTING = 'booster_profile'
 STARTER = 4440004
 CHIP = 3700002
 REQUESTS = (156, 157, 158, 159, 166)
-FLAT = {'hp': ('iHp',), 'attack': ('iAttack', 'iEgAtk'),
-        'armor': ('iArmor', 'iEgArmor'), 'penetration': ('iCentesis', 'iEgCtsis')}
+FLAT = {
+    'hp': ('iHp',),
+    'attack': ('iAttack', 'iEgAtk'),
+    'armor': ('iArmor', 'iEgArmor'),
+    'penetration': ('iCentesis', 'iEgCtsis'),
+}
 
 
 @lru_cache(maxsize=8)
 def _catalog(database):
     items = {int(r['nItemId']): r for r in storage.template_rows('ItemTemplate_table.xml')}
     pets = {int(r['nId']): r for r in storage.template_rows('BoosterTemplate_table.xml')}
-    levels = {int(r.get('nLevel', 0)): int(r['iExp'])
-              for r in storage.template_rows('BoosterLevelTemplate_table.xml')}
-    costs = {(int(r['nType']), int(r['nLevel'])): int(r['iCostMax'])
-             for r in storage.template_rows('ConsumeLevelTemplate_table.xml')}
+    levels = {
+        int(r.get('nLevel', 0)): int(r['iExp'])
+        for r in storage.template_rows('BoosterLevelTemplate_table.xml')
+    }
+    costs = {
+        (int(r['nType']), int(r['nLevel'])): int(r['iCostMax'])
+        for r in storage.template_rows('ConsumeLevelTemplate_table.xml')
+    }
     return items, pets, levels, costs
 
 
@@ -39,8 +48,10 @@ def catalog():
 
 @lru_cache(maxsize=8)
 def _upgrade_rows(database):
-    return {(int(r['nType']), int(r['nLevel'])): r
-            for r in storage.template_rows('ConsumeLevelTemplate_table.xml')}
+    return {
+        (int(r['nType']), int(r['nLevel'])): r
+        for r in storage.template_rows('ConsumeLevelTemplate_table.xml')
+    }
 
 
 def _consume(containers, costs):
@@ -79,8 +90,11 @@ def _rate_materials(containers, slots, rank):
 
 
 def _upgrade(containers, wallet, pet, template, kind, slots):
-    field, progress, limit = (('up_level', 'up_cost', 'iUpLevelLimit') if kind == 1
-                              else ('rank', 'rank_cost', 'iRankLimit'))
+    field, progress, limit = (
+        ('up_level', 'up_cost', 'iUpLevelLimit')
+        if kind == 1
+        else ('rank', 'rank_cost', 'iRankLimit')
+    )
     old = pet[field]
     if old >= int(template[limit]):
         raise ValueError('Trợ thủ đã đạt giới hạn nâng; không tiêu nguyên liệu.')
@@ -114,13 +128,27 @@ def _transfer(containers, left, left_template, right, right_template):
     if left['uuid'] == right['uuid']:
         raise ValueError('Hãy chọn hai trợ thủ khác nhau.')
     for source, target in ((left, right_template), (right, left_template)):
-        for field, partial, cap in (('level', 'exp', 'iLevelLimit'),
-                                    ('up_level', 'up_cost', 'iUpLevelLimit'),
-                                    ('rank', 'rank_cost', 'iRankLimit')):
-            if source[field] > int(target[cap]) or (source[field] == int(target[cap]) and source[partial]):
-                raise ValueError('Tiến trình chuyển vượt giới hạn trợ thủ nhận; không tiêu nguyên liệu.')
+        for field, partial, cap in (
+            ('level', 'exp', 'iLevelLimit'),
+            ('up_level', 'up_cost', 'iUpLevelLimit'),
+            ('rank', 'rank_cost', 'iRankLimit'),
+        ):
+            if source[field] > int(target[cap]) or (
+                source[field] == int(target[cap]) and source[partial]
+            ):
+                raise ValueError(
+                    'Tiến trình chuyển vượt giới hạn trợ thủ nhận; không tiêu nguyên liệu.'
+                )
     aptitude = max(int(left_template['nAptitude']), int(right_template['nAptitude']))
-    count = 1 if aptitude <= 10 else 10 if aptitude <= 20 else aptitude // 5 - 1 if aptitude <= 50 else 10
+    count = (
+        1
+        if aptitude <= 10
+        else 10
+        if aptitude <= 20
+        else aptitude // 5 - 1
+        if aptitude <= 50
+        else 10
+    )
     _consume(containers, {4000001: count})
     for field in ('level', 'exp', 'up_level', 'up_cost', 'rank', 'rank_cost'):
         left[field], right[field] = right[field], left[field]
@@ -144,11 +172,20 @@ def _grant(containers, ident, count, *, level=0):
         occupied = {i['slot_no'] for i in bag}
         slot = next((s for s in range(135) if s not in occupied), None)
         if slot is None:
-            raise ValueError('Túi trợ thủ/nguyên liệu đã đầy; hãy để trống ô rồi đăng nhập lại để nhận quà.')
+            raise ValueError(
+                'Túi trợ thủ/nguyên liệu đã đầy; hãy để trống ô rồi đăng nhập lại để nhận quà.'
+            )
         take = min(count, maximum)
         item = dict.fromkeys(inventory.FIELDS, 0)
-        item.update(uuid='booster-' + uuid.uuid4().hex, template_id=ident, count=take,
-                    level=level, ext_flag=1, create_time=int(time.time()), slot_no=slot)
+        item.update(
+            uuid='booster-' + uuid.uuid4().hex,
+            template_id=ident,
+            count=take,
+            level=level,
+            ext_flag=1,
+            create_time=int(time.time()),
+            slot_no=slot,
+        )
         bag.append(item)
         count -= take
 
@@ -168,8 +205,14 @@ def initialize():
 
 
 def _pet(containers, *, slot=None, ident=None):
-    item = next((i for i in containers.get('5', []) if
-                 (i['slot_no'] == slot if slot is not None else i['uuid'] == ident)), None)
+    item = next(
+        (
+            i
+            for i in containers.get('5', [])
+            if (i['slot_no'] == slot if slot is not None else i['uuid'] == ident)
+        ),
+        None,
+    )
     if item is None or item['count'] != 1:
         raise ValueError('Trợ thủ không thuộc túi của bạn.')
     template = catalog()[0].get(item['template_id'], {})
@@ -182,24 +225,36 @@ def attributes(item):
     """HelperTool's displayed integers, including partial rank/strength progress."""
     _, row = _pet({'5': [item]}, ident=item['uuid'])
     costs = catalog()[3]
+
     def progress(kind, level, consumed):
         maximum = costs.get((kind, level + 1), 0)
         return D(level) + D(int(D(consumed) / maximum * 100)) / 100 if maximum else D(level)
+
     rank = progress(2, item['rank'], item['rank_cost'])
     up = progress(1, item['up_level'], item['up_cost'])
     level_factor = 1 + D(item['level']) * D('.05')
     result = {}
-    for name, attr, field in (('hp', 4, 'iHp'), ('attack', 1, 'iAttack'),
-                              ('armor', 3, 'iArmor'), ('penetration', 2, 'iCtsis')):
+    for name, attr, field in (
+        ('hp', 4, 'iHp'),
+        ('attack', 1, 'iAttack'),
+        ('armor', 3, 'iArmor'),
+        ('penetration', 2, 'iCtsis'),
+    ):
         base = D(row[field]) * level_factor
         extra = D(0)
         for suffix in ('A', 'B'):
             if attr == int(row.get('nType' + suffix, 0)):
-                extra = base * (up * D(row['iAdd' + suffix]) + D(row['iValue' + suffix])) / 10_000_000
+                extra = (
+                    base * (up * D(row['iAdd' + suffix]) + D(row['iValue' + suffix])) / 10_000_000
+                )
                 break
         result[name] = int(base + extra + base * (rank * rank / 120 + rank / 12))
-    result['score'] = int(1000 * level_factor * (1 + D(row['nAptitude']) * 4 / 50)
-                          * (D('1.025') + rank * rank / 120 + rank / 12 + D('.0125') * up))
+    result['score'] = int(
+        1000
+        * level_factor
+        * (1 + D(row['nAptitude']) * 4 / 50)
+        * (D('1.025') + rank * rank / 120 + rank / 12 + D('.0125') * up)
+    )
     return result
 
 
@@ -214,8 +269,10 @@ def score(db):
 
 
 def login_packets(db):
-    return [(1100, inventory.list_payload(5, inventory.load(db).get('5', []))),
-            (1056, pstr(snapshot(db)['active']))]
+    return [
+        (1100, inventory.list_payload(5, inventory.load(db).get('5', []))),
+        (1056, pstr(snapshot(db)['active'])),
+    ]
 
 
 def apply(state, mid, payload, db):
@@ -227,8 +284,8 @@ def apply(state, mid, payload, db):
         before = deepcopy(containers)
         packets = []
         if mid == 166:
-            size, = struct.unpack_from('<H', payload)
-            ident = payload[2:2 + size].decode('utf-8')
+            (size,) = struct.unpack_from('<H', payload)
+            ident = payload[2 : 2 + size].decode('utf-8')
             shop._end(payload, 2 + size)
             _pet(containers, ident=ident)
             profile['active'] = '' if profile['active'] == ident else ident
@@ -242,8 +299,12 @@ def apply(state, mid, payload, db):
                 raise ValueError('Trợ thủ đã đạt cấp tối đa; không tiêu chip.')
             chip = next((i for i in containers.get('3', []) if i['slot_no'] == exp_slot), None)
             template = catalog()[0].get(chip['template_id'], {}) if chip else {}
-            if (chip is None or chip['count'] <= 0 or int(template.get('nType', 0)) != 37
-                    or int(template.get('iReuseA', 0)) <= 0):
+            if (
+                chip is None
+                or chip['count'] <= 0
+                or int(template.get('nType', 0)) != 37
+                or int(template.get('iReuseA', 0)) <= 0
+            ):
                 raise ValueError('Hãy chọn chip EXP hợp lệ trong túi nguyên liệu.')
             pet['exp'] += int(template['iReuseA'])
             levels = catalog()[2]
@@ -262,21 +323,27 @@ def apply(state, mid, payload, db):
                 containers['3'].remove(chip)
             # Refresh inventory before result: the native handler looks up the new instance.
             packets = bag_updates(before, containers, (3, 5))
-            packets.append((1106, struct.pack('<IBI', 31, 1, 0) + pstr(pet['uuid'])
-                            + struct.pack('<ii', old, pet['level'])))
+            packets.append(
+                (
+                    1106,
+                    struct.pack('<IBI', 31, 1, 0)
+                    + pstr(pet['uuid'])
+                    + struct.pack('<ii', old, pet['level']),
+                )
+            )
         elif mid in (157, 158, 159):
-            slot, = struct.unpack_from('<h', payload)
+            (slot,) = struct.unpack_from('<h', payload)
             pet, template = _pet(containers, slot=slot)
             wallet = shop.snapshot(db)
             if mid == 159:
-                other, = struct.unpack_from('<h', payload, 2)
+                (other,) = struct.unpack_from('<h', payload, 2)
                 shop._end(payload, 4)
                 right, right_template = _pet(containers, slot=other)
                 result = _transfer(containers, pet, template, right, right_template)
             else:
                 slots = ()
                 if mid == 158:
-                    count, = struct.unpack_from('<H', payload, 2)
+                    (count,) = struct.unpack_from('<H', payload, 2)
                     if count > 3:
                         raise ValueError('Chỉ được dùng tối đa ba vật liệu tăng tỷ lệ.')
                     slots = struct.unpack_from('<' + 'h' * count, payload, 4)
@@ -288,8 +355,14 @@ def apply(state, mid, payload, db):
                 packets.append((1039, struct.pack('<HH6i', 2, 0, *wallet['currency'])))
             packets += bag_updates(before, containers, (3, 5))
             action, success, old, new = result
-            packets.append((1106, struct.pack('<IBI', action, int(success), 0) + pstr(pet['uuid'])
-                            + struct.pack('<ii', old, new)))
+            packets.append(
+                (
+                    1106,
+                    struct.pack('<IBI', action, int(success), 0)
+                    + pstr(pet['uuid'])
+                    + struct.pack('<ii', old, new),
+                )
+            )
         else:
             raise ValueError('Yêu cầu trợ thủ không được hỗ trợ.')
         inventory.save(containers, db)
@@ -308,8 +381,12 @@ def apply(state, mid, payload, db):
 
 def is_pve(room):
     # Never infer PvE from a pet alone.
-    return (room.get('room_type') == 4 and room.get('map_id') in PVE_MAPS
-            or room.get('room_type') == 7 and room.get('map_id') == 40002)
+    return (
+        room.get('room_type') == 4
+        and room.get('map_id') in PVE_MAPS
+        or room.get('room_type') == 7
+        and room.get('map_id') == 40002
+    )
 
 
 def battle_build(db, room):
@@ -318,9 +395,18 @@ def battle_build(db, room):
     item = active_item(db)
     if item is None:
         return {}
-    return dict(version=1, map_id=room['map_id'], uuid=item['uuid'], template_id=item['template_id'],
-                level=item['level'], rank=item['rank'], up_level=item['up_level'],
-                up_cost=item['up_cost'], rank_cost=item['rank_cost'], **attributes(item))
+    return dict(
+        version=1,
+        map_id=room['map_id'],
+        uuid=item['uuid'],
+        template_id=item['template_id'],
+        level=item['level'],
+        rank=item['rank'],
+        up_level=item['up_level'],
+        up_cost=item['up_cost'],
+        rank_cost=item['rank_cost'],
+        **attributes(item),
+    )
 
 
 def other_brief(state, db=None):
@@ -337,10 +423,15 @@ def other_brief(state, db=None):
         build = battle_build(db, room)
     if build.get('version') != 1 or build.get('map_id') != room['map_id']:
         return {}
-    return dict(bt_item_id=build['template_id'], bt_level=build['level'],
-                bt_rank=build.get('rank', 0), bt_up_level=build.get('up_level', 0),
-                bt_up_cost=build.get('up_cost', 0), bt_rank_cost=build.get('rank_cost', 0),
-                bt_atk=build.get('score', 0))
+    return dict(
+        bt_item_id=build['template_id'],
+        bt_level=build['level'],
+        bt_rank=build.get('rank', 0),
+        bt_up_level=build.get('up_level', 0),
+        bt_up_cost=build.get('up_cost', 0),
+        bt_rank_cost=build.get('rank_cost', 0),
+        bt_atk=build.get('score', 0),
+    )
 
 
 def apply_flat(stats, info, room):

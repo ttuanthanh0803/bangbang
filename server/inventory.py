@@ -1,4 +1,5 @@
 """Persistent native item containers; captured inventory is only the initial seed."""
+
 from __future__ import annotations
 
 import json
@@ -8,14 +9,27 @@ import time
 import storage
 
 SETTING = 'inventory'
-FIELDS = ('template_id', 'life_time', 'ext_flag', 'count', 'level', 'up_level',
-          'exp', 'rank', 'up_cost', 'rank_cost', 'create_time', 'slot_no')
+FIELDS = (
+    'template_id',
+    'life_time',
+    'ext_flag',
+    'count',
+    'level',
+    'up_level',
+    'exp',
+    'rank',
+    'up_cost',
+    'rank_cost',
+    'create_time',
+    'slot_no',
+)
 ITEM = struct.Struct('<IIIiBBiBiiIh')
 
 
 def grocery_capacity(db):
-    row = db.execute('SELECT value FROM settings WHERE name=?',
-                     (f'inventory_slots:{storage.profile_id()}',)).fetchone()
+    row = db.execute(
+        'SELECT value FROM settings WHERE name=?', (f'inventory_slots:{storage.profile_id()}',)
+    ).fetchone()
     return int(row[0]) if row else 45
 
 
@@ -23,9 +37,9 @@ def parse_list(payload):
     container, count = struct.unpack_from('<IH', payload)
     items, pos = [], 6
     for _ in range(count):
-        size, = struct.unpack_from('<H', payload, pos)
+        (size,) = struct.unpack_from('<H', payload, pos)
         pos += 2
-        uuid = payload[pos:pos + size].decode('utf-8')
+        uuid = payload[pos : pos + size].decode('utf-8')
         pos += size
         item = dict(zip(FIELDS, ITEM.unpack_from(payload, pos)))
         pos += ITEM.size
@@ -39,13 +53,18 @@ def item_payload(item):
 
 
 def list_payload(container, items, notify_type=1):
-    return (struct.pack('<IH', int(container), len(items))
-            + b''.join(item_payload(item) for item in items) + bytes([notify_type]))
+    return (
+        struct.pack('<IH', int(container), len(items))
+        + b''.join(item_payload(item) for item in items)
+        + bytes([notify_type])
+    )
 
 
 def initialize():
     with storage.connection(write=True) as db:
-        if db.execute('SELECT 1 FROM settings WHERE name=?', (storage.setting_key(SETTING),)).fetchone():
+        if db.execute(
+            'SELECT 1 FROM settings WHERE name=?', (storage.setting_key(SETTING),)
+        ).fetchone():
             return
         containers = {}
         for row in db.execute('SELECT frame FROM lobby_frames ORDER BY ordinal'):
@@ -60,16 +79,23 @@ def load(db=None):
     if db is None:
         with storage.connection() as opened:
             return load(opened)
-    row = db.execute('SELECT value FROM settings WHERE name=?', (storage.setting_key(SETTING),)).fetchone()
+    row = db.execute(
+        'SELECT value FROM settings WHERE name=?', (storage.setting_key(SETTING),)
+    ).fetchone()
     if row is None:
         raise RuntimeError('Inventory has not been initialized')
     return json.loads(row[0])
 
 
 def save(containers, db):
-    db.execute('INSERT INTO settings(name,value) VALUES(?,?) '
-               'ON CONFLICT(name) DO UPDATE SET value=excluded.value',
-               (storage.setting_key(SETTING), json.dumps(containers, ensure_ascii=False, separators=(',', ':'))))
+    db.execute(
+        'INSERT INTO settings(name,value) VALUES(?,?) '
+        'ON CONFLICT(name) DO UPDATE SET value=excluded.value',
+        (
+            storage.setting_key(SETTING),
+            json.dumps(containers, ensure_ascii=False, separators=(',', ':')),
+        ),
+    )
 
 
 def upgrade_material_ids():
@@ -78,9 +104,11 @@ def upgrade_material_ids():
     for filename in ('TankUpTemplate_table.xml', 'TankStrengthenTemplate_table.xml'):
         for row in storage.template_rows(filename):
             if int(row['nTankId']) in owned:
-                ids.update(int(row[f'nItemId{i}']) for i in range(1, 6)
-                           if int(row.get(f'nItemId{i}', 0)) > 0
-                           and int(row.get(f'iItemCount{i}', 0)) > 0)
+                ids.update(
+                    int(row[f'nItemId{i}'])
+                    for i in range(1, 6)
+                    if int(row.get(f'nItemId{i}', 0)) > 0 and int(row.get(f'iItemCount{i}', 0)) > 0
+                )
     return ids
 
 
@@ -112,8 +140,13 @@ def grant_upgrade_materials(count=500_000):
                 while slot in occupied:
                     slot += 1
                 item = {key: 0 for key in FIELDS}
-                item.update(uuid=f'offline-material-{item_id}', template_id=item_id,
-                            count=count, create_time=int(time.time()), slot_no=slot)
+                item.update(
+                    uuid=f'offline-material-{item_id}',
+                    template_id=item_id,
+                    count=count,
+                    create_time=int(time.time()),
+                    slot_no=slot,
+                )
                 items.append(item)
         save(containers, db)
     return sorted(wanted)

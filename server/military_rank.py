@@ -1,5 +1,5 @@
 """Native military stars derived from permanent garage tanks; frozen per battle."""
-from battle_participants import human, private
+
 import json
 import struct
 import time
@@ -9,8 +9,13 @@ from functools import lru_cache
 import storage
 from combat_math import D
 
-FLAT = {1: ('iAttack', 'iEgAtk'), 3: ('iCentesis', 'iEgCtsis'),
-        6: ('iArmor',), 7: ('iEgArmor',), 12: ('iHp',)}
+FLAT = {
+    1: ('iAttack', 'iEgAtk'),
+    3: ('iCentesis', 'iEgCtsis'),
+    6: ('iArmor',),
+    7: ('iEgArmor',),
+    12: ('iHp',),
+}
 
 
 @lru_cache(maxsize=8)
@@ -18,7 +23,8 @@ def _catalog(database):
     groups = defaultdict(list)
     for row in storage.template_rows('CrystalAttrTemplate_table.xml'):
         groups[int(row['nAttrGroupId'])].append(
-            (int(row['nAttrType']), int(row['nValueType']), row['fAttrValue']))
+            (int(row['nAttrType']), int(row['nValueType']), row['fAttrValue'])
+        )
     rows = []
     for row in storage.template_rows('MilitaryRankTemplate_table.xml'):
         attrs = []
@@ -28,11 +34,15 @@ def _catalog(database):
                 if group not in groups:
                     raise ValueError(f'Missing military rank attribute group {group}')
                 attrs.extend(groups[group])
-        if any(not ((kind == 1 and attr in FLAT) or (kind == 2 and attr == 14))
-               or not D(value).is_finite() for attr, kind, value in attrs):
+        if any(
+            not ((kind == 1 and attr in FLAT) or (kind == 2 and attr == 14))
+            or not D(value).is_finite()
+            for attr, kind, value in attrs
+        ):
             raise ValueError('Unsupported military rank attribute')
-        rows.append((int(row.get('nTankStar', 0)), int(row['nRankId']),
-                     row['szRankName'], tuple(attrs)))
+        rows.append(
+            (int(row.get('nTankStar', 0)), int(row['nRankId']), row['szRankName'], tuple(attrs))
+        )
     rows.sort()
     if not rows or rows[0][0] != 0 or len({r[0] for r in rows}) != len(rows):
         raise ValueError('Invalid military rank thresholds')
@@ -51,8 +61,12 @@ def build(stars):
         if threshold:
             for attr, kind, value in attrs:
                 totals[attr, kind] += D(value)
-    return dict(stars=stars, rank=rank, name=name,
-                attributes=[[a, k, str(v)] for (a, k), v in sorted(totals.items())])
+    return dict(
+        stars=stars,
+        rank=rank,
+        name=name,
+        attributes=[[a, k, str(v)] for (a, k), v in sorted(totals.items())],
+    )
 
 
 def maximum_build():
@@ -74,13 +88,16 @@ def count_stars(records):
 
 
 def stars(db):
-    return count_stars(json.loads(r[0]) for r in db.execute(
-        'SELECT data FROM garage WHERE profile_id=?', (storage.profile_id(),)))
+    return count_stars(
+        json.loads(r[0])
+        for r in db.execute('SELECT data FROM garage WHERE profile_id=?', (storage.profile_id(),))
+    )
 
 
 def rank_stamp(db, ident):
-    row = db.execute('SELECT value FROM settings WHERE name=?',
-                     (f'military_rank_achieved:{ident}',)).fetchone()
+    row = db.execute(
+        'SELECT value FROM settings WHERE name=?', (f'military_rank_achieved:{ident}',)
+    ).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -90,8 +107,10 @@ def record_stars(db, ident, value, now_ns=None):
     if old and old['stars'] == value:
         return
     record = dict(stars=value, at_ns=time.time_ns() if now_ns is None else now_ns)
-    db.execute('INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',
-               (f'military_rank_achieved:{ident}', json.dumps(record)))
+    db.execute(
+        'INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',
+        (f'military_rank_achieved:{ident}', json.dumps(record)),
+    )
 
 
 def initialize_ranking(db):
@@ -100,8 +119,10 @@ def initialize_ranking(db):
     now = time.time_ns()
     for row in db.execute('SELECT profile_id FROM worlds').fetchall():
         ident = row[0]
-        records = [json.loads(r[0]) for r in db.execute(
-            'SELECT data FROM garage WHERE profile_id=?', (ident,))]
+        records = [
+            json.loads(r[0])
+            for r in db.execute('SELECT data FROM garage WHERE profile_id=?', (ident,))
+        ]
         record_stars(db, ident, count_stars(records), now)
 
 
@@ -125,18 +146,23 @@ def apply_flat(stats, info):
 
 def equipped(ident, info):
     from bot_loadouts import eligible
+
     if not eligible(ident, info):
         return False
     if info.get('human', ident == 1):
         return True
     stars = info.get('military_star', 0)
-    return (type(stars) is int and stars > 0
-            and info.get('military', {}).get('stars') == stars)
+    return type(stars) is int and stars > 0 and info.get('military', {}).get('stars') == stars
 
 
 def cooldown_rate(actor):
     if not equipped(actor.id, actor.info):
         return D(0)
-    return sum((D(value) for attr, kind, value in
-                actor.info.get('military', {}).get('attributes', [])
-                if attr == 14 and kind == 2), D(0))
+    return sum(
+        (
+            D(value)
+            for attr, kind, value in actor.info.get('military', {}).get('attributes', [])
+            if attr == 14 and kind == 2
+        ),
+        D(0),
+    )

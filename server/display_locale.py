@@ -4,13 +4,16 @@ Original template rows, inventory IDs, account names and reward rules remain
 unchanged. A label is applied only to the exact item ID AND source name that
 was reviewed. No database or network access is needed by this module.
 """
+
 from __future__ import annotations
 
-from functools import lru_cache
 import json
+from functools import lru_cache
 from pathlib import Path
 
-LOCALE_PATH = Path(__file__).resolve().parent.parent / 'www' / 'html5' / 'm81331_locale_catalog.json'
+LOCALE_PATH = (
+    Path(__file__).resolve().parent.parent / 'www' / 'html5' / 'm81331_locale_catalog.json'
+)
 
 
 @lru_cache(maxsize=1)

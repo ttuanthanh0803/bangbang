@@ -9,6 +9,7 @@ remaining waypoint with no legal improving step invokes a bounded search
 on the actor's actual24px lattice instead of an assumed snapped grid cell.
 No cache survives a path call; legacy Navigation.path remains unchanged.
 """
+
 import heapq
 import math
 
@@ -26,15 +27,16 @@ def _native_escape(nav, start, goal, threats, blockers):
     The native walk executor still validates water, allies, motion and CC.
     """
     from battle_runtime import DIRECTIONS
+
     options = []
     for index, (dx, dy) in enumerate(DIRECTIONS[:8]):
-        point = (start[0] + dx*24, start[1] + dy*24)
+        point = (start[0] + dx * 24, start[1] + dy * 24)
         if nav.geometry.walk_end(start, point) != point or nav.nearest(point) is None:
             continue
         if any(math.dist(point, b) < min(64, math.dist(start, b)) for b in blockers):
             continue
-        danger = sum(max(0, 1-math.dist(point, p)/360) for p in threats)
-        options.append((math.dist(point, goal)+danger*48, index, point))
+        danger = sum(max(0, 1 - math.dist(point, p) / 360) for p in threats)
+        options.append((math.dist(point, goal) + danger * 48, index, point))
     if not options:
         return []
     point = min(options)[2]
@@ -53,6 +55,7 @@ def _walk_step(nav, start, route):
     Its arrival and corner predicates are mirrored here, not relaxed.
     """
     from battle_runtime import DIRECTIONS
+
     remaining = [tuple(p) for p in route]
     while remaining and math.dist(start, remaining[0]) < 18:
         remaining.pop(0)
@@ -62,9 +65,14 @@ def _walk_step(nav, start, route):
         if index and math.dist(start, remaining[0]) >= 24:
             break
         distance = math.dist(start, waypoint)
-        choices = sorted((math.dist((start[0]+24*dx, start[1]+24*dy), waypoint), i,
-                          (start[0]+24*dx, start[1]+24*dy))
-                         for i, (dx, dy) in enumerate(DIRECTIONS[:8]))
+        choices = sorted(
+            (
+                math.dist((start[0] + 24 * dx, start[1] + 24 * dy), waypoint),
+                i,
+                (start[0] + 24 * dx, start[1] + 24 * dy),
+            )
+            for i, (dx, dy) in enumerate(DIRECTIONS[:8])
+        )
         for score, _, point in choices:
             if score < distance and nav.geometry.walk_end(start, point) == point:
                 return point
@@ -73,8 +81,9 @@ def _walk_step(nav, start, route):
 
 def _ally_blocked(start, point, blockers):
     """Native friendly-spacing predicate, using communicated allies only."""
-    return any(math.dist(point, b) < 64 and math.dist(point, b) < math.dist(start, b)-1
-               for b in blockers)
+    return any(
+        math.dist(point, b) < 64 and math.dist(point, b) < math.dist(start, b) - 1 for b in blockers
+    )
 
 
 def _native_route(nav, start, goal, threats, blockers):
@@ -86,12 +95,13 @@ def _native_route(nav, start, goal, threats, blockers):
     a constraint, not a recovery trigger. No position is assigned or snapped.
     """
     from battle_runtime import DIRECTIONS
+
     start = tuple(start)
-    end = tuple(p+24*round((g-p)/24) for p, g in zip(start, goal))
+    end = tuple(p + 24 * round((g - p) / 24) for p, g in zip(start, goal))
 
     def estimate(p):
-        dx, dy = abs(p[0]-end[0]), abs(p[1]-end[1])
-        return max(dx, dy)+(math.sqrt(2)-1)*min(dx, dy)
+        dx, dy = abs(p[0] - end[0]), abs(p[1] - end[1])
+        return max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy)
 
     queue = [(estimate(start), 0, start)]
     cost = {start: 0}
@@ -109,15 +119,15 @@ def _native_route(nav, start, goal, threats, blockers):
             best = p
             break
         for dx, dy in DIRECTIONS[:8]:
-            q = p[0]+24*dx, p[1]+24*dy
+            q = p[0] + 24 * dx, p[1] + 24 * dy
             if nav.geometry.walk_end(p, q) != q or _ally_blocked(p, q, blockers):
                 continue
-            danger = sum(max(0, 1-math.dist(q, threat)/360) for threat in threats)
-            ng = g+math.hypot(dx, dy)*24+danger*48
+            danger = sum(max(0, 1 - math.dist(q, threat) / 360) for threat in threats)
+            ng = g + math.hypot(dx, dy) * 24 + danger * 48
             if ng < cost.get(q, float('inf')):
                 cost[q] = ng
                 parent[q] = p
-                heapq.heappush(queue, (ng+estimate(q), ng, q))
+                heapq.heappush(queue, (ng + estimate(q), ng, q))
     if best == start:
         return []
     result = [best]
@@ -151,9 +161,10 @@ def _grid_path(nav, start, goal, threats=(), blockers=()):
     if source is None:
         return _native_escape(nav, start, goal, threats, blockers)
     if end is None:
-        center = tuple(round((v-12)/24)*24+12 for v in goal)
-        cells = [(center[0]+24*x, center[1]+24*y)
-                 for x in range(-6, 7) for y in range(-6, 7)]
+        center = tuple(round((v - 12) / 24) * 24 + 12 for v in goal)
+        cells = [
+            (center[0] + 24 * x, center[1] + 24 * y) for x in range(-6, 7) for y in range(-6, 7)
+        ]
         reachable = nav.reachable(source)
         cells = [p for p in cells if p in reachable]
         if not cells:
@@ -162,18 +173,18 @@ def _grid_path(nav, start, goal, threats=(), blockers=()):
             cells = reachable
         end = min(cells, key=lambda p: math.dist(goal, p))
     if blockers and any(math.dist(end, b) < 64 for b in blockers):
-        cells = [(end[0]+24*x, end[1]+24*y)
-                 for x in range(-6, 7) for y in range(-6, 7)]
+        cells = [(end[0] + 24 * x, end[1] + 24 * y) for x in range(-6, 7) for y in range(-6, 7)]
         reachable = nav.reachable(source)
-        cells = [p for p in cells if p in reachable
-                 and all(math.dist(p, b) >= 64 for b in blockers)]
+        cells = [
+            p for p in cells if p in reachable and all(math.dist(p, b) >= 64 for b in blockers)
+        ]
         if not cells:
             return []
         end = min(cells, key=lambda p: math.dist(goal, p))
 
     def estimate(p):
-        dx, dy = abs(p[0]-end[0]), abs(p[1]-end[1])
-        return max(dx, dy)+(math.sqrt(2)-1)*min(dx, dy)
+        dx, dy = abs(p[0] - end[0]), abs(p[1] - end[1])
+        return max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy)
 
     queue = [(estimate(source), 0, source)]
     cost = {source: 0}
@@ -184,14 +195,25 @@ def _grid_path(nav, start, goal, threats=(), blockers=()):
     # exact64px boundary can make math.dist slightly below64. The native
     # distance predicate remains the final authority on boundary candidates.
     original_bounds = nav.geometry.id in (14, 19, 70)
-    bounds = ((min(p[0] for p in blockers)-64, min(p[1] for p in blockers)-64,
-               max(p[0] for p in blockers)+64, max(p[1] for p in blockers)+64)
-              if blockers else None)
+    bounds = (
+        (
+            min(p[0] for p in blockers) - 64,
+            min(p[1] for p in blockers) - 64,
+            max(p[0] for p in blockers) + 64,
+            max(p[1] for p in blockers) + 64,
+        )
+        if blockers
+        else None
+    )
     if bounds is not None and not original_bounds:
         # Conservative outward rounding can only add exact distance checks,
         # never incorrectly remove an edge close to a floating boundary.
-        bounds = (math.nextafter(bounds[0], -math.inf), math.nextafter(bounds[1], -math.inf),
-                  math.nextafter(bounds[2], math.inf), math.nextafter(bounds[3], math.inf))
+        bounds = (
+            math.nextafter(bounds[0], -math.inf),
+            math.nextafter(bounds[1], -math.inf),
+            math.nextafter(bounds[2], math.inf),
+            math.nextafter(bounds[3], math.inf),
+        )
     for _ in range(4500):
         if not queue:
             break
@@ -202,24 +224,27 @@ def _grid_path(nav, start, goal, threats=(), blockers=()):
             best = p
         if p == end:
             break
-        edges = (nav.neighbors(p) if nav.geometry.id in (14, 19, 70)
-                 else nav._neighbors(p))
+        edges = nav.neighbors(p) if nav.geometry.id in (14, 19, 70) else nav._neighbors(p)
         # These values depend on p and each ally, never the candidate edge q.
         # Computing once retains the same strict float comparisons and order.
         blocker_limits = tuple((b, min(64, math.dist(p, b))) for b in blockers)
         for q, step_cost in edges:
-            if (bounds is not None
-                    and ((bounds[0] < q[0] < bounds[2] and bounds[1] < q[1] < bounds[3])
-                         if original_bounds else
-                         (bounds[0] <= q[0] <= bounds[2] and bounds[1] <= q[1] <= bounds[3]))
-                    and any(math.dist(q, b) < limit for b, limit in blocker_limits)):
+            if (
+                bounds is not None
+                and (
+                    (bounds[0] < q[0] < bounds[2] and bounds[1] < q[1] < bounds[3])
+                    if original_bounds
+                    else (bounds[0] <= q[0] <= bounds[2] and bounds[1] <= q[1] <= bounds[3])
+                )
+                and any(math.dist(q, b) < limit for b, limit in blocker_limits)
+            ):
                 continue
-            danger = sum(max(0, 1-math.dist(q, p)/360) for p in threats) if threats else 0
-            ng = g+step_cost+danger*48
+            danger = sum(max(0, 1 - math.dist(q, p) / 360) for p in threats) if threats else 0
+            ng = g + step_cost + danger * 48
             if ng < cost.get(q, float('inf')):
                 cost[q] = ng
                 parent[q] = p
-                heapq.heappush(queue, (ng+estimate(q), ng, q))
+                heapq.heappush(queue, (ng + estimate(q), ng, q))
     route = []
     p = best
     while p != source:

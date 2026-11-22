@@ -5,6 +5,7 @@ Combat state, event ordering, Decimal damage, actor eligibility, water walls,
 checkpoint JSON format and durable writes retain their existing Python rules.
 No compilation, downloads or database access occur at import/startup.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -15,13 +16,12 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
 import platform
 import struct
 import sys
 import threading
 import weakref
-
+from pathlib import Path
 
 _log = logging.getLogger(__name__)
 _directory = Path(__file__).resolve().parent / 'native'
@@ -31,9 +31,13 @@ _library = None
 _loaded_library = None
 _checkpoint_module = None
 _mode = None
-_status = {'requested': None, 'active': 'uninitialized', 'abi_version': 1,
-           'checkpoint': 'uninitialized',
-           'scope': 'map rectangle queries, native nine-cell walking, checkpoint graph construction'}
+_status = {
+    'requested': None,
+    'active': 'uninitialized',
+    'abi_version': 1,
+    'checkpoint': 'uninitialized',
+    'scope': 'map rectangle queries, native nine-cell walking, checkpoint graph construction',
+}
 
 
 class NativeGeometryError(RuntimeError):
@@ -70,7 +74,9 @@ def _bind(lib):
 
 def _native_error(lib, operation):
     detail = lib.bb_geometry_last_error()
-    return NativeGeometryError(operation + ': ' + (detail.decode('utf-8', 'replace') if detail else 'unknown error'))
+    return NativeGeometryError(
+        operation + ': ' + (detail.decode('utf-8', 'replace') if detail else 'unknown error')
+    )
 
 
 def _self_test(lib):
@@ -89,7 +95,7 @@ def _self_test(lib):
             ((-1, -1, -1, -1, 1), 0.0),
             ((-10, 24, 50, 24, 0), 10 / 60),
             ((0, -0.0, 0, -0.0, 0), 0.0),
-            ((25, 25, 25, 25, .999), -1.0),
+            ((25, 25, 25, 25, 0.999), -1.0),
         ]
         for args, expected in cases:
             actual = lib.bb_geometry_contact(handle, *args)
@@ -108,8 +114,11 @@ def _load_checkpoint(manifest, system):
     source = _regular('checkpoint.cpp')
     digest = _sha(source)
     info = manifest.get('checkpoint', {})
-    if (info.get('abi_version') != 1 or info.get('source') != 'checkpoint.cpp'
-            or info.get('source_sha256') != digest):
+    if (
+        info.get('abi_version') != 1
+        or info.get('source') != 'checkpoint.cpp'
+        or info.get('source_sha256') != digest
+    ):
         raise NativeGeometryError('Native checkpoint source/build manifest mismatch')
     name = '_bb_checkpoint.pyd' if system == 'windows' else '_bb_checkpoint.abi3.so'
     entry = info.get('binaries', {}).get(system + '-x86_64', {})
@@ -128,17 +137,22 @@ def _load_checkpoint(manifest, system):
         raise NativeGeometryError('Native checkpoint ABI/source fingerprint mismatch')
     from dataclasses import asdict
     from decimal import Decimal
+
     # The actual combat Shield is passed by each encoder call. Startup also
     # checks identities/cycles and exact graph order without importing combat.
     class NoShield:
         pass
+
     shared = [Decimal('1.250'), True, None, -0.0]
     value = {'a': shared, 'b': shared}
     graph = module.encode_graph(value, Decimal, NoShield, asdict)
-    expected = {'root': {'ref': 0}, 'nodes': [
-        ('dict', [('a', {'ref': 1}), ('b', {'ref': 1})]),
-        ('list', [{'decimal': '1.250'}, True, None, -0.0])
-    ]}
+    expected = {
+        'root': {'ref': 0},
+        'nodes': [
+            ('dict', [('a', {'ref': 1}), ('b', {'ref': 1})]),
+            ('list', [{'decimal': '1.250'}, True, None, -0.0]),
+        ],
+    }
     options = dict(separators=(',', ':'), ensure_ascii=False)
     if json.dumps(graph, **options) != json.dumps(expected, **options):
         raise NativeGeometryError('Native checkpoint startup graph self-test failed')
@@ -150,8 +164,12 @@ def _load_checkpoint(manifest, system):
             raise NativeGeometryError('Native checkpoint startup cycle self-test failed')
     finally:
         cycle.clear()
-    _status.update(checkpoint='cpp', checkpoint_source_sha256=digest,
-                   checkpoint_binary_sha256=binary_digest, checkpoint_startup_self_test='passed')
+    _status.update(
+        checkpoint='cpp',
+        checkpoint_source_sha256=digest,
+        checkpoint_binary_sha256=binary_digest,
+        checkpoint_startup_self_test='passed',
+    )
     return module
 
 
@@ -180,10 +198,15 @@ def initialize():
             source = _regular('geometry.cpp')
             manifest = json.loads(_regular('build_manifest.json').read_text('utf-8'))
             digest = _sha(source)
-            if (manifest.get('schema') != 1 or manifest.get('abi_version') != 1
-                    or manifest.get('source') != 'geometry.cpp'
-                    or manifest.get('source_sha256') != digest):
-                raise NativeGeometryError('Native source/build manifest mismatch; rebuild explicitly')
+            if (
+                manifest.get('schema') != 1
+                or manifest.get('abi_version') != 1
+                or manifest.get('source') != 'geometry.cpp'
+                or manifest.get('source_sha256') != digest
+            ):
+                raise NativeGeometryError(
+                    'Native source/build manifest mismatch; rebuild explicitly'
+                )
             entry = manifest.get('binaries', {}).get(system + '-x86_64', {})
             if entry.get('filename') != name:
                 raise NativeGeometryError('Missing native build for ' + system + '-x86_64')
@@ -199,23 +222,51 @@ def initialize():
             _self_test(lib)
             try:
                 _checkpoint_module = _load_checkpoint(manifest, system)
-            except (OSError, ImportError, ValueError, TypeError, AttributeError, NativeGeometryError) as exc:
+            except (
+                OSError,
+                ImportError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                NativeGeometryError,
+            ) as exc:
                 _status['checkpoint_reason'] = str(exc)
                 if _mode == 'cpp':
-                    raise NativeGeometryError('Required native checkpoint builder unavailable: ' + str(exc)) from exc
-                _log.warning('[combat] Native checkpoint builder unavailable, using Python: %s', exc)
+                    raise NativeGeometryError(
+                        'Required native checkpoint builder unavailable: ' + str(exc)
+                    ) from exc
+                _log.warning(
+                    '[combat] Native checkpoint builder unavailable, using Python: %s', exc
+                )
             _library = lib
             _loaded_library = lib
-            _status.update(active='cpp', source_sha256=digest, binary_sha256=binary_digest,
-                           platform=system + '-x86_64', startup_self_test='passed')
+            _status.update(
+                active='cpp',
+                source_sha256=digest,
+                binary_sha256=binary_digest,
+                platform=system + '-x86_64',
+                startup_self_test='passed',
+            )
             _status.pop('reason', None)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, NativeGeometryError) as exc:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            NativeGeometryError,
+        ) as exc:
             _status.update(active='python', reason=str(exc))
             if _mode == 'cpp':
-                raise NativeGeometryError('Required C++ gameplay backend unavailable: ' + str(exc)) from exc
+                raise NativeGeometryError(
+                    'Required C++ gameplay backend unavailable: ' + str(exc)
+                ) from exc
             _log.warning('[combat] C++ unavailable, using Python: %s', exc)
         else:
-            _log.warning('[combat] C++ map backend active; checkpoint=%s (ABI 1, startup checks passed)', _status['checkpoint'])
+            _log.warning(
+                '[combat] C++ map backend active; checkpoint=%s (ABI 1, startup checks passed)',
+                _status['checkpoint'],
+            )
         _initialized = True
         return status()
 
@@ -239,8 +290,11 @@ def encode_checkpoint_graph(value, decimal_type, shield_type, asdict):
         if _mode == 'cpp':
             raise
         _checkpoint_module = None
-        reason = ('Native checkpoint encoder raised ' + type(exc).__name__
-                  + '; current error propagated, future calls use Python')
+        reason = (
+            'Native checkpoint encoder raised '
+            + type(exc).__name__
+            + '; current error propagated, future calls use Python'
+        )
         _status.update(checkpoint='python', checkpoint_reason=reason)
         _log.warning('[combat] %s', reason)
         # A custom iterator/asdict callback may already have been evaluated.
@@ -269,6 +323,7 @@ def _supported(values):
 
 class RectangleIndex:
     """A derived, immutable generation; never serialized in a checkpoint."""
+
     def __init__(self, lib, rectangles):
         flat = [value for rect in rectangles for value in rect]
         data = (ctypes.c_double * len(flat))(*flat)
@@ -299,8 +354,10 @@ def create_index(rectangles):
     if lib is None:
         return None
     rectangles = tuple(rectangles)
-    if any(len(rect) != 4 or not _supported(rect)
-           or rect[0] > rect[2] or rect[1] > rect[3] for rect in rectangles):
+    if any(
+        len(rect) != 4 or not _supported(rect) or rect[0] > rect[2] or rect[1] > rect[3]
+        for rect in rectangles
+    ):
         return None
     try:
         return RectangleIndex(lib, rectangles)
