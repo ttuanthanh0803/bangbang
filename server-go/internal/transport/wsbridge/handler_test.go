@@ -226,3 +226,55 @@ func TestPerIPConnectionLimit(t *testing.T) {
 		t.Fatalf("expected 429 on 3rd connection, got resp=%v err=%v", resp, err)
 	}
 }
+
+func TestGuardC60006RoomsV1Framing(t *testing.T) {
+	ctx := context.Background()
+	lookup := &stubLookup{
+		tokens:   map[string]string{"tok": "alice"},
+		profiles: map[int64]string{30000800: "alice"},
+	}
+
+	makeSyncedGuard := func(t *testing.T) *wsbridge.NativeGuard {
+		t.Helper()
+		g := wsbridge.NewNativeGuard(protocol.RoleGATE, "alice", lookup)
+		w52 := protocol.NewWriter(32)
+		w52.WriteU32(0)
+		w52.WriteU32(0)
+		w52.WriteU32(0)
+		w52.WritePString("1.0")
+		w54 := protocol.NewWriter(8)
+		w54.WriteU32(1)
+		w54.WriteU32(30000800)
+		frames := [][]byte{
+			protocol.EncodeFrame(protocol.MsgCVersionCheck, w52.Bytes()),
+			protocol.EncodeFrame(protocol.MsgCBind, w54.Bytes()),
+			protocol.EncodeFrame(protocol.MsgCEnterWorld, []byte{0, 0}),
+			protocol.EncodeFrame(protocol.MsgCClientReady, nil),
+			protocol.EncodeFrame(protocol.MsgCFinalSync, nil),
+		}
+		for _, f := range frames {
+			if _, err := g.Feed(ctx, f); err != nil {
+				t.Fatalf("setup guard feed: %v", err)
+			}
+		}
+		return g
+	}
+
+	g := makeSyncedGuard(t)
+	validFrame, err := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "status", "request_id": "r1",
+	})
+	if err != nil {
+		t.Fatalf("EncodeRoomsV1Frame: %v", err)
+	}
+	if _, err := g.Feed(ctx, validFrame); err != nil {
+		t.Fatalf("valid C60006 rejected: %v", err)
+	}
+
+	// Raw JSON without <H length prefix MUST fail NativeGuard with 1008.
+	gBad := makeSyncedGuard(t)
+	_, err = gBad.Feed(ctx, protocol.EncodeFrame(protocol.MsgCRoomsV1Request, []byte(`{"v":1,"action":"status","request_id":"r1"}`)))
+	if err == nil {
+		t.Fatal("expected raw JSON without <H prefix on C60006 to fail")
+	}
+}

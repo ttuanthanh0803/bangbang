@@ -57,13 +57,14 @@ var ModeMaps = map[string]int{
 	"test_desert":      7,
 }
 
-type aiTankEntry struct {
+// AITankDescriptor holds a native AI bot tank template ID and Vietnamese display name.
+type AITankDescriptor struct {
 	ID   int
 	Name string
 }
 
 // aiTanksOrdered preserves the exact insertion order of bot_setup.AI_TANKS (91 tanks).
-var aiTanksOrdered = []aiTankEntry{
+var aiTanksOrdered = []AITankDescriptor{
 	{10000019, "Gundam"}, {10000001, "Iron Man"}, {10000056, "Quan Vũ"}, {10000031, "Captain"},
 	{10000065, "Tiên Cá"}, {10000003, "Panda"}, {10000029, "Chopper"}, {10000032, "Teddy Bear"},
 	{10000041, "Legolas"}, {10000063, "Thạch Sanh"}, {10000002, "Groot"}, {10000037, "Hồ Lô"},
@@ -109,6 +110,13 @@ func AITankNames() []string {
 	for i, entry := range aiTanksOrdered {
 		out[i] = entry.Name
 	}
+	return out
+}
+
+// AITanks returns a copy of all 91 AI tank descriptors in deterministic order.
+func AITanks() []AITankDescriptor {
+	out := make([]AITankDescriptor, len(aiTanksOrdered))
+	copy(out, aiTanksOrdered)
 	return out
 }
 

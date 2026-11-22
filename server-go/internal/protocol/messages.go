@@ -23,6 +23,21 @@ const (
 	MsgCHallDisplay       uint16 = 607
 	MsgCHallListLegacy    uint16 = 610
 
+	// Rooms, prebattle, matchmaking, and battle lifecycle client-to-server IDs.
+	MsgCPrimaryTank      uint16 = 200
+	MsgCPrebattleSelect  uint16 = 215
+	MsgCBattleLeave      uint16 = 509
+	MsgCBattleForfeit    uint16 = 512
+	MsgCBattleSceneReady uint16 = 552
+	MsgCRoomCreate       uint16 = 600
+	MsgCRoomJoin         uint16 = 601
+	MsgCRoomOp           uint16 = 602
+	MsgCRoomLoadProgress uint16 = 605
+	MsgCPrebattleCancel  uint16 = 611
+	MsgCBattleExitAfterEnd uint16 = 613
+	MsgCPrebattleLock    uint16 = 614
+	MsgCRoomsV1Request   uint16 = 60006
+
 	// Battle client-to-server message IDs.
 	MsgCBattleMove   uint16 = 501
 	MsgCBattleSkill  uint16 = 503
@@ -48,8 +63,20 @@ const (
 	MsgSGarageList       uint16 = 1150
 	MsgSLegacyProgress   uint16 = 1303
 	MsgSTip              uint16 = 1501
+	MsgSReturnLobby      uint16 = 1017
+	MsgSEnterRoomOK      uint16 = 1700
+	MsgSRoomOp           uint16 = 1701
+	MsgSRoomMap          uint16 = 1704
+	MsgSStartGame        uint16 = 1705
+	MsgSLeaveBattle      uint16 = 1707
+	MsgSLoadedRate       uint16 = 1709
+	MsgSRoomCharChange   uint16 = 1711
+	MsgSPrebattlePair    uint16 = 1721
 	MsgSHallDisplayList  uint16 = 1724
+	MsgSPrebattleSelected uint16 = 1727
+	MsgSPrebattleLocked  uint16 = 1728
 	MsgSChatConnected    uint16 = 3500
+	MsgSRoomsV1Reply     uint16 = 60007
 
 	// Battle server-to-client message IDs.
 	MsgSBattleRespawn     uint16 = 1553

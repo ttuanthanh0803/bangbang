@@ -100,6 +100,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	var authSvc *auth.Service
+	var lobbySvc *lobby.Service
 	var wsHandler *wsbridge.Handler
 	if pool != nil {
 		cache := session.NewCache()
@@ -112,7 +113,7 @@ func Run(ctx context.Context, opts Options) error {
 			}
 		}
 		authSvc = auth.NewService(pool, cache, clk, authCfg)
-		lobbySvc := lobby.NewService(
+		lobbySvc = lobby.NewService(
 			pool,
 			cat,
 			authSvc,
@@ -188,6 +189,21 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
+
+	if lobbySvc != nil {
+		g.Go(func() error {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-gctx.Done():
+					return nil
+				case <-ticker.C:
+					lobbySvc.SweepRooms(gctx)
+				}
+			}
+		})
+	}
 
 	g.Go(func() error {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

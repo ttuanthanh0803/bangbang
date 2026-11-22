@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -398,7 +399,18 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 			return errors.New("world boss request must have an empty body")
 		}
 		return nil
-	case 60000, 60002, 60004, 60006, 60008:
+	case 60006:
+		if _, err := protocol.DecodeRoomsV1Payload(body, protocol.RoomsV1MaxRequestBytes); err != nil {
+			return errors.New("invalid C60006 rooms-v1 payload")
+		}
+		return nil
+	case 60000, 60002, 60004, 60008:
+		if len(body) >= 2 {
+			declared := int(binary.LittleEndian.Uint16(body[:2]))
+			if declared > 0 && declared <= 65536 && len(body) == declared+2 && json.Valid(body[2:]) {
+				return nil
+			}
+		}
 		if len(body) > 65536 || !json.Valid(body) {
 			return errors.New("invalid M8 JSON extension payload")
 		}

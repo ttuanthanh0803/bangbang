@@ -15,7 +15,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/tanks"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/session"
@@ -26,18 +28,23 @@ import (
 // Service handles AUTH, GATE, and CHAT lobby protocol messages and provides
 // SessionLookup for wsbridge.NativeGuard.
 type Service struct {
-	pool          *pgxpool.Pool
-	catalog       *gamedata.Catalog
-	authSvc       *auth.Service
-	cache         *session.Cache
-	registry      *session.OnlineRegistry
-	clk           clock.Clock
-	logger        *slog.Logger
-	advertiseHost string
-	advertisePort uint16
-	cleanupReg    func(cs *session.ClientSession, fn func())
-	connMu        sync.Mutex
-	connTokens    map[*session.ClientSession]uint32
+	pool              *pgxpool.Pool
+	catalog           *gamedata.Catalog
+	authSvc           *auth.Service
+	cache             *session.Cache
+	registry          *session.OnlineRegistry
+	clk               clock.Clock
+	logger            *slog.Logger
+	advertiseHost     string
+	advertisePort     uint16
+	cleanupReg        func(cs *session.ClientSession, fn func())
+	roomHub           *rooms.Hub
+	supportedTanks    map[int]bool
+	onBarrierOpenHook func(roomID uint32, res rooms.BarrierResult)
+	connMu            sync.Mutex
+	connTokens        map[*session.ClientSession]uint32
+	peerSessions      map[int64]*session.ClientSession
+	peerGens          map[int64]string
 }
 
 // NewService constructs a lobby Service.
@@ -64,18 +71,30 @@ func NewService(
 	if advertisePort == 0 {
 		advertisePort = 19083
 	}
-	return &Service{
-		pool:          pool,
-		catalog:       catalog,
-		authSvc:       authSvc,
-		cache:         cache,
-		registry:      registry,
-		clk:           clk,
-		logger:        logger,
-		advertiseHost: advertiseHost,
-		advertisePort: advertisePort,
-		connTokens:    make(map[*session.ClientSession]uint32),
+	supported := make(map[int]bool, len(tanks.PlayableTanks))
+	for _, spec := range tanks.PlayableTanks {
+		supported[spec.ID] = true
 	}
+	svc := &Service{
+		pool:           pool,
+		catalog:        catalog,
+		authSvc:        authSvc,
+		cache:          cache,
+		registry:       registry,
+		clk:            clk,
+		logger:         logger,
+		advertiseHost:  advertiseHost,
+		advertisePort:  advertisePort,
+		supportedTanks: supported,
+		connTokens:     make(map[*session.ClientSession]uint32),
+		peerSessions:   make(map[int64]*session.ClientSession),
+		peerGens:       make(map[int64]string),
+	}
+	svc.roomHub = rooms.NewHub(rooms.HubConfig{
+		Clock:         clk,
+		OnBarrierOpen: svc.handleBarrierOpen,
+	})
+	return svc
 }
 
 // SetSessionCleanupRegistrar injects wsbridge.Handler.RegisterCleanup without circular imports.
@@ -218,6 +237,7 @@ func (s *Service) handleGATE(
 		}
 		s.setConnToken(cs, gameToken)
 		releaseWrap := func() {
+			s.unregisterPeerSession(profileID, cs)
 			s.clearConnToken(cs)
 			release()
 		}
@@ -281,7 +301,12 @@ func (s *Service) handleGATE(
 		if err != nil {
 			return err
 		}
-		return cs.Send(batch)
+		if err := cs.Send(batch); err != nil {
+			return err
+		}
+		_, _ = s.registerPeerSession(ctx, boundProfile, cs, snap)
+		s.flushRoomEvents(boundProfile)
+		return nil
 
 	case protocol.MsgCSaveSettingFlags:
 		if !bound {
@@ -333,8 +358,26 @@ func (s *Service) handleGATE(
 		w.WritePString(rawJSON)
 		return cs.Send(protocol.EncodeFrame(protocol.MsgSCharOptions, w.Bytes()))
 
-	case protocol.MsgCHallDisplay, protocol.MsgCHallListLegacy:
-		return cs.Send(protocol.EncodeHallDisplayList(nil, nil, 0, 1))
+	case protocol.MsgCHallDisplay:
+		return s.handleHallDisplay(cs)
+
+	case protocol.MsgCHallListLegacy,
+		protocol.MsgCRoomsV1Request,
+		protocol.MsgCRoomCreate,
+		protocol.MsgCRoomJoin,
+		protocol.MsgCRoomOp,
+		protocol.MsgCPrebattleSelect,
+		protocol.MsgCPrebattleLock,
+		protocol.MsgCPrebattleCancel,
+		protocol.MsgCRoomLoadProgress,
+		protocol.MsgCBattleSceneReady,
+		protocol.MsgCBattleLeave,
+		protocol.MsgCBattleForfeit,
+		protocol.MsgCBattleExitAfterEnd:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return s.handleRoomFrame(ctx, cs, boundProfile, f)
 
 	default:
 		return nil
