@@ -23,10 +23,20 @@ func NewBehavior(tankID int, cat *gamedata.Catalog) arena.TankBehavior {
 		return newGundamBehavior(cat)
 	case 10000048:
 		return newAssassinBehavior(cat)
+	case 10000052:
+		return newPumpkinBehavior(cat)
+	case 10000054:
+		return newNoelBehavior(cat)
+	case 10000055:
+		return newKakashiBehavior(cat)
 	case 10000056:
 		return newQuanVuBehavior(cat)
+	case 10000079:
+		return newThuyTinhBehavior(cat)
 	case 10000100:
 		return newPantherBehavior(cat)
+	case 10000110:
+		return newAquamanBehavior(cat)
 	default:
 		return &arena.BaseBehavior{}
 	}
@@ -202,4 +212,133 @@ func min64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func aimedPoint(start, dest geometry.Point, distance float64, fixed bool) geometry.Point {
+	length := geometry.Dist(start, dest)
+	if length == 0 {
+		return start
+	}
+	frac := distance / length
+	if !fixed && frac > 1 {
+		frac = 1
+	}
+	return roundPoint(geometry.PointAt(start, dest, frac))
+}
+
+func inCone(pos, start, dest geometry.Point, radius, degrees float64) bool {
+	if geometry.Dist(start, pos) > radius {
+		return false
+	}
+	angle := math.Atan2(pos.Y-start.Y, pos.X-start.X) - math.Atan2(dest.Y-start.Y, dest.X-start.X)
+	diff := math.Atan2(math.Sin(angle), math.Cos(angle))
+	return math.Abs(diff) <= degrees*(math.Pi/180.0)/2.0
+}
+
+func piercingStep(
+	a *arena.Arena,
+	self *arena.TankActor,
+	proj *arena.FlightProjectile,
+	nowMS int64,
+	pierce bool,
+	contactRadius float64,
+	onHit func(target *arena.TankActor),
+) {
+	prevMS := proj.Previous.AtMS
+	beginMS := proj.Begin.AtMS
+	finishMS := proj.Finish.AtMS
+	denom := float64(max64(1, finishMS-beginMS))
+	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
+
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return
+	}
+
+	wallFrac := 2.0
+	hasStaticWall := false
+	waterFrac := 2.0
+	hasWaterWall := false
+	if !proj.ThroughWalls {
+		if wf, ok := a.Map.WallContact(start, end, 0, nil, true); ok {
+			wallFrac = wf
+			hasStaticWall = true
+		}
+	}
+	water := a.WaterWallRects(nowMS)
+	if len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterFrac = wf
+			hasWaterWall = true
+		}
+	}
+	hasWall := hasStaticWall || hasWaterWall
+	if hasWaterWall && (!hasStaticWall || waterFrac < wallFrac) {
+		wallFrac = waterFrac
+	}
+
+	type hitEntry struct {
+		frac   float64
+		target *arena.TankActor
+	}
+	var contacts []hitEntry
+	for _, target := range a.ActorsInOrder() {
+		if !target.Alive || target.Camp == self.Camp || target.IsUntargetable(a, nowMS) {
+			continue
+		}
+		if hasGenKey(proj.HitsGen, target.ID, target.Generation) {
+			continue
+		}
+		if hit, ok := arena.ActorContact(start, end, target, prevMS, nowMS, contactRadius); ok && (!hasWall || hit < wallFrac) {
+			contacts = append(contacts, hitEntry{frac: hit, target: target})
+		}
+	}
+	for i := 0; i < len(contacts); i++ {
+		for j := i + 1; j < len(contacts); j++ {
+			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
+				contacts[i], contacts[j] = contacts[j], contacts[i]
+			}
+		}
+	}
+	for _, c := range contacts {
+		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation})
+		if onHit != nil {
+			onHit(c.target)
+		}
+		if !pierce {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+			return
+		}
+	}
+	if hasWall || nowMS >= finishMS {
+		a.UnregisterProjectile(proj.ID)
+		su := a.QueueSceneUpdate()
+		if hasStaticWall && (!hasWaterWall || wallFrac == staticWallFrac(hasStaticWall, wallFrac, hasWaterWall, waterFrac)) {
+			su.BlownBullets = append(su.BlownBullets, proj.ID)
+		} else {
+			su.ExpiredBullets = append(su.ExpiredBullets, proj.ID)
+		}
+		return
+	}
+	proj.Previous.Set(nowMS)
+	ownerID := self.ID
+	a.Queue(min64(nowMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
+		owner, ok := ar.Actor(ownerID)
+		if !ok {
+			ar.UnregisterProjectile(proj.ID)
+			return
+		}
+		owner.FlightStep(ar, proj, dueMS)
+	})
+}
+
+func staticWallFrac(hasStatic bool, staticF float64, hasWater bool, waterF float64) float64 {
+	if hasWater && (!hasStatic || waterF < staticF) {
+		return waterF
+	}
+	return staticF
 }

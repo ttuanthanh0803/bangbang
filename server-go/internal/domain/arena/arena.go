@@ -24,6 +24,8 @@ import (
 const (
 	// ObjectTypeBullet identifies projectile & damage-key IDs ((2 << 26) | serial).
 	ObjectTypeBullet = 2
+	// ObjectTypeWaterWall identifies temporary water wall blocks ((3 << 26) | serial).
+	ObjectTypeWaterWall = 3
 	// ObjectTypeMapObject identifies dynamic spawned map objects ((4 << 26) | serial).
 	ObjectTypeMapObject = 4
 	// ObjectTypeRobo identifies summons and Robo NPCs ((5 << 26) | serial).
@@ -336,7 +338,12 @@ func (a *Arena) registerActor(actor *TankActor) {
 
 // AddObject allocates an ObjectTypeMapObject ID, registers it, and emits S1556.
 func (a *Arena) AddObject(templateID, camp, ownerID int, pos geometry.IntPoint) uint32 {
-	id := a.NewObjectID(ObjectTypeMapObject)
+	return a.AddObjectWithType(ObjectTypeMapObject, templateID, camp, ownerID, pos)
+}
+
+// AddObjectWithType allocates a dynamic object ID of objectType, registers it, and emits S1556.
+func (a *Arena) AddObjectWithType(objectType, templateID, camp, ownerID int, pos geometry.IntPoint) uint32 {
+	id := a.NewObjectID(objectType)
 	a.objects.Set(id, geometry.Rect{
 		Left:   float64(pos.X),
 		Top:    float64(pos.Y),
@@ -472,9 +479,6 @@ func (a *Arena) SpawnSummon(owner *TankActor, cfg SummonConfig, nowMS int64) (*T
 func (a *Arena) WaterWallRects(nowMS int64) []geometry.Rect {
 	var rects []geometry.Rect
 	for _, actor := range a.actors.Values() {
-		if !actor.Alive {
-			continue
-		}
 		if provider, ok := actor.Behavior.(WaterWallProvider); ok {
 			rects = append(rects, provider.WaterWallRects(nowMS)...)
 		}
@@ -501,10 +505,21 @@ func (a *Arena) ClipMotion(start, dest geometry.Point, nowMS int64) geometry.Int
 
 // FreePosition finds the nearest unblocked walkable position around pos outside water/walls/occupied actors.
 func (a *Arena) FreePosition(pos geometry.Point, nowMS int64, occupied []geometry.Point) (geometry.IntPoint, bool) {
+	return a.FreePositionWithExtra(pos, nowMS, nil, occupied)
+}
+
+// FreePositionWithExtra finds the nearest unblocked walkable position around pos excluding extra rects and occupied actors.
+func (a *Arena) FreePositionWithExtra(pos geometry.Point, nowMS int64, extra []geometry.Rect, occupied []geometry.Point) (geometry.IntPoint, bool) {
 	clamped := a.Map.ClampTankPosition(pos)
-	water := a.WaterWallRects(nowMS)
-	candidates := make([]geometry.IntPoint, 0, 1+len(water)*4)
-	seen := make(map[geometry.IntPoint]struct{}, 1+len(water)*4)
+	rects := a.WaterWallRects(nowMS)
+	if len(extra) > 0 {
+		combined := make([]geometry.Rect, 0, len(rects)+len(extra))
+		combined = append(combined, rects...)
+		combined = append(combined, extra...)
+		rects = combined
+	}
+	candidates := make([]geometry.IntPoint, 0, 1+len(rects)*4)
+	seen := make(map[geometry.IntPoint]struct{}, 1+len(rects)*4)
 	addCand := func(p geometry.IntPoint) {
 		if _, ok := seen[p]; !ok {
 			seen[p] = struct{}{}
@@ -512,7 +527,7 @@ func (a *Arena) FreePosition(pos geometry.Point, nowMS int64, occupied []geometr
 		}
 	}
 	addCand(clamped)
-	for _, r := range water {
+	for _, r := range rects {
 		addCand(geometry.IntPoint{X: int(pycompat.Round(r.Left - geometry.TankMoveHalf)), Y: clamped.Y})
 		addCand(geometry.IntPoint{X: int(pycompat.Round(r.Right + geometry.TankMoveHalf)), Y: clamped.Y})
 		addCand(geometry.IntPoint{X: clamped.X, Y: int(pycompat.Round(r.Top - geometry.TankMoveHalf))})
@@ -526,7 +541,7 @@ func (a *Arena) FreePosition(pos geometry.Point, nowMS int64, occupied []geometr
 		if a.Map.ClampTankPosition(pt) != c || !a.Map.InPlayableRegion(pt) {
 			continue
 		}
-		if _, hit := geometry.RectContact(pt, pt, water, geometry.TankMoveHalf-0.001); hit {
+		if _, hit := geometry.RectContact(pt, pt, rects, geometry.TankMoveHalf-0.001); hit {
 			continue
 		}
 		if _, hit := a.Map.WallContact(pt, pt, geometry.TankMoveHalf-0.001, nil, false); hit {
@@ -603,6 +618,13 @@ func (a *Arena) Step(nowMS int64) []Packet {
 	if !a.finished {
 		for _, actor := range a.actors.Values() {
 			if actor.InRoom {
+				if actor.NoelBoxID != 0 {
+					if box, ok := a.actors.Get(actor.NoelBoxID); ok {
+						if hp, ok2 := box.Behavior.(StasisHoldProvider); ok2 {
+							hp.HoldTarget(a, actor, nowMS)
+						}
+					}
+				}
 				actor.Update(a, nowMS)
 			}
 		}
@@ -691,12 +713,7 @@ func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 			}
 			return buffs[i].EndMS < buffs[j].EndMS
 		})
-		cooldowns := map[string]int64{
-			"0":  0,
-			"1":  0,
-			"2":  0,
-			"10": 0,
-		}
+		cooldowns := make(map[string]int64, actor.Cooldowns.Len())
 		for _, slot := range actor.Cooldowns.Values() {
 			key := fmt.Sprintf("%d", slot.Slot)
 			cooldowns[key] = slot.End.AtMS
@@ -795,6 +812,11 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 	a.resultMu.Lock()
 	a.result = &res
 	a.resultMu.Unlock()
+	if a.onPackets != nil {
+		if pkts := a.flushPackets(); len(pkts) > 0 {
+			a.onPackets(a.SceneID, pkts)
+		}
+	}
 	if a.onFinish != nil {
 		a.onFinish(res)
 	}

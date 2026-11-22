@@ -47,6 +47,7 @@ type DamageOptions struct {
 	CreditOverrideID   uint32
 	Lifesteal          *apd.Decimal
 	Execute            bool
+	SkipPassive        bool
 	FuryFlag           uint8
 	Tag                string
 }
@@ -198,6 +199,7 @@ type TankBehavior interface {
 	CommitHP(a *Arena, self *TankActor, beforeHP, nextHP *apd.Decimal, src *TankActor, nowMS int64)
 
 	OnDamage(a *Arena, self *TankActor, src *TankActor, out HitOutcome, opts DamageOptions, nowMS int64)
+	OnDamageDealt(a *Arena, self *TankActor, target *TankActor, out HitOutcome, opts DamageOptions, nowMS int64)
 	OnBasicDamage(a *Arena, self *TankActor, target *TankActor, out HitOutcome, nowMS int64)
 	OnSkillDamage(a *Arena, self *TankActor, target *TankActor, out HitOutcome, opts DamageOptions, nowMS int64)
 	OnControl(a *Arena, self *TankActor, src *TankActor, buff *BuffInstance, nowMS int64)
@@ -222,7 +224,17 @@ type WaterWallProvider interface {
 
 // ProjectileAbsorber marks actors that can intercept/absorb incoming enemy projectiles in flight.
 type ProjectileAbsorber interface {
-	AbsorbProjectile(a *Arena, self *TankActor, proj *FlightProjectile, start, end geometry.Point, nowMS int64) bool
+	AbsorbProjectile(a *Arena, self *TankActor, proj *FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool
+}
+
+// BorrowableBehavior allows Kakashi's borrowed E executor to run a donor's E in isolation from independent donor passives.
+type BorrowableBehavior interface {
+	SetBorrowedMode(borrowed bool)
+}
+
+// StasisHoldProvider marks summon behaviors (e.g., NoelBox) that freeze held target cooldowns each tick.
+type StasisHoldProvider interface {
+	HoldTarget(a *Arena, target *TankActor, nowMS int64)
 }
 
 // BorrowedKitHost marks actors temporarily piloting another tank's kit (e.g., Shangguan/Kakashi).
@@ -325,6 +337,10 @@ func (*BaseBehavior) CommitHP(*Arena, *TankActor, *apd.Decimal, *apd.Decimal, *T
 
 // OnDamage is a no-op default hook.
 func (*BaseBehavior) OnDamage(*Arena, *TankActor, *TankActor, HitOutcome, DamageOptions, int64) {}
+
+// OnDamageDealt is a no-op default hook.
+func (*BaseBehavior) OnDamageDealt(*Arena, *TankActor, *TankActor, HitOutcome, DamageOptions, int64) {
+}
 
 // OnBasicDamage is a no-op default hook.
 func (*BaseBehavior) OnBasicDamage(*Arena, *TankActor, *TankActor, HitOutcome, int64) {}

@@ -1,6 +1,6 @@
 # 12: M2 — Lõi combat và 10 Tank mẫu (epic)
 
-Status: ready-for-agent
+Status: done
 Blocked by: 02, 05, 11
 Spec: ../spec.md
 
@@ -20,8 +20,8 @@ Lõi chiến đấu Go chạy được trận solo.
 - `go test -race` với 20 arena đồng thời pass.
 
 ## Comments
-- Epic: Đã tách thành 4 sub-ticket:
-  - [12a](12a-m2-combatmath-geometry-deadlines.md): Playable 91-tank generator, `combatmath`, `geometry`, `Deadline` + reflection guard.
-  - [12b](12b-m2-arena-core-actor-capabilities-solo-commit.md): `Arena` core loop, `TankActor`/`TankBehavior`/`BaseBehavior`/Capabilities, solo match & idempotent commit.
-  - [12c](12c-m2-tanks-batch1-ironman-gundam-quanvu-panther-assassin.md): Batch 1 (5 tank mẫu + diff tests).
-  - [12d](12d-m2-tanks-batch2-pumpkin-thuytinh-aquaman-noel-kakashi-bench.md): Batch 2 (5 tank mẫu + diff tests + 250-room benchmark).
+- Epic: Đã hoàn thành toàn bộ 4 sub-ticket (`12a`–`12d`) và đóng epic M2:
+  - [12a](12a-m2-combatmath-geometry-deadlines.md) (`done`): Playable 91-tank generator, `combatmath`, `geometry`, `Deadline` + reflection guard.
+  - [12b](12b-m2-arena-core-actor-capabilities-solo-commit.md) (`done`): `Arena` core loop, `TankActor`/`TankBehavior`/`BaseBehavior`/Capabilities, solo match & idempotent commit.
+  - [12c](12c-m2-tanks-batch1-ironman-gundam-quanvu-panther-assassin.md) (`done`): Batch 1 (5 tank mẫu + 8/8 diff tests).
+  - [12d](12d-m2-tanks-batch2-pumpkin-thuytinh-aquaman-noel-kakashi-bench.md) (`done`): Batch 2 (5 tank mẫu + 13/13 diff tests + reflection 10/10 + 250-arena 4v4 benchmark `p99 = 304.508µs`).

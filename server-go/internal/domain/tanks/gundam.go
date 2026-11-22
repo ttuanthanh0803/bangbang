@@ -27,6 +27,12 @@ type GundamBehavior struct {
 	comboTarget arena.ActorGenKey
 	comboCount  int
 	comboUntil  arena.Deadline
+	borrowed    bool
+}
+
+// SetBorrowedMode enables/disables passive suppression when piloted by Kakashi's borrowed E.
+func (g *GundamBehavior) SetBorrowedMode(borrowed bool) {
+	g.borrowed = borrowed
 }
 
 func newGundamBehavior(cat *gamedata.Catalog) *GundamBehavior {
@@ -80,6 +86,9 @@ func (g *GundamBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 }
 
 func (g *GundamBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
+	if g.borrowed {
+		return
+	}
 	if proj.SkillTemplate == 302911 {
 		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 302912, SourceID: self.ID}, nowMS)
 	}

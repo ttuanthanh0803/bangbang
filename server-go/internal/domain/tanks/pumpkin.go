@@ -1,0 +1,772 @@
+package tanks
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/pycompat"
+)
+
+var pumpkinSlots = map[int]int{0: 327100, 1: 327201, 2: 327301, 10: 327401}
+
+type pumpkinReadyCast struct {
+	skill int
+	dest  geometry.Point
+	power *apd.Decimal
+	stats gamedata.Row
+}
+
+type pumpkinVolleyState struct {
+	power      *apd.Decimal
+	generation int
+}
+
+type pumpkinPushState struct {
+	targetID  int
+	targetGen int
+	previous  arena.Deadline
+	motion    *arena.MotionState
+	wall      bool
+}
+
+// PumpkinBehavior ports server/domain/actions/pumpkin_actions.py (10000052).
+type PumpkinBehavior struct {
+	arena.BaseBehavior
+	cat *gamedata.Catalog
+
+	eCount      int
+	eNextCharge arena.Deadline
+	ready       *pumpkinReadyCast
+	volley      *pumpkinVolleyState
+}
+
+func newPumpkinBehavior(cat *gamedata.Catalog) *PumpkinBehavior {
+	return &PumpkinBehavior{
+		cat:    cat,
+		eCount: 2,
+	}
+}
+
+func (p *PumpkinBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&p.eNextCharge)
+	p.ready = nil
+	p.volley = nil
+	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327102, SourceID: self.ID}, nowMS)
+}
+
+func (p *PumpkinBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _ int64) bool {
+	return p.ready != nil
+}
+
+func (p *PumpkinBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+	if p.ready != nil {
+		return 0
+	}
+	return base
+}
+
+func (p *PumpkinBehavior) OnDeath(_ *arena.Arena, _ *arena.TankActor, _ *arena.TankActor, _ int64) {
+	p.ready = nil
+}
+
+func (p *PumpkinBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	count := int8(-1)
+	var nextCharge int64
+	if slot == 1 {
+		count = int8(p.eCount)
+		if p.eNextCharge.Active {
+			nextCharge = p.eNextCharge.AtMS
+		}
+	}
+	emitCooldownSlot(a, self, pumpkinSlots[slot], slot, count, self.CooldownEnd(slot), nextCharge, false)
+}
+
+func (p *PumpkinBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	if p.ready != nil {
+		p.ready = nil
+		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 327301))
+	}
+	if !self.Alive && p.volley != nil {
+		p.volley = nil
+		self.SetCooldown(10, 327401, nowMS+skillCooldown(a, 10000))
+		p.emitCD(a, self, 10)
+	}
+	self.SyncSpeed(a, nowMS)
+}
+
+func (p *PumpkinBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
+	if p.ready == nil || buff == nil {
+		return
+	}
+	if buff.EffectType == 30 || buff.EffectType == 35 || buff.EffectType == 66 {
+		p.Interrupt(a, self, "cc", nowMS)
+	}
+}
+
+func (p *PumpkinBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	for p.eNextCharge.Active && p.eNextCharge.AtMS <= nowMS {
+		p.eCount = min(2, p.eCount+1)
+		if p.eCount < 2 {
+			p.eNextCharge.Set(p.eNextCharge.AtMS + skillCooldown(a, 8000))
+		} else {
+			p.eNextCharge.Clear()
+		}
+		p.emitCD(a, self, 1)
+	}
+}
+
+func (p *PumpkinBehavior) summonStats(a *arena.Arena, self *arena.TankActor, nowMS int64) gamedata.Row {
+	stats := make(gamedata.Row, len(self.Stats)+4)
+	for k, v := range self.Stats {
+		stats[k] = v
+	}
+	for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+		stats[k] = pycompat.FormatString(self.CombatStat(a, k, nowMS))
+	}
+	stats["iHp"] = pycompat.FormatString(decMulStr(a.DecCtx, self.MaxHP, "0.5"))
+	stats["iSpeed"] = "150"
+	stats["iFireInterv"] = "1500"
+	stats["nFireRange"] = "96"
+	return stats
+}
+
+func (p *PumpkinBehavior) OnTargetDeath(a *arena.Arena, self, victim *arena.TankActor, nowMS int64) {
+	if !self.Alive || victim.Camp == self.Camp || victim.IsNPC || victim.IsSummon {
+		return
+	}
+	minOwner := self.ID
+	for _, cand := range a.ActorsInOrder() {
+		if cand.Alive && cand.Camp == self.Camp && cand.TankID == 10000052 && !cand.IsNPC && !cand.IsSummon && cand.ID < minOwner {
+			minOwner = cand.ID
+		}
+	}
+	if self.ID != minOwner {
+		return
+	}
+	pos := victim.PositionAt(nowMS)
+	stats := p.summonStats(a, self, nowMS)
+	gen := self.Generation
+	ownerID := self.ID
+	a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
+		owner, ok := ar.Actor(ownerID)
+		if !ok {
+			return
+		}
+		p.spawnGhost(ar, owner, pos, stats, gen, dueMS)
+	})
+}
+
+func (p *PumpkinBehavior) spawnGhost(a *arena.Arena, owner *arena.TankActor, pos geometry.Point, stats gamedata.Row, _ int, nowMS int64) {
+	landed := owner.BlinkDestination(a, owner.PositionAt(nowMS), pos, nowMS)
+	ghostBeh := &PumpkinGhostBehavior{
+		stats: stats,
+		hpDec: decMulStr(a.DecCtx, owner.MaxHP, "0.5"),
+	}
+	_, _ = a.SpawnSummon(owner, arena.SummonConfig{
+		TankID:   10000052,
+		Level:    owner.TankLevel,
+		Camp:     owner.Camp,
+		Position: landed,
+		Behavior: ghostBeh,
+		Name:     "Hồn Bí Ngô",
+	}, nowMS)
+}
+
+func (p *PumpkinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
+	switch proj.SkillTemplate {
+	case 327100:
+		return false
+	case 327201:
+		if nowMS < proj.Finish.AtMS {
+			proj.Previous.Set(nowMS)
+			ownerID := self.ID
+			a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+				if cur, ok := ar.Actor(ownerID); ok {
+					cur.FlightStep(ar, proj, dueMS)
+				}
+			})
+			return true
+		}
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+		endInt := intPoint(proj.End)
+		objID := a.AddObject(327201, self.Camp, self.ID, endInt)
+		var trapEnd arena.Deadline
+		trapEnd.Set(nowMS + 45000)
+		a.RegisterDeadline(&trapEnd)
+		ownerID := self.ID
+		var pollFn func(ar *arena.Arena, dueMS int64)
+		pollFn = func(ar *arena.Arena, dueMS int64) {
+			if dueMS >= trapEnd.AtMS {
+				ar.RemoveObject(objID, false)
+				return
+			}
+			var candidates []*arena.TankActor
+			for _, cand := range ar.ActorsInOrder() {
+				if cand.Alive && !cand.IsUntargetable(ar, dueMS) && geometry.Dist(proj.End, cand.PositionAt(dueMS)) <= 96.0 {
+					candidates = append(candidates, cand)
+				}
+			}
+			if len(candidates) == 0 {
+				ar.Queue(min64(dueMS+50, trapEnd.AtMS), pollFn)
+				return
+			}
+			best := candidates[0]
+			bestDist := geometry.Dist(proj.End, best.PositionAt(dueMS))
+			for _, c := range candidates[1:] {
+				d := geometry.Dist(proj.End, c.PositionAt(dueMS))
+				if d < bestDist || (d == bestDist && c.ID < best.ID) {
+					best = c
+					bestDist = d
+				}
+			}
+			ar.RemoveObject(objID, true)
+			owner, ok := ar.Actor(ownerID)
+			if !ok {
+				return
+			}
+			if best.Camp == owner.Camp {
+				_, _ = best.RestoreHP(ar, decMulStr(ar.DecCtx, proj.Power, "1.27"), owner, dueMS)
+				best.ApplyBuff(ar, arena.BuffSpec{TemplateID: 327222, SourceID: owner.ID}, dueMS)
+				return
+			}
+			_, _ = owner.Damage(ar, best, decMulStr(ar.DecCtx, proj.Power, "2.15"), arena.DamageOptions{School: combatmath.SchoolEnergy}, dueMS)
+			if ar.Finished() || !best.Alive || best.CCImmune(ar, false, dueMS) {
+				return
+			}
+			tPos := best.PositionAt(dueMS)
+			dir := tPos
+			if tPos == proj.End {
+				dir = geometry.Point{X: tPos.X + 1, Y: tPos.Y}
+			}
+			dest := aimedPoint(proj.End, dir, geometry.Dist(proj.End, tPos)+240.0, true)
+			body := best.PrepareDisplacement(ar, dueMS, false, false)
+			bodyPt := ptFromInt(body)
+			clipped := best.MoveDestination(ar, bodyPt, dest, dueMS)
+			clippedPt := ptFromInt(clipped)
+			if wallFrac, hit := ar.Map.WallContact(bodyPt, clippedPt, geometry.TankMoveHalf, nil, false); hit {
+				clippedPt = roundPoint(geometry.PointAt(bodyPt, clippedPt, math.Max(0, wallFrac-0.001)))
+			}
+			dur := best.SetMotion(ar, bodyPt, clippedPt, 480, 8, 1, dueMS)
+			best.ForcedUntil.Set(dueMS + dur)
+			best.ApplyBuff(ar, arena.BuffSpec{TemplateID: 327214, SourceID: owner.ID}, dueMS)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner: uint32(best.ID), X: int16(best.Motion.Dest.X), Y: int16(best.Motion.Dest.Y), Speed: 480, Direction: 8, Kind: 1,
+			})
+			push := &pumpkinPushState{
+				targetID:  best.ID,
+				targetGen: best.Generation,
+				motion:    best.Motion,
+				wall:      geometry.Dist(bodyPt, best.Motion.Dest) < 239.5,
+			}
+			push.previous.Set(dueMS)
+			ar.RegisterDeadline(&push.previous)
+			ar.Queue(dueMS+20, func(ar2 *arena.Arena, stepMS int64) {
+				p.pushStep(ar2, ownerID, push, stepMS)
+			})
+		}
+		a.Queue(nowMS, pollFn)
+		return true
+
+	case 327411:
+		target, ok := a.Actor(proj.TargetID)
+		if !ok || !target.Alive || target.Generation != proj.TargetGeneration {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		start := proj.Pos
+		dest := target.PositionAt(nowMS)
+		dist := geometry.Dist(start, dest)
+		frac := math.Min(1.0, proj.Speed*float64(nowMS-proj.Previous.AtMS)/1000.0/math.Max(1.0, dist))
+		end := geometry.PointAt(start, dest, frac)
+		if dest != proj.End {
+			sR := roundPoint(start)
+			dR := roundPoint(dest)
+			a.EmitPacket(arena.EncodeRetarget(proj.ID, int16(sR.X), int16(sR.Y), int16(dR.X), int16(dR.Y)))
+			proj.End = dest
+		}
+		if _, hit := geometry.CircleContact(start, end, target.PositionAt(proj.Previous.AtMS), dest, geometry.TankContactRadius); hit {
+			a.UnregisterProjectile(proj.ID)
+			if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+				return true
+			}
+			_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
+				School:           combatmath.SchoolEnergy,
+				SourceGeneration: proj.SourceGeneration,
+				HasSourceGen:     true,
+			}, nowMS)
+			if self.Alive && self.Generation == proj.SourceGeneration {
+				missing := decSub(a.DecCtx, self.MaxHP, self.HP)
+				_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, missing, "0.05"), self, nowMS)
+			}
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+			return true
+		}
+		if nowMS >= proj.Finish.AtMS {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		proj.Pos = end
+		proj.Previous.Set(nowMS)
+		ownerID := self.ID
+		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+			if cur, ok2 := ar.Actor(ownerID); ok2 {
+				cur.FlightStep(ar, proj, dueMS)
+			}
+		})
+		return true
+
+	default:
+		// 327301 portal orb
+		denom := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
+		start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/denom)
+		end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		water := a.WaterWallRects(nowMS)
+		waterFrac, hasWater := 2.0, false
+		if len(water) > 0 {
+			if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+				waterFrac = wf
+				hasWater = true
+			}
+		}
+		var best *arena.TankActor
+		bestFrac := 2.0
+		for _, cand := range a.ActorsInOrder() {
+			if !cand.Alive || cand.Camp == self.Camp || cand.IsUntargetable(a, nowMS) {
+				continue
+			}
+			if h, ok := arena.ActorContact(start, end, cand, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
+				if !hasWater || h < waterFrac {
+					if best == nil || h < bestFrac || (h == bestFrac && cand.ID < best.ID) {
+						best = cand
+						bestFrac = h
+					}
+				}
+			}
+		}
+		if best == nil && hasWater {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		if best != nil || nowMS >= proj.Finish.AtMS {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+			frac := 1.0
+			if best != nil {
+				frac = bestFrac
+			}
+			hitPos := roundPoint(geometry.PointAt(start, end, frac))
+			p.portalExplosion(a, self, proj, hitPos, nowMS)
+			return true
+		}
+		proj.Previous.Set(nowMS)
+		ownerID := self.ID
+		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+			if cur, ok2 := ar.Actor(ownerID); ok2 {
+				cur.FlightStep(ar, proj, dueMS)
+			}
+		})
+		return true
+	}
+}
+
+func (p *PumpkinBehavior) pushStep(a *arena.Arena, ownerID int, push *pumpkinPushState, nowMS int64) {
+	owner, ok1 := a.Actor(ownerID)
+	tgt, ok2 := a.Actor(push.targetID)
+	if !ok1 || !ok2 || !tgt.Alive || tgt.Generation != push.targetGen {
+		return
+	}
+	if tgt.Motion != push.motion {
+		return
+	}
+	prevMS := push.previous.AtMS
+	start, end := tgt.PositionAt(prevMS), tgt.PositionAt(nowMS)
+	var hitOther *arena.TankActor
+	bestH := 2.0
+	for _, cand := range a.ActorsInOrder() {
+		if cand.ID == tgt.ID || !cand.Alive || cand.IsUntargetable(a, nowMS) {
+			continue
+		}
+		if h, ok := arena.ActorContact(start, end, cand, prevMS, nowMS, geometry.TankContactRadius); ok {
+			if hitOther == nil || h < bestH || (h == bestH && cand.ID < hitOther.ID) {
+				hitOther = cand
+				bestH = h
+			}
+		}
+	}
+	if hitOther != nil {
+		tgt.Position = tgt.MoveDestination(a, start, geometry.PointAt(start, end, bestH), nowMS)
+		tgt.Motion = nil
+		tgt.ForcedUntil.Set(nowMS)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner: uint32(tgt.ID), X: int16(tgt.Position.X), Y: int16(tgt.Position.Y), Speed: 0, Direction: 8, Kind: 5,
+		})
+		tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 327231, SourceID: owner.ID}, nowMS)
+		hitOther.ApplyBuff(a, arena.BuffSpec{TemplateID: 327232, SourceID: owner.ID}, nowMS)
+		return
+	}
+	if tgt.Motion == nil || nowMS >= tgt.Motion.End.AtMS {
+		if push.wall || (tgt.Motion != nil && tgt.Motion != push.motion) {
+			tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 327231, SourceID: owner.ID}, nowMS)
+		}
+		return
+	}
+	push.previous.Set(nowMS)
+	a.Queue(min64(nowMS+20, tgt.Motion.End.AtMS), func(ar *arena.Arena, dueMS int64) {
+		p.pushStep(ar, ownerID, push, dueMS)
+	})
+}
+
+func (p *PumpkinBehavior) portalExplosion(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, pos geometry.Point, nowMS int64) {
+	distance := math.Min(960.0, geometry.Dist(proj.Start, pos))
+	distDec := pycompat.MustDecimal(strconv.FormatFloat(distance, 'f', -1, 64))
+	scaled := pycompat.DecimalFromInt(0)
+	_ = a.DecCtx.Mul(scaled, pycompat.MustDecimal("6.66"), distDec)
+	_ = a.DecCtx.Quo(scaled, scaled, pycompat.DecimalFromInt(960))
+	mult := decAdd(a.DecCtx, pycompat.MustDecimal("1.11"), scaled)
+	raw := decMul(a.DecCtx, proj.Power, mult)
+	for _, target := range a.ActorsInOrder() {
+		if target.Alive && target.Camp != self.Camp && target.IsAreaTargetable(a, nowMS) &&
+			geometry.Dist(pos, target.PositionAt(nowMS)) <= 192.0 {
+			_, _ = self.Damage(a, target, raw, arena.DamageOptions{
+				School:           combatmath.SchoolEnergy,
+				SourceGeneration: proj.SourceGeneration,
+				HasSourceGen:     true,
+			}, nowMS)
+			target.ApplyBuff(a, arena.BuffSpec{TemplateID: 327302, SourceID: self.ID}, nowMS)
+		}
+	}
+	stats, _ := proj.Context.(gamedata.Row)
+	posInt := intPoint(pos)
+	portalObj := a.AddObject(327303, self.Camp, self.ID, posInt)
+	ownerID := self.ID
+	var stepPortal func(index int) func(*arena.Arena, int64)
+	stepPortal = func(index int) func(*arena.Arena, int64) {
+		return func(ar *arena.Arena, dueMS int64) {
+			if owner, ok := ar.Actor(ownerID); ok {
+				p.spawnGhost(ar, owner, pos, stats, proj.SourceGeneration, dueMS)
+			}
+			if index < 6 {
+				ar.Queue(dueMS+1000, stepPortal(index+1))
+			} else {
+				ar.RemoveObject(portalObj, false)
+			}
+		}
+	}
+	a.Queue(nowMS+1000, stepPortal(1))
+}
+
+func (p *PumpkinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	skillID, ok := pumpkinSlots[req.Slot]
+	if !ok {
+		return false
+	}
+	if !self.Alive || self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+		return true
+	}
+	start := ptFromInt(req.Start)
+	dest := ptFromInt(req.Dest)
+	if ((req.Slot == 0 || req.Slot == 2) && start == dest) ||
+		(req.Slot == 1 && (p.eCount == 0 || geometry.Dist(start, dest) > 480.0)) ||
+		(req.Slot == 10 && p.volley != nil) {
+		return true
+	}
+	power := self.CombatStat(a, "iEgAtk", nowMS)
+	var cdMS int64
+	switch req.Slot {
+	case 0:
+		cdMS = self.FireIntervalMS(a, nowMS)
+	case 1:
+		cdMS = 4000
+	case 2:
+		cdMS = skillCooldown(a, 30000)
+	case 10:
+		cdMS = 5000 + skillCooldown(a, 10000)
+	}
+	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
+
+	switch req.Slot {
+	case 0:
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate: 327100,
+			School:        combatmath.SchoolEnergy,
+			Basic:         true,
+			Start:         &start,
+			Raw:           power,
+		}, nowMS)
+		p.emitCD(a, self, 0)
+	case 1:
+		p.eCount--
+		if !p.eNextCharge.Active {
+			p.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+		}
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate: 327201,
+			School:        combatmath.SchoolEnergy,
+			Start:         &start,
+			Raw:           pycompat.DecimalFromInt(0),
+			Power:         power,
+			ThroughWalls:  true,
+			FixedDest:     true,
+		}, nowMS)
+		p.emitCD(a, self, 1)
+	case 2:
+		cast := &pumpkinReadyCast{
+			skill: 327301,
+			dest:  dest,
+			power: power,
+			stats: p.summonStats(a, self, nowMS),
+		}
+		p.ready = cast
+		self.PrepareDisplacement(a, nowMS, false, false)
+		curPos := self.PositionAt(nowMS)
+		self.Position = intPoint(curPos)
+		self.Motion = nil
+		ownerID := self.ID
+		a.Queue(nowMS+500, func(ar *arena.Arena, dueMS int64) {
+			cur, ok2 := ar.Actor(ownerID)
+			if !ok2 || !cur.Alive || p.ready != cast {
+				return
+			}
+			p.ready = nil
+			curStart := cur.PositionAt(dueMS)
+			cur.Shoot(ar, cast.dest, arena.ShootOptions{
+				SkillTemplate: 327301,
+				School:        combatmath.SchoolEnergy,
+				Start:         &curStart,
+				Raw:           pycompat.DecimalFromInt(0),
+				Power:         cast.power,
+				ThroughWalls:  true,
+				Context:       cast.stats,
+			}, dueMS)
+			cur.SyncSpeed(ar, dueMS)
+		})
+		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
+			Owner: uint32(self.ID), SkillID: 327301,
+			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
+		})
+		p.emitCD(a, self, 2)
+		self.SyncSpeed(a, nowMS)
+	case 10:
+		volley := &pumpkinVolleyState{power: power, generation: self.Generation}
+		p.volley = volley
+		ownerID := self.ID
+		var stepVolley func(index int) func(*arena.Arena, int64)
+		stepVolley = func(index int) func(*arena.Arena, int64) {
+			return func(ar *arena.Arena, dueMS int64) {
+				cur, ok2 := ar.Actor(ownerID)
+				if !ok2 || p.volley != volley || !cur.Alive {
+					return
+				}
+				cPos := cur.PositionAt(dueMS)
+				var best *arena.TankActor
+				bestDist := math.Inf(1)
+				for _, cand := range ar.ActorsInOrder() {
+					if !cand.Alive || cand.Camp == cur.Camp || cand.IsUntargetable(ar, dueMS) {
+						continue
+					}
+					d := geometry.Dist(cPos, cand.PositionAt(dueMS))
+					if d <= 600.0 && ar.TeamVisible(cur, cand, dueMS) {
+						if best == nil || d < bestDist || (d == bestDist && cand.ID < best.ID) {
+							best = cand
+							bestDist = d
+						}
+					}
+				}
+				if best != nil {
+					cur.Shoot(ar, best.PositionAt(dueMS), arena.ShootOptions{
+						SkillTemplate: 327411,
+						School:        combatmath.SchoolEnergy,
+						Start:         &cPos,
+						Raw:           decMulStr(ar.DecCtx, volley.power, "0.65"),
+						Target:        best,
+						ThroughWalls:  true,
+					}, dueMS)
+				}
+				if index < 10 {
+					ar.Queue(dueMS+500, stepVolley(index+1))
+				} else {
+					p.volley = nil
+					cur.SetCooldown(10, 327401, dueMS+skillCooldown(ar, 10000))
+					cur.RemoveBuffByTemplate(ar, 327401, dueMS)
+					cur.RemoveBuffByTemplate(ar, 327402, dueMS)
+					p.emitCD(ar, cur, 10)
+				}
+			}
+		}
+		a.Queue(nowMS+500, stepVolley(1))
+		self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327401, SourceID: self.ID}, nowMS)
+		self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327402, SourceID: self.ID}, nowMS)
+		p.emitCD(a, self, 10)
+	}
+	return true
+}
+
+// PumpkinGhostBehavior implements NPC 20001 summoned by Pumpkin passive & portal.
+type PumpkinGhostBehavior struct {
+	arena.BaseBehavior
+	stats          gamedata.Row
+	hpDec          *apd.Decimal
+	passiveReadyAt arena.Deadline
+}
+
+func (g *PumpkinGhostBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&g.passiveReadyAt)
+	if g.stats != nil {
+		self.Stats = g.stats
+		self.MaxHP = cloneDec(g.hpDec)
+		self.HP = cloneDec(g.hpDec)
+		self.LastSpeed = 150
+		self.LastInterval = 1500
+	}
+	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327122, SourceID: self.ID}, nowMS)
+	id := self.ID
+	var decayFn func(idx int) func(*arena.Arena, int64)
+	decayFn = func(idx int) func(*arena.Arena, int64) {
+		return func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(id)
+			if !ok || !cur.Alive {
+				return
+			}
+			nextHP := pycompat.DecimalFromInt(0)
+			if idx < 120 {
+				step := decMulStr(ar.DecCtx, cur.MaxHP, "0.125")
+				rem := decSub(ar.DecCtx, cur.HP, step)
+				if rem.Sign() > 0 {
+					nextHP = rem
+				}
+			}
+			cur.CommitHP(ar, nextHP, cur, false, dueMS)
+			if cur.Alive {
+				ar.Queue(dueMS+1000, decayFn(idx+1))
+			}
+		}
+	}
+	a.Queue(nowMS+1000, decayFn(1))
+	var aiFn func(*arena.Arena, int64)
+	aiFn = func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(id)
+		if !ok || !cur.Alive {
+			return
+		}
+		ar.Queue(dueMS+100, aiFn)
+		if cur.Blocked(ar, "attack", dueMS) {
+			return
+		}
+		pos := cur.PositionAt(dueMS)
+		var best *arena.TankActor
+		bestDist := math.Inf(1)
+		for _, cand := range ar.ActorsInOrder() {
+			if !cand.Alive || cand.Camp == cur.Camp || cand.IsUntargetable(ar, dueMS) {
+				continue
+			}
+			if !ar.TeamVisible(cur, cand, dueMS) {
+				continue
+			}
+			d := geometry.Dist(pos, cand.PositionAt(dueMS))
+			if best == nil || d < bestDist || (d == bestDist && cand.ID < best.ID) {
+				best = cand
+				bestDist = d
+			}
+		}
+		if best == nil {
+			return
+		}
+		dest := best.PositionAt(dueMS)
+		spd := cur.Speed(ar, dueMS)
+		if bestDist > 96.0 {
+			if !cur.Blocked(ar, "move", dueMS) && spd > 0 {
+				cur.SetMotion(ar, pos, aimedPoint(pos, dest, math.Max(0, bestDist-90.0), false), spd, 8, 3, dueMS)
+			}
+		} else {
+			if cur.Motion != nil && (!cur.ForcedUntil.Active || dueMS >= cur.ForcedUntil.AtMS) {
+				cur.Position = intPoint(pos)
+				cur.Motion = nil
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner: uint32(cur.ID), X: int16(cur.Position.X), Y: int16(cur.Position.Y), Speed: 0, Direction: 8, Kind: 5,
+				})
+			}
+			if !cur.SkillSealed(ar, 0, dueMS) && (!g.passiveReadyAt.Active || dueMS >= g.passiveReadyAt.AtMS) {
+				g.passiveReadyAt.Set(dueMS + cur.FireIntervalMS(ar, dueMS))
+				cur.Shoot(ar, dest, arena.ShootOptions{
+					SkillTemplate: 327112,
+					School:        combatmath.SchoolEnergy,
+					Start:         &pos,
+					Raw:           decMulStr(ar.DecCtx, cur.CombatStat(ar, "iEgAtk", dueMS), "0.5"),
+					Target:        best,
+					ThroughWalls:  true,
+				}, dueMS)
+			}
+		}
+	}
+	a.Queue(nowMS+100, aiFn)
+}
+
+func (g *PumpkinGhostBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, beforeHP, nextHP *apd.Decimal, _ *arena.TankActor, nowMS int64) {
+	if beforeHP.Sign() > 0 && nextHP.IsZero() {
+		pos := self.PositionAt(nowMS)
+		power := self.CombatStat(a, "iEgAtk", nowMS)
+		a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
+		a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
+			posInt := intPoint(pos)
+			ar.QueueSceneUpdate().Skills = append(ar.QueueSceneUpdate().Skills, arena.SkillEvent{
+				Owner: uint32(self.ID), SkillID: 327121,
+				SX: int16(posInt.X), SY: int16(posInt.Y), DX: int16(posInt.X), DY: int16(posInt.Y),
+			})
+			raw := decMulStr(ar.DecCtx, power, "1.5")
+			for _, tgt := range ar.ActorsInOrder() {
+				if tgt.Alive && tgt.Camp != self.Camp && tgt.IsAreaTargetable(ar, dueMS) && geometry.Dist(pos, tgt.PositionAt(dueMS)) <= 168.0 {
+					_, _ = self.Damage(ar, tgt, raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, dueMS)
+				}
+			}
+		})
+	}
+}
+
+func (g *PumpkinGhostBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
+	if proj.SkillTemplate != 327112 {
+		return false
+	}
+	if nowMS < proj.Finish.AtMS {
+		proj.Previous.Set(nowMS)
+		ownerID := self.ID
+		a.Queue(proj.Finish.AtMS, func(ar *arena.Arena, dueMS int64) {
+			if cur, ok := ar.Actor(ownerID); ok {
+				cur.FlightStep(ar, proj, dueMS)
+			}
+		})
+		return true
+	}
+	a.UnregisterProjectile(proj.ID)
+	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+	target, ok := a.Actor(proj.TargetID)
+	if ok && target.Alive && target.Generation == proj.TargetGeneration {
+		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
+		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 327113, SourceID: self.ID}, nowMS)
+	}
+	return true
+}
+
+func cloneDec(d *apd.Decimal) *apd.Decimal {
+	if d == nil {
+		return pycompat.DecimalFromInt(0)
+	}
+	var out apd.Decimal
+	out.Set(d)
+	return &out
+}

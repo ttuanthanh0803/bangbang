@@ -325,7 +325,7 @@ type absorberStub struct {
 	absorbed int
 }
 
-func (ab *absorberStub) AbsorbProjectile(_ *arena.Arena, _ *arena.TankActor, _ *arena.FlightProjectile, _, _ geometry.Point, _ int64) bool {
+func (ab *absorberStub) AbsorbProjectile(_ *arena.Arena, _ *arena.TankActor, _ *arena.FlightProjectile, _, _ geometry.Point, _, _ int64) bool {
 	ab.absorbed++
 	return true
 }

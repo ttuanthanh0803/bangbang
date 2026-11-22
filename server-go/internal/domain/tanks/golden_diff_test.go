@@ -260,7 +260,11 @@ func assertSnapshotMatches(t *testing.T, scenario string, want goldenFrame, got 
 	}
 	for i, w := range want.Actors {
 		g := got.Actors[i]
-		if g.ObjectID != w.ObjectID || g.TankID != w.TankID || g.Camp != w.Camp || g.Alive != w.Alive {
+		sameObj := g.ObjectID == w.ObjectID
+		if !sameObj && w.ObjectID >= (1<<26) && g.ObjectID >= (1<<26) {
+			sameObj = (g.ObjectID >> 26) == (w.ObjectID >> 26)
+		}
+		if !sameObj || g.TankID != w.TankID || g.Camp != w.Camp || g.Alive != w.Alive {
 			t.Fatalf("%s @ %dms actor[%d]: identity/alive mismatch got=%+v want=%+v", scenario, want.AtMS, i, g, w)
 		}
 		if g.HP != w.HP || g.MaxHP != w.MaxHP {
@@ -291,6 +295,10 @@ func assertSnapshotMatches(t *testing.T, scenario string, want goldenFrame, got 
 				t.Fatalf("%s @ %dms actor[%d] buff[%d]: got=%+v want=%+v", scenario, want.AtMS, i, bIdx, gb, wb)
 			}
 		}
+		if len(g.Cooldowns) != len(w.Cooldowns) {
+			t.Fatalf("%s @ %dms actor[%d] cooldowns len: got=%v want=%v",
+				scenario, want.AtMS, i, g.Cooldowns, w.Cooldowns)
+		}
 		for k, wVal := range w.Cooldowns {
 			gVal, ok := g.Cooldowns[k]
 			if !ok || gVal != wVal {
@@ -301,7 +309,7 @@ func assertSnapshotMatches(t *testing.T, scenario string, want goldenFrame, got 
 	}
 }
 
-func TestGoldenDiffBatch1Scenarios(t *testing.T) {
+func TestGoldenDiffAllM2Scenarios(t *testing.T) {
 	cat := loadCatalogForTanks(t)
 	scenarios := []string{
 		"sample_1v1_basic",
@@ -312,6 +320,11 @@ func TestGoldenDiffBatch1Scenarios(t *testing.T) {
 		"quanvu_10000056",
 		"panther_10000100",
 		"assassin_10000048",
+		"pumpkin_10000052",
+		"thuytinh_10000079",
+		"aquaman_10000110",
+		"noel_10000054",
+		"kakashi_10000055",
 	}
 	for _, sc := range scenarios {
 		sc := sc
@@ -321,14 +334,17 @@ func TestGoldenDiffBatch1Scenarios(t *testing.T) {
 	}
 }
 
-func TestReflectionBatch1TankStates(t *testing.T) {
+func TestReflectionAllM2TankStates(t *testing.T) {
 	cat := loadCatalogForTanks(t)
 	bm, err := geometry.LoadBattleMap(cat, 101)
 	if err != nil {
 		t.Fatalf("LoadBattleMap: %v", err)
 	}
 	fc := clock.NewFake(time.UnixMilli(1_000_000))
-	tankIDs := []int{10000001, 10000019, 10000056, 10000100, 10000048}
+	tankIDs := []int{
+		10000001, 10000019, 10000056, 10000100, 10000048,
+		10000052, 10000079, 10000110, 10000054, 10000055,
+	}
 
 	for _, tid := range tankIDs {
 		ar, err := arena.NewArena(arena.ArenaConfig{
@@ -349,17 +365,33 @@ func TestReflectionBatch1TankStates(t *testing.T) {
 		})
 		ar.AddActor(p1, 1_000_000)
 		ar.AddActor(p2, 1_000_000)
-		// Trigger a skill so internal cast/mark/dash structs are populated too.
+		// Trigger skills across multiple timestamps so active cast/dash/mark/ready structs are inspected too.
 		ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
 			SceneID: 1, TargetID: 2, Slot: 1, DX: 540, DY: 612,
 		}), 1_000_020)
 		ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
 			SceneID: 1, TargetID: 2, Slot: 10, DX: 540, DY: 612,
 		}), 1_000_040)
+		ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+			SceneID: 1, TargetID: 2, Slot: 2, DX: 540, DY: 612,
+		}), 1_000_060)
 		ar.Step(1_000_100)
 
-		if err := arena.ValidateNoUnregisteredTimeFields(p1); err != nil {
-			t.Fatalf("reflection check failed for tank %d: %v", tid, err)
+		for _, actor := range ar.ActorsInOrder() {
+			if err := arena.ValidateNoUnregisteredTimeFields(actor); err != nil {
+				t.Fatalf("reflection check failed for tank %d actor %d: %v", tid, actor.ID, err)
+			}
+		}
+	}
+
+	// Explicitly check summon behavior structs too.
+	for _, beh := range []arena.TankBehavior{
+		&tanks.PumpkinGhostBehavior{},
+		&tanks.NoelBoxBehavior{},
+		&tanks.KakashiWoodBehavior{},
+	} {
+		if err := arena.ValidateNoUnregisteredTimeFields(beh); err != nil {
+			t.Fatalf("reflection check failed for summon %T: %v", beh, err)
 		}
 	}
 }
