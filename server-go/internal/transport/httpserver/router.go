@@ -83,6 +83,9 @@ func NewMux(opts Options) http.Handler {
 
 	if opts.AuthSvc != nil {
 		RegisterAuthRoutes(mux, opts.AuthSvc, opts.SecureCookies, logger)
+		if opts.Pool != nil {
+			RegisterBotSetupRoutes(mux, opts.AuthSvc, opts.Pool, logger)
+		}
 	}
 	if opts.WSHandler != nil {
 		mux.Handle("/html5/ws", opts.WSHandler)

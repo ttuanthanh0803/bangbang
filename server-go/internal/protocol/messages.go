@@ -36,6 +36,7 @@ const (
 	MsgSAuthError        uint16 = 902
 	MsgSVersionOK        uint16 = 903
 	MsgSServerList       uint16 = 906
+	MsgSRankAttrUpdate   uint16 = 85
 	MsgSPingReply        uint16 = 1003
 	MsgSEnterToken       uint16 = 1005
 	MsgSCharPickApproved uint16 = 1008
@@ -57,14 +58,20 @@ const (
 	MsgSBattleBuffAdd     uint16 = 1558
 	MsgSBattleBuffRemove  uint16 = 1559
 	MsgSBattleAttrSync    uint16 = 1560
+	MsgSBattleScoreboard  uint16 = 1561
 	MsgSBattleRetarget    uint16 = 1562
 	MsgSBattleScene       uint16 = 1564
+	MsgSBattleKillFeed    uint16 = 1566
 	MsgSBattleCooldown    uint16 = 1572
 	MsgSBattleCooldownChg uint16 = 1579
 	MsgSBattleBuffUpdate  uint16 = 1581
 	MsgSBattleInterrupt   uint16 = 1583
 	MsgSBattleBeamAim     uint16 = 1603
 	MsgSBattleCombatText  uint16 = 1605
+	MsgSBattleSettlement  uint16 = 1708
+	MsgSBattleScorePK     uint16 = 1710
+	MsgSBattleScoreOccupy uint16 = 1731
+	MsgSBattleScoreDeath  uint16 = 1733
 )
 
 var m8Messages = map[uint16]struct{}{

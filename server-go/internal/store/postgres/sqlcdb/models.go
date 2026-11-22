@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+type CustomBotSetup struct {
+	ProfileID int64     `json:"profile_id"`
+	Setup     []byte    `json:"setup"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type GarageTank struct {
 	ProfileID       int64  `json:"profile_id"`
 	Ordinal         int32  `json:"ordinal"`
@@ -78,6 +84,15 @@ type MatchCommit struct {
 	CommittedAt  time.Time `json:"committed_at"`
 }
 
+type MatchHistory struct {
+	ProfileID int64  `json:"profile_id"`
+	MatchUuid string `json:"match_uuid"`
+	SeasonID  int32  `json:"season_id"`
+	EndedMs   int64  `json:"ended_ms"`
+	Ranked    bool   `json:"ranked"`
+	Summary   []byte `json:"summary"`
+}
+
 type Profile struct {
 	ProfileID        int64     `json:"profile_id"`
 	Username         string    `json:"username"`
@@ -111,6 +126,28 @@ type ProfileSetting struct {
 	SettingKey int32     `json:"setting_key"`
 	Value      string    `json:"value"`
 	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type RankEntry struct {
+	SeasonID  int32  `json:"season_id"`
+	EntryKey  string `json:"entry_key"`
+	ProfileID int64  `json:"profile_id"`
+	OwnerID   int64  `json:"owner_id"`
+	IsBot     bool   `json:"is_bot"`
+	ObjectID  int32  `json:"object_id"`
+	Rating    int32  `json:"rating"`
+	Played    int32  `json:"played"`
+	Wins      int32  `json:"wins"`
+	Losses    int32  `json:"losses"`
+	Draws     int32  `json:"draws"`
+	UpdatedMs int64  `json:"updated_ms"`
+	Data      []byte `json:"data"`
+}
+
+type RankSeason struct {
+	SeasonID int32 `json:"season_id"`
+	StartsAt int64 `json:"starts_at"`
+	EndsAt   int64 `json:"ends_at"`
 }
 
 type Session struct {
