@@ -64,6 +64,20 @@ type Ledger struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+type MatchCommit struct {
+	MatchID      string    `json:"match_id"`
+	ProfileID    int64     `json:"profile_id"`
+	Mode         string    `json:"mode"`
+	MapID        int32     `json:"map_id"`
+	WinnerCamp   int16     `json:"winner_camp"`
+	Kills        int32     `json:"kills"`
+	Deaths       int32     `json:"deaths"`
+	Assists      int32     `json:"assists"`
+	RewardGold   int64     `json:"reward_gold"`
+	RewardSilver int64     `json:"reward_silver"`
+	CommittedAt  time.Time `json:"committed_at"`
+}
+
 type Profile struct {
 	ProfileID        int64     `json:"profile_id"`
 	Username         string    `json:"username"`

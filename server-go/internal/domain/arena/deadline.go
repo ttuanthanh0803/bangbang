@@ -167,7 +167,14 @@ func inspectValue(v reflect.Value, path string, visited map[uintptr]struct{}) er
 	case reflect.Map:
 		iter := v.MapRange()
 		for iter.Next() {
-			elemPath := fmt.Sprintf("%s[%v]", path, iter.Key().Interface())
+			k := iter.Key()
+			var keyStr string
+			if k.CanInterface() {
+				keyStr = fmt.Sprintf("%v", k.Interface())
+			} else {
+				keyStr = k.String()
+			}
+			elemPath := fmt.Sprintf("%s[%s]", path, keyStr)
 			if err := inspectValue(iter.Value(), elemPath, visited); err != nil {
 				return err
 			}

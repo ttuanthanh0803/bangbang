@@ -1,0 +1,369 @@
+package battle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
+)
+
+// PacketSink receives encoded Sixcube wire frames emitted by a match's Arena.
+type PacketSink func(profileID int64, sceneID uint32, frames [][]byte)
+
+// RewardPolicy computes match rewards for a completed player stat entry.
+type RewardPolicy func(res arena.MatchResult, stat arena.ActorMatchStat) MatchReward
+
+// DefaultRewardPolicy grants standard solo win/loss currency rewards.
+func DefaultRewardPolicy(_ arena.MatchResult, stat arena.ActorMatchStat) MatchReward {
+	if stat.Won {
+		return MatchReward{Gold: 10, Silver: 120}
+	}
+	return MatchReward{Gold: 0, Silver: 50}
+}
+
+// ManagerConfig injects explicit dependencies for the battle Manager (zero globals).
+type ManagerConfig struct {
+	Catalog      *gamedata.Catalog
+	Pool         *pgxpool.Pool
+	Clock        clock.Clock
+	Sink         PacketSink
+	RewardPolicy RewardPolicy
+	OnCommitErr  func(matchID string, err error)
+}
+
+// SoloMatchRequest specifies parameters for launching a 1v1 solo match against a bot/NPC.
+type SoloMatchRequest struct {
+	MatchID         string
+	SceneID         uint32
+	MapID           int
+	ProfileID       int64
+	PlayerName      string
+	PlayerTankID    int
+	PlayerLevel     int
+	PlayerStrength  int
+	BotTankID       int
+	BotLevel        int
+	KillTarget      int
+	MaxDurationMS   int64
+	TickInterval    time.Duration
+	PlayerBehavior  arena.TankBehavior
+	BotBehavior     arena.TankBehavior
+	SkipDBCommit    bool
+}
+
+// SoloMatchHandle tracks an active or finished solo match and its idempotent commit state.
+type SoloMatchHandle struct {
+	MatchID   string
+	SceneID   uint32
+	ProfileID int64
+	Arena     *arena.Arena
+
+	stop       func()
+	commitDone chan struct{}
+	commitMu   sync.RWMutex
+	commitOut  *CommitOutcome
+	commitErr  error
+}
+
+// Done returns a channel that closes when the Arena goroutine finishes (after commit completes if enabled).
+func (h *SoloMatchHandle) Done() <-chan struct{} {
+	return h.commitDone
+}
+
+// CommitResult returns the Postgres CommitOutcome and any commit error after Done() closes.
+func (h *SoloMatchHandle) CommitResult() (CommitOutcome, error) {
+	h.commitMu.RLock()
+	defer h.commitMu.RUnlock()
+	if h.commitOut == nil {
+		return CommitOutcome{}, h.commitErr
+	}
+	return *h.commitOut, h.commitErr
+}
+
+type managedMatch struct {
+	handle *SoloMatchHandle
+}
+
+// Manager orchestrates active Arena goroutines and posts idempotent match commits on completion.
+type Manager struct {
+	catalog      *gamedata.Catalog
+	pool         *pgxpool.Pool
+	clk          clock.Clock
+	sink         PacketSink
+	rewardPolicy RewardPolicy
+	onCommitErr  func(matchID string, err error)
+
+	nextScene atomic.Uint32
+	mu        sync.RWMutex
+	matches   map[string]*managedMatch
+}
+
+// NewManager constructs a battle Manager with explicit dependencies.
+func NewManager(cfg ManagerConfig) *Manager {
+	clk := cfg.Clock
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	policy := cfg.RewardPolicy
+	if policy == nil {
+		policy = DefaultRewardPolicy
+	}
+	m := &Manager{
+		catalog:      cfg.Catalog,
+		pool:         cfg.Pool,
+		clk:          clk,
+		sink:         cfg.Sink,
+		rewardPolicy: policy,
+		onCommitErr:  cfg.OnCommitErr,
+		matches:      make(map[string]*managedMatch),
+	}
+	m.nextScene.Store(1000)
+	return m
+}
+
+// EncodePackets converts domain arena.Packets into standalone Sixcube wire frames.
+func EncodePackets(pkts []arena.Packet) [][]byte {
+	if len(pkts) == 0 {
+		return nil
+	}
+	frames := make([][]byte, 0, len(pkts))
+	for _, p := range pkts {
+		frames = append(frames, protocol.EncodeFrame(p.MsgID, p.Payload))
+	}
+	return frames
+}
+
+// StartSoloMatch builds a BattleMap + 2 TankActors, starts a single Arena goroutine, and wires idempotent commit.
+func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*SoloMatchHandle, error) {
+	if m.catalog == nil {
+		return nil, errors.New("catalog is required to start match")
+	}
+	if req.MatchID == "" {
+		return nil, errors.New("match_id is required")
+	}
+	if req.ProfileID <= 0 {
+		return nil, errors.New("profile_id must be positive")
+	}
+	mapID := req.MapID
+	if mapID == 0 {
+		mapID = 101
+	}
+	bmap, err := geometry.LoadBattleMap(m.catalog, mapID)
+	if err != nil {
+		return nil, fmt.Errorf("load battle map %d: %w", mapID, err)
+	}
+	playerTankID := req.PlayerTankID
+	if playerTankID == 0 {
+		playerTankID = 10000001
+	}
+	playerLvl := req.PlayerLevel
+	if playerLvl <= 0 {
+		playerLvl = 1
+	}
+	playerStats, err := m.catalog.TankStats(playerTankID, playerLvl, req.PlayerStrength)
+	if err != nil {
+		return nil, fmt.Errorf("load player tank stats %d: %w", playerTankID, err)
+	}
+	botTankID := req.BotTankID
+	if botTankID == 0 {
+		botTankID = 10000001
+	}
+	botLvl := req.BotLevel
+	if botLvl <= 0 {
+		botLvl = 1
+	}
+	botStats, err := m.catalog.TankStats(botTankID, botLvl, 0)
+	if err != nil {
+		return nil, fmt.Errorf("load bot tank stats %d: %w", botTankID, err)
+	}
+
+	sceneID := req.SceneID
+	if sceneID == 0 {
+		sceneID = m.nextScene.Add(1)
+	}
+	killTarget := req.KillTarget
+	if killTarget <= 0 {
+		killTarget = 1
+	}
+
+	m.mu.Lock()
+	if _, exists := m.matches[req.MatchID]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("match %q already active", req.MatchID)
+	}
+
+	handle := &SoloMatchHandle{
+		MatchID:    req.MatchID,
+		SceneID:    sceneID,
+		ProfileID:  req.ProfileID,
+		commitDone: make(chan struct{}),
+	}
+
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID:       req.MatchID,
+		SceneID:       sceneID,
+		Mode:          "solo",
+		MapID:         mapID,
+		Map:           bmap,
+		Catalog:       m.catalog,
+		Clock:         m.clk,
+		KillTarget:    killTarget,
+		MaxDurationMS: req.MaxDurationMS,
+		TickInterval:  req.TickInterval,
+		OnPackets: func(sid uint32, pkts []arena.Packet) {
+			if m.sink != nil && len(pkts) > 0 {
+				m.sink(req.ProfileID, sid, EncodePackets(pkts))
+			}
+		},
+		OnFinish: func(res arena.MatchResult) {
+			m.finishAndCommit(req, handle, res)
+		},
+	})
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+
+	nowMS := m.clk.NowMillis()
+	spawn1 := bmap.Spawn(1, 0, false)
+	spawn2 := bmap.Spawn(2, 0, false)
+	player := arena.NewTankActor(arena.TankActorConfig{
+		ID:           1,
+		AcctID:       uint32(req.ProfileID),
+		Name:         req.PlayerName,
+		TankID:       playerTankID,
+		TankLevel:    playerLvl,
+		TankStrength: req.PlayerStrength,
+		Camp:         1,
+		Human:        true,
+		Position:     spawn1,
+		Stats:        playerStats,
+		Behavior:     req.PlayerBehavior,
+	})
+	bot := arena.NewTankActor(arena.TankActorConfig{
+		ID:        2,
+		Name:      "Bot",
+		TankID:    botTankID,
+		TankLevel: botLvl,
+		Camp:      2,
+		Human:     false,
+		Position:  spawn2,
+		Stats:     botStats,
+		Behavior:  req.BotBehavior,
+	})
+	ar.AddActor(player, nowMS)
+	ar.AddActor(bot, nowMS)
+
+	handle.Arena = ar
+	m.matches[req.MatchID] = &managedMatch{handle: handle}
+	m.mu.Unlock()
+
+	handle.stop = ar.Start(ctx)
+	return handle, nil
+}
+
+func (m *Manager) finishAndCommit(req SoloMatchRequest, handle *SoloMatchHandle, res arena.MatchResult) {
+	defer close(handle.commitDone)
+	defer func() {
+		m.mu.Lock()
+		delete(m.matches, req.MatchID)
+		m.mu.Unlock()
+	}()
+
+	if req.SkipDBCommit || m.pool == nil || res.Panicked {
+		return
+	}
+	var playerStat arena.ActorMatchStat
+	for _, st := range res.ActorStats {
+		if st.ActorID == 1 {
+			playerStat = st
+			break
+		}
+	}
+	reward := m.rewardPolicy(res, playerStat)
+	commitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	out, err := CommitMatchResult(commitCtx, m.pool, CommitRequest{
+		MatchID:    req.MatchID,
+		ProfileID:  req.ProfileID,
+		Mode:       res.Mode,
+		MapID:      res.MapID,
+		WinnerCamp: res.WinnerCamp,
+		Kills:      playerStat.Kills,
+		Deaths:     playerStat.Deaths,
+		Assists:    playerStat.Assists,
+		Reward:     reward,
+	})
+	handle.commitMu.Lock()
+	if err != nil {
+		handle.commitErr = err
+	} else {
+		handle.commitOut = &out
+	}
+	handle.commitMu.Unlock()
+	if err != nil && m.onCommitErr != nil {
+		m.onCommitErr(req.MatchID, err)
+	}
+}
+
+// SubmitInput forwards a client battle input command to the active match's bounded channel.
+func (m *Manager) SubmitInput(matchID string, actorID int, msgID uint16, payload []byte) bool {
+	m.mu.RLock()
+	entry, ok := m.matches[matchID]
+	m.mu.RUnlock()
+	if !ok || entry.handle.Arena == nil {
+		return false
+	}
+	return entry.handle.Arena.SubmitInput(arena.InputCommand{
+		ActorID: actorID,
+		MsgID:   msgID,
+		Payload: payload,
+	})
+}
+
+// StopMatch requests graceful termination of matchID if active.
+func (m *Manager) StopMatch(matchID string) {
+	m.mu.RLock()
+	entry, ok := m.matches[matchID]
+	m.mu.RUnlock()
+	if ok && entry.handle.stop != nil {
+		entry.handle.stop()
+	}
+}
+
+// ActiveCount returns the number of currently registered active matches.
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.matches)
+}
+
+// Close stops all active matches and waits for their commit callbacks to finish.
+func (m *Manager) Close() {
+	m.mu.RLock()
+	handles := make([]*SoloMatchHandle, 0, len(m.matches))
+	for _, entry := range m.matches {
+		handles = append(handles, entry.handle)
+	}
+	m.mu.RUnlock()
+
+	for _, h := range handles {
+		if h.stop != nil {
+			h.stop()
+		}
+	}
+	for _, h := range handles {
+		<-h.Done()
+	}
+}
