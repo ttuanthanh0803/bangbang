@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/app/battle"
 	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/tanks"
@@ -39,6 +40,7 @@ type Service struct {
 	advertisePort     uint16
 	cleanupReg        func(cs *session.ClientSession, fn func())
 	roomHub           *rooms.Hub
+	battleMgr         *battle.Manager
 	supportedTanks    map[int]bool
 	onBarrierOpenHook func(roomID uint32, res rooms.BarrierResult)
 	connMu            sync.Mutex
@@ -93,6 +95,13 @@ func NewService(
 	svc.roomHub = rooms.NewHub(rooms.HubConfig{
 		Clock:         clk,
 		OnBarrierOpen: svc.handleBarrierOpen,
+	})
+	svc.battleMgr = battle.NewManager(battle.ManagerConfig{
+		Catalog:        catalog,
+		Pool:           pool,
+		Clock:          clk,
+		Sink:           svc.deliverBattleFrames,
+		OnSharedFinish: svc.handleSharedMatchFinish,
 	})
 	return svc
 }
@@ -305,6 +314,7 @@ func (s *Service) handleGATE(
 			return err
 		}
 		_, _ = s.registerPeerSession(ctx, boundProfile, cs, snap)
+		s.maybeSendReconnectSnapshot(cs, boundProfile)
 		s.flushRoomEvents(boundProfile)
 		return nil
 
@@ -357,6 +367,18 @@ func (s *Service) handleGATE(
 		w := protocol.NewWriter(2 + len(rawJSON))
 		w.WritePString(rawJSON)
 		return cs.Send(protocol.EncodeFrame(protocol.MsgSCharOptions, w.Bytes()))
+
+	case protocol.MsgCBattleMove,
+		protocol.MsgCBattleSkill,
+		protocol.MsgCBattleAttack,
+		protocol.MsgCBattleAim:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		if s.battleMgr != nil {
+			s.battleMgr.SubmitPlayerInput(boundProfile, f.MsgID, f.Payload)
+		}
+		return nil
 
 	case protocol.MsgCHallDisplay:
 		return s.handleHallDisplay(cs)

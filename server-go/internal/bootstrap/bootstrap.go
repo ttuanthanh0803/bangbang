@@ -230,6 +230,9 @@ func Run(ctx context.Context, opts Options) error {
 		if wsHandler != nil {
 			wsHandler.CloseAll()
 		}
+		if lobbySvc != nil {
+			lobbySvc.Close()
+		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			firstErr = fmt.Errorf("http shutdown: %w", err)
 		}

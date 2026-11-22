@@ -26,6 +26,18 @@ func (s *Service) RoomHub() *rooms.Hub {
 	return s.roomHub
 }
 
+// BattleManager returns the service's active solo and shared battle manager.
+func (s *Service) BattleManager() *battle.Manager {
+	return s.battleMgr
+}
+
+// Close cleanly stops any active battle arenas started by lobby sessions.
+func (s *Service) Close() {
+	if s.battleMgr != nil {
+		s.battleMgr.Close()
+	}
+}
+
 // SetRoomHub installs a custom room hub (used by tests needing custom timers/code factories).
 func (s *Service) SetRoomHub(hub *rooms.Hub) {
 	if hub == nil {
@@ -42,8 +54,11 @@ func (s *Service) SetOnBarrierOpen(fn func(roomID uint32, res rooms.BarrierResul
 	s.connMu.Unlock()
 }
 
-// SweepRooms advances room/matchmaking timers and pushes resulting native frames to active WS clients.
+// SweepRooms advances room/matchmaking/reconnect timers and pushes resulting frames to active WS clients.
 func (s *Service) SweepRooms(ctx context.Context) {
+	if s.battleMgr != nil {
+		s.battleMgr.SweepDisconnects(ctx)
+	}
 	if s.roomHub == nil {
 		return
 	}
@@ -86,6 +101,9 @@ func (s *Service) unregisterPeerSession(profileID int64, cs *session.ClientSessi
 	s.connMu.Unlock()
 
 	if gen != "" && s.roomHub != nil {
+		if s.battleMgr != nil {
+			s.battleMgr.DisconnectPlayer(profileID)
+		}
 		s.roomHub.Unregister(profileID, gen)
 		s.flushRoomEvents(0)
 	}
@@ -428,6 +446,10 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if rd, ok := s.roomHub.RoomFor(profileID); ok {
 			oldScene = rd.SceneID
 		}
+		if s.battleMgr != nil && f.MsgID != protocol.MsgCPrebattleCancel {
+			forfeit := f.MsgID == protocol.MsgCBattleLeave || f.MsgID == protocol.MsgCBattleForfeit
+			_, _ = s.battleMgr.LeaveMatch(profileID, forfeit)
+		}
 		s.roomHub.Detach(profileID, gen, "left")
 		if oldScene != 0 {
 			_ = cs.Send(protocol.EncodeLeaveBattle(oldScene, uint32(profileID)))
@@ -485,14 +507,72 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 }
 
 func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
-	var batch []byte
+	var ratePrefix []byte
 	for _, lr := range res.LoadedRates {
-		batch = append(batch, protocol.EncodeLoadedRate(lr.AcctID, lr.Delay, lr.Loaded)...)
+		ratePrefix = append(ratePrefix, protocol.EncodeLoadedRate(lr.AcctID, lr.Delay, lr.Loaded)...)
 	}
-	scenePkt := arena.EncodeSceneUpdate(arena.SceneUpdate{})
-	batch = append(batch, protocol.EncodeFrame(scenePkt.MsgID, scenePkt.Payload)...)
 
+	var sharedHandle *battle.SharedMatchHandle
+	if s.battleMgr != nil && s.catalog != nil {
+		humans := make([]battle.SharedHumanSpec, 0, len(res.Room.Members))
+		for _, m := range res.Room.Members {
+			humans = append(humans, battle.SharedHumanSpec{
+				ProfileID:    m.ProfileID,
+				AcctID:       uint32(m.ProfileID),
+				ActorID:      m.ObjectID,
+				Name:         m.Profile.Name,
+				Camp:         m.Camp,
+				TankID:       m.Profile.TankID,
+				TankLevel:    m.Profile.TankLevel,
+				TankStrength: m.Profile.TankStrength,
+			})
+		}
+		botSpecs := make([]battle.SharedBotSpec, 0, len(res.Room.Bots))
+		for _, b := range res.Room.Bots {
+			ownerPID := b.RankOwnerID
+			if ownerPID == 0 && len(res.HumanIDs) > 0 {
+				ownerPID = res.HumanIDs[0]
+			}
+			botSpecs = append(botSpecs, battle.SharedBotSpec{
+				OwnerProfileID: ownerPID,
+				AcctID:         uint32(b.AccountID),
+				ActorID:        b.ObjectID,
+				Name:           b.Name,
+				Camp:           b.Camp,
+				TankID:         b.TankID,
+				TankLevel:      b.TankLevel,
+				TankStrength:   b.TankStrength,
+			})
+		}
+		sh, err := s.battleMgr.StartSharedMatch(context.Background(), battle.SharedBattleRequest{
+			MatchUUID: res.MatchUUID,
+			RoomID:    res.RoomID,
+			SceneID:   res.SceneID,
+			MapID:     res.Room.View.MapID,
+			RoomType:  uint8(res.Room.View.RoomType),
+			Mode:      "pk_robo",
+			Ranked:    res.Ranked,
+			Humans:    humans,
+			Bots:      botSpecs,
+		})
+		if err != nil {
+			s.logger.Error("start shared match on barrier open failed", slog.Any("room_id", roomID), slog.Any("err", err))
+		} else {
+			sharedHandle = sh
+		}
+	}
+
+	scenePkt := arena.EncodeSceneUpdate(arena.SceneUpdate{})
+	sceneFrame := protocol.EncodeFrame(scenePkt.MsgID, scenePkt.Payload)
 	for _, pid := range res.HumanIDs {
+		var batch []byte
+		batch = append(batch, ratePrefix...)
+		if sharedHandle != nil {
+			for _, f := range sharedHandle.InitialSnapshotFor(pid) {
+				batch = append(batch, f...)
+			}
+		}
+		batch = append(batch, sceneFrame...)
 		s.sendRawToPeer(pid, batch)
 	}
 
@@ -501,6 +581,56 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 	s.connMu.Unlock()
 	if hook != nil {
 		hook(roomID, res)
+	}
+}
+
+func (s *Service) deliverBattleFrames(profileID int64, _ uint32, frames [][]byte) {
+	if len(frames) == 0 {
+		return
+	}
+	var raw []byte
+	for _, f := range frames {
+		raw = append(raw, f...)
+	}
+	s.sendRawToPeer(profileID, raw)
+}
+
+func (s *Service) handleSharedMatchFinish(roomID uint32, res arena.MatchResult, _ *battle.SharedMatchOutcome) {
+	if s.roomHub == nil {
+		return
+	}
+	if res.Abandoned {
+		s.roomHub.CloseRoom(roomID, "abandoned")
+	} else {
+		_, _ = s.roomHub.EndBattle(roomID)
+	}
+	s.flushRoomEvents(0)
+}
+
+func (s *Service) maybeSendReconnectSnapshot(cs *session.ClientSession, profileID int64) {
+	if s.battleMgr == nil {
+		return
+	}
+	rec, ok := s.battleMgr.ReconnectPlayer(profileID)
+	if !ok {
+		return
+	}
+	var batch []byte
+	if rd, inRoom := s.roomHub.RoomFor(profileID); inRoom {
+		cbs, _ := s.buildBriefSlices(rd)
+		batch = append(batch, protocol.EncodeStartGame(rec.SceneID, uint32(rec.MapID), rec.RoomType, cbs, nil, 1)...)
+		for _, m := range rd.Members {
+			batch = append(batch, protocol.EncodeLoadedRate(uint32(m.ProfileID), 15, 100)...)
+		}
+		for _, b := range rd.Bots {
+			batch = append(batch, protocol.EncodeLoadedRate(uint32(b.AccountID), 10, 100)...)
+		}
+	}
+	for _, f := range rec.Frames {
+		batch = append(batch, f...)
+	}
+	if len(batch) > 0 {
+		_ = cs.Send(batch)
 	}
 }
 

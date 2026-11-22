@@ -1,6 +1,6 @@
 # 13c: M3 — Multiplayer Battle Coordinator & 120s Reconnect Registry
 
-Status: ready-for-agent
+Status: done
 Blocked by: 13b
 Parent: 13
 Spec: ../spec.md
@@ -19,3 +19,9 @@ Chạy trận PvP nhiều người chơi trên shared `Arena` (tối đa 1 trậ
 - Test ngắt kết nối <120s vào lại tiếp tục trận thành công (cả solo và 2 người chơi).
 - Test ngắt kết nối >120s xử lý đúng forfeit/kết toán theo quy tắc cũ.
 - `make check` pass với `-race`.
+
+## Kết quả nghiệm thu
+- Bổ sung điều khiển goroutine-safe trên `Arena` (`Do`, `SetPaused`/`ShiftAll` không lệch deadline, `IsPaused`, `ForceFinish` hỗ trợ `Abandoned`) và `modes.BuildEntrySnapshot` (`S1586`, `S1550`, `S1551`, active `S1558`/`S1572`, `S1710`/`S1561` hoặc `S1708`) kèm unit test [entry_snapshot_test.go](file:///opt/project/BangBang_Offline/server-go/internal/domain/modes/entry_snapshot_test.go).
+- Triển khai registry `profileID -> matchID` (tối đa 1 trận/profile), `StartSharedMatch`, `DisconnectPlayer`, `ReconnectPlayer`, `LeaveMatch`, `SweepDisconnects` (`120s` grace), và dây nối `SettleSharedMatch` (`13a`) trong `internal/app/battle/manager.go` & `shared.go`, pass real-Postgres + `-race` trong [shared_test.go](file:///opt/project/BangBang_Offline/server-go/internal/app/battle/shared_test.go) (solo reconnect/abandon, 2 người chơi reconnect `<120s`, forfeit `>120s` + kết toán ELO, và cả hai mất kết nối `>120s` bỏ trận không phạt).
+- Dây nối vào `lobby` & `bootstrap` và xác nhận qua WS thật + Postgres thật trong [reconnect_integration_test.go](file:///opt/project/BangBang_Offline/server-go/internal/app/lobby/reconnect_integration_test.go).
+- `make check` (`go vet ./...`, `go test -race ./...`, `golangci-lint run ./...` = `0 issues`) và `go build ./cmd/bangbang-server` pass hoàn toàn.

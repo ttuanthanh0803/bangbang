@@ -13,9 +13,18 @@ import (
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 )
+
+const (
+	// DefaultReconnectGrace is the 120-second disconnect grace period before forfeit/abandonment.
+	DefaultReconnectGrace = 120 * time.Second
+)
+
+// ErrAlreadyInMatch indicates a profile is already bound to an active solo or multiplayer match.
+var ErrAlreadyInMatch = errors.New("profile already in an active match")
 
 // PacketSink receives encoded Sixcube wire frames emitted by a match's Arena.
 type PacketSink func(profileID int64, sceneID uint32, frames [][]byte)
@@ -33,12 +42,14 @@ func DefaultRewardPolicy(_ arena.MatchResult, stat arena.ActorMatchStat) MatchRe
 
 // ManagerConfig injects explicit dependencies for the battle Manager (zero globals).
 type ManagerConfig struct {
-	Catalog      *gamedata.Catalog
-	Pool         *pgxpool.Pool
-	Clock        clock.Clock
-	Sink         PacketSink
-	RewardPolicy RewardPolicy
-	OnCommitErr  func(matchID string, err error)
+	Catalog        *gamedata.Catalog
+	Pool           *pgxpool.Pool
+	Clock          clock.Clock
+	Sink           PacketSink
+	RewardPolicy   RewardPolicy
+	ReconnectGrace time.Duration
+	OnCommitErr    func(matchID string, err error)
+	OnSharedFinish func(roomID uint32, res arena.MatchResult, settled *SharedMatchOutcome)
 }
 
 // SoloMatchRequest specifies parameters for launching a 1v1 solo match against a bot/NPC.
@@ -91,21 +102,31 @@ func (h *SoloMatchHandle) CommitResult() (CommitOutcome, error) {
 }
 
 type managedMatch struct {
-	handle *SoloMatchHandle
+	handle         *SoloMatchHandle
+	pk             *modes.PKState
+	mapID          int
+	actorID        int
+	connected      bool
+	left           bool
+	disconnectedAt *time.Time
 }
 
 // Manager orchestrates active Arena goroutines and posts idempotent match commits on completion.
 type Manager struct {
-	catalog      *gamedata.Catalog
-	pool         *pgxpool.Pool
-	clk          clock.Clock
-	sink         PacketSink
-	rewardPolicy RewardPolicy
-	onCommitErr  func(matchID string, err error)
+	catalog        *gamedata.Catalog
+	pool           *pgxpool.Pool
+	clk            clock.Clock
+	sink           PacketSink
+	rewardPolicy   RewardPolicy
+	reconnectGrace time.Duration
+	onCommitErr    func(matchID string, err error)
+	onSharedFinish func(roomID uint32, res arena.MatchResult, settled *SharedMatchOutcome)
 
-	nextScene atomic.Uint32
-	mu        sync.RWMutex
-	matches   map[string]*managedMatch
+	nextScene     atomic.Uint32
+	mu            sync.RWMutex
+	matches       map[string]*managedMatch
+	sharedMatches map[string]*SharedMatchHandle
+	profileActive map[int64]string
 }
 
 // NewManager constructs a battle Manager with explicit dependencies.
@@ -118,14 +139,22 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if policy == nil {
 		policy = DefaultRewardPolicy
 	}
+	grace := cfg.ReconnectGrace
+	if grace <= 0 {
+		grace = DefaultReconnectGrace
+	}
 	m := &Manager{
-		catalog:      cfg.Catalog,
-		pool:         cfg.Pool,
-		clk:          clk,
-		sink:         cfg.Sink,
-		rewardPolicy: policy,
-		onCommitErr:  cfg.OnCommitErr,
-		matches:      make(map[string]*managedMatch),
+		catalog:        cfg.Catalog,
+		pool:           cfg.Pool,
+		clk:            clk,
+		sink:           cfg.Sink,
+		rewardPolicy:   policy,
+		reconnectGrace: grace,
+		onCommitErr:    cfg.OnCommitErr,
+		onSharedFinish: cfg.OnSharedFinish,
+		matches:        make(map[string]*managedMatch),
+		sharedMatches:  make(map[string]*SharedMatchHandle),
+		profileActive:  make(map[int64]string),
 	}
 	m.nextScene.Store(1000)
 	return m
@@ -197,7 +226,15 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	}
 
 	m.mu.Lock()
+	if _, active := m.profileActive[req.ProfileID]; active {
+		m.mu.Unlock()
+		return nil, ErrAlreadyInMatch
+	}
 	if _, exists := m.matches[req.MatchID]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("match %q already active", req.MatchID)
+	}
+	if _, exists := m.sharedMatches[req.MatchID]; exists {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("match %q already active", req.MatchID)
 	}
@@ -207,6 +244,12 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		SceneID:    sceneID,
 		ProfileID:  req.ProfileID,
 		commitDone: make(chan struct{}),
+	}
+	managed := &managedMatch{
+		handle:    handle,
+		mapID:     mapID,
+		actorID:   1,
+		connected: true,
 	}
 
 	ar, err := arena.NewArena(arena.ArenaConfig{
@@ -222,7 +265,12 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		TickInterval:  req.TickInterval,
 		OnPackets: func(sid uint32, pkts []arena.Packet) {
 			if m.sink != nil && len(pkts) > 0 {
-				m.sink(req.ProfileID, sid, EncodePackets(pkts))
+				m.mu.RLock()
+				connected := managed.connected && !managed.left
+				m.mu.RUnlock()
+				if connected {
+					m.sink(req.ProfileID, sid, EncodePackets(pkts))
+				}
 			}
 		},
 		OnFinish: func(res arena.MatchResult) {
@@ -263,9 +311,11 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	})
 	ar.AddActor(player, nowMS)
 	ar.AddActor(bot, nowMS)
+	managed.pk = modes.NewPKState(ar, nowMS)
 
 	handle.Arena = ar
-	m.matches[req.MatchID] = &managedMatch{handle: handle}
+	m.matches[req.MatchID] = managed
+	m.profileActive[req.ProfileID] = req.MatchID
 	m.mu.Unlock()
 
 	handle.stop = ar.Start(ctx)
@@ -277,10 +327,13 @@ func (m *Manager) finishAndCommit(req SoloMatchRequest, handle *SoloMatchHandle,
 	defer func() {
 		m.mu.Lock()
 		delete(m.matches, req.MatchID)
+		if m.profileActive[req.ProfileID] == req.MatchID {
+			delete(m.profileActive, req.ProfileID)
+		}
 		m.mu.Unlock()
 	}()
 
-	if req.SkipDBCommit || m.pool == nil || res.Panicked {
+	if req.SkipDBCommit || m.pool == nil || res.Panicked || res.Abandoned {
 		return
 	}
 	var playerStat arena.ActorMatchStat
@@ -342,19 +395,23 @@ func (m *Manager) StopMatch(matchID string) {
 	}
 }
 
-// ActiveCount returns the number of currently registered active matches.
+// ActiveCount returns the number of currently registered active solo and shared matches.
 func (m *Manager) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.matches)
+	return len(m.matches) + len(m.sharedMatches)
 }
 
-// Close stops all active matches and waits for their commit callbacks to finish.
+// Close stops all active solo and shared matches and waits for their commit callbacks to finish.
 func (m *Manager) Close() {
 	m.mu.RLock()
 	handles := make([]*SoloMatchHandle, 0, len(m.matches))
 	for _, entry := range m.matches {
 		handles = append(handles, entry.handle)
+	}
+	shared := make([]*SharedMatchHandle, 0, len(m.sharedMatches))
+	for _, sh := range m.sharedMatches {
+		shared = append(shared, sh)
 	}
 	m.mu.RUnlock()
 
@@ -363,7 +420,15 @@ func (m *Manager) Close() {
 			h.stop()
 		}
 	}
+	for _, sh := range shared {
+		if sh.stop != nil {
+			sh.stop()
+		}
+	}
 	for _, h := range handles {
 		<-h.Done()
+	}
+	for _, sh := range shared {
+		<-sh.Done()
 	}
 }

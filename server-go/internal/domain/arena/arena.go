@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/apd/v3"
@@ -66,6 +67,7 @@ type MatchResult struct {
 	WinnerCamp int
 	DurationMS int64
 	Panicked   bool
+	Abandoned  bool
 	ActorStats []ActorMatchStat
 }
 
@@ -204,6 +206,11 @@ type Arena struct {
 	packets []Packet
 
 	finished   bool
+	abandoned  bool
+	paused     bool
+	pausedAtMS int64
+	started    atomic.Bool
+	pausedFlag atomic.Bool
 	resultMu   sync.RWMutex
 	result     *MatchResult
 	onPackets  func(sceneID uint32, pkts []Packet)
@@ -212,6 +219,7 @@ type Arena struct {
 
 	tickInterval time.Duration
 	inputCh      chan InputCommand
+	controlCh    chan func(*Arena)
 	stopOnce     sync.Once
 	stopCh       chan struct{}
 	doneOnce     sync.Once
@@ -264,6 +272,7 @@ func NewArena(cfg ArenaConfig) (*Arena, error) {
 		onPanic:           cfg.OnPanic,
 		tickInterval:      cfg.TickInterval,
 		inputCh:           make(chan InputCommand, cfg.InputBuffer),
+		controlCh:         make(chan func(*Arena), 32),
 		stopCh:            make(chan struct{}),
 		doneCh:            make(chan struct{}),
 	}
@@ -807,6 +816,7 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 		WinnerCamp: winnerCamp,
 		DurationMS: nowMS - a.startMS,
 		Panicked:   panicked,
+		Abandoned:  a.abandoned,
 		ActorStats: stats,
 	}
 	a.resultMu.Lock()
@@ -859,9 +869,83 @@ func (a *Arena) SubmitInput(cmd InputCommand) bool {
 	}
 }
 
+// StartMS returns the arena's effective start timestamp in milliseconds (shifted on resume).
+func (a *Arena) StartMS() int64 {
+	return a.startMS
+}
+
+// IsPaused reports whether the arena simulation clock is currently paused.
+func (a *Arena) IsPaused() bool {
+	return a.pausedFlag.Load()
+}
+
+// Do executes fn on the Arena's simulation goroutine (or directly if not yet started).
+// Returns false if the Arena has already terminated. Never call Do from OnPackets/OnFinish.
+func (a *Arena) Do(fn func(a *Arena)) bool {
+	if fn == nil {
+		return false
+	}
+	if !a.started.Load() {
+		fn(a)
+		return true
+	}
+	done := make(chan struct{})
+	wrapped := func(ar *Arena) {
+		defer close(done)
+		fn(ar)
+	}
+	select {
+	case <-a.doneCh:
+		return false
+	case a.controlCh <- wrapped:
+	}
+	select {
+	case <-done:
+		return true
+	case <-a.doneCh:
+		return false
+	}
+}
+
+// SetPaused pauses or resumes the arena simulation, shifting all registered deadlines on resume
+// so pause duration causes zero cooldown/buff/match-timer drift.
+func (a *Arena) SetPaused(paused bool) bool {
+	return a.Do(func(ar *Arena) {
+		if ar.finished || ar.paused == paused {
+			return
+		}
+		nowMS := ar.Clock.NowMillis()
+		if paused {
+			ar.paused = true
+			ar.pausedAtMS = nowMS
+			ar.pausedFlag.Store(true)
+			return
+		}
+		ar.paused = false
+		ar.pausedFlag.Store(false)
+		delta := nowMS - ar.pausedAtMS
+		if delta > 0 {
+			ar.ShiftAll(delta)
+			ar.startMS += delta
+		}
+	})
+}
+
+// ForceFinish terminates an unfinished Arena with an explicit winnerCamp or Abandoned marker.
+func (a *Arena) ForceFinish(winnerCamp int, abandoned bool) bool {
+	return a.Do(func(ar *Arena) {
+		if ar.finished {
+			return
+		}
+		ar.abandoned = abandoned
+		ar.finishMatch(winnerCamp, ar.Clock.NowMillis(), false)
+	})
+}
+
 // Start launches the Arena's dedicated simulation goroutine (1 goroutine / Arena).
 // Any panic inside a tick, input handler, or tank behavior is isolated by defer recover().
 func (a *Arena) Start(ctx context.Context) (stop func()) {
+	a.started.Store(true)
 	stopFn := func() {
 		a.stopOnce.Do(func() {
 			close(a.stopCh)
@@ -893,12 +977,20 @@ func (a *Arena) Start(ctx context.Context) (stop func()) {
 			case <-a.stopCh:
 				a.finishMatch(a.leadingCampByKills(), a.Clock.NowMillis(), false)
 				return
+			case fn := <-a.controlCh:
+				fn(a)
 			case cmd := <-a.inputCh:
+				if a.paused {
+					continue
+				}
 				pkts := a.HandleInput(cmd.ActorID, cmd.MsgID, cmd.Payload, a.Clock.NowMillis())
 				if len(pkts) > 0 && a.onPackets != nil {
 					a.onPackets(a.SceneID, pkts)
 				}
 			case <-ticker.C:
+				if a.paused {
+					continue
+				}
 				pkts := a.Step(a.Clock.NowMillis())
 				if len(pkts) > 0 && a.onPackets != nil {
 					a.onPackets(a.SceneID, pkts)

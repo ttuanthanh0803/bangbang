@@ -79,6 +79,8 @@ const (
 	MsgSRoomsV1Reply     uint16 = 60007
 
 	// Battle server-to-client message IDs.
+	MsgSBattleSelfData    uint16 = 1550
+	MsgSBattleOtherList   uint16 = 1551
 	MsgSBattleRespawn     uint16 = 1553
 	MsgSBattleStopMove    uint16 = 1554
 	MsgSBattleSpawnObj    uint16 = 1556
@@ -93,6 +95,7 @@ const (
 	MsgSBattleCooldownChg uint16 = 1579
 	MsgSBattleBuffUpdate  uint16 = 1581
 	MsgSBattleInterrupt   uint16 = 1583
+	MsgSBattleEnter       uint16 = 1586
 	MsgSBattleBeamAim     uint16 = 1603
 	MsgSBattleCombatText  uint16 = 1605
 	MsgSBattleSettlement  uint16 = 1708

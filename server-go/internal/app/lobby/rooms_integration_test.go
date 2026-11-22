@@ -70,6 +70,7 @@ func setupRoomsTestServer(t *testing.T) (*pgxpool.Pool, *gamedata.Catalog, *lobb
 	srv := httptest.NewServer(mux)
 	t.Cleanup(func() {
 		wsHandler.CloseAll()
+		lobbySvc.Close()
 		srv.Close()
 	})
 	return pool, catalog, lobbySvc, wsHandler, srv, clk
