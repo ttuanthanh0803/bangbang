@@ -17,7 +17,7 @@ import webbrowser
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
-from server.config import ROOT, SERVER_DIR
+from server.config import DEFAULT_CONFIG, ROOT, SERVER_DIR
 
 
 def available_port(start):
@@ -70,9 +70,9 @@ def main():
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--check', action='store_true')
     # Development checks use a copied DB and separate state/key; never reset saves.
-    parser.add_argument('--database', type=Path, default=ROOT / 'data/bangbang.sqlite3')
-    parser.add_argument('--state-dir', type=Path, default=ROOT / 'runtime/state')
-    parser.add_argument('--admin-key', type=Path, default=ROOT / 'data/admin_buff.key')
+    parser.add_argument('--database', type=Path, default=DEFAULT_CONFIG.database)
+    parser.add_argument('--state-dir', type=Path, default=DEFAULT_CONFIG.state_dir)
+    parser.add_argument('--admin-key', type=Path, default=DEFAULT_CONFIG.admin_key)
     args = parser.parse_args()
     os.chdir(ROOT)
     if sys.version_info < (3, 11):
@@ -114,7 +114,8 @@ def main():
             raise RuntimeError(
                 'Bản game này đang chạy hoặc đang khởi động. Xem cửa sổ server đã mở.'
             )
-        http_port, native_port = available_port(19083), available_port(49119)
+        http_port = available_port(DEFAULT_CONFIG.http_port)
+        native_port = available_port(DEFAULT_CONFIG.native_port)
         instance = uuid.uuid4().hex
         os.environ['BB_LAUNCH_ID'] = instance
         base = f'http://127.0.0.1:{http_port}'
@@ -157,7 +158,7 @@ def main():
         sys.argv = [
             str(SERVER_DIR / 'adapters/http/http_server.py'),
             '--bind',
-            '127.0.0.1',
+            DEFAULT_CONFIG.bind,
             '--port',
             str(http_port),
             '--html5-local',
@@ -167,7 +168,7 @@ def main():
             '--admin-key-file',
             str(args.admin_key.resolve()),
             '--log-level',
-            'WARNING',
+            DEFAULT_CONFIG.log_level,
         ]
         try:
             app.main()

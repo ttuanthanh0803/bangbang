@@ -25,6 +25,7 @@ import server.adapters.persistence.storage as storage
 import server.app.lobby.mail_rewards as mail_rewards
 import server.app.lobby.offline_mail as offline_mail
 from server.app.lobby.mail_rewards import RewardError
+from server.config import DATA_DIR, WWW_DIR
 
 COOKIE = 'bb_admin_session'
 PREFIX = '/api/admin/'
@@ -123,9 +124,6 @@ class Access:
                 and proof['expires_at'] > time.time()
                 and secrets.compare_digest(proof['payload_hash'], payload_hash)
             )
-
-
-from server.config import DATA_DIR, WWW_DIR
 
 
 def _safe_key_path(path):

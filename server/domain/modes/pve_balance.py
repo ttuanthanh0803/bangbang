@@ -10,6 +10,7 @@ import json
 from copy import deepcopy
 from functools import lru_cache
 
+from server.config import DATA_CONFIGS_DIR
 from server.domain.battle.combat_data import table_row
 from server.domain.battle.combat_math import D
 from server.domain.modes.pve_catalog import MAPS, NORMAL_TO_HARD, resolve_request
@@ -33,9 +34,6 @@ def _positive(value, label):
     if not number.is_finite() or number <= 0 or number > 16:
         raise ValueError('PvE multiplier invalid: ' + label)
     return str(number)
-
-
-from server.config import DATA_CONFIGS_DIR
 
 
 @lru_cache(maxsize=1)

@@ -11,6 +11,7 @@ import math
 import random
 import struct
 import time
+from functools import lru_cache
 
 from server.domain.battle.battle_entry import _tank_info, self_snapshot_packets
 from server.domain.battle.battle_map import BattleMap
@@ -115,9 +116,6 @@ SUPPORTED_TANKS = {
     10000055,
 }
 DIRECTIONS = ((-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (0, 0))
-
-
-from functools import lru_cache
 
 
 @lru_cache(maxsize=1)

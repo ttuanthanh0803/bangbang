@@ -23,7 +23,7 @@ def _serve(port: int) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind(('0.0.0.0', port))
-    except OSError as exc:
+    except OSError:
         log.exception('[policy] port %s bind failed', port)
         return
     sock.listen(32)

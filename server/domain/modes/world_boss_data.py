@@ -11,6 +11,8 @@ import json
 from copy import deepcopy
 from functools import lru_cache
 
+from server.config import DATA_CONFIGS_DIR
+
 PINS = {
     'world_boss_map_40002.json': '030a19ca33a817ec503061c457787807c7be6f8de4d360e34be4509eec7f795b',
     'world_boss_template_changes.json': 'eb4cc4034c85bc7b743f976d1630a01f4051a89ef82746694af062497617d518',
@@ -20,9 +22,6 @@ TABLES = {
     'SceneItem_Templet.xml': 'client_SceneItem_Templet',
 }
 FIELDS = frozenset(('iAspect', 'iPersistTime', 'nEffectType'))
-
-
-from server.config import DATA_CONFIGS_DIR
 
 
 @lru_cache(maxsize=2)

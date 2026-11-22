@@ -61,10 +61,14 @@ class BorrowedKits:
             reverse=True,
         ):
             tank = view._session['tank'] - 10000000
+
             # A repeated copy of the same E replaces its buff instance.
-            owned = lambda t: (
-                self.has_buff(t, now) and self.borrow_buff_owners.get(t) == view._session['serial']
-            )
+            def owned(t):
+                return (
+                    self.has_buff(t, now)
+                    and self.borrow_buff_owners.get(t) == view._session['serial']
+                )
+
             active = {
                 44: lambda: bool(view.shots and owned(318201)),
                 51: lambda: view.rage_until > now and owned(326201),

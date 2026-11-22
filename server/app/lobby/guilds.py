@@ -530,7 +530,7 @@ def mutate(db, state, mid, payload, online=()):
                 raise ValueError('Guild đang đóng tuyển thành viên.')
             join(db, g, profile, tid, now)
         else:
-            inviter, fast = r.text(), r.number('B')
+            inviter, _fast = r.text(), r.number('B')
             r.end()
             if g['settings'] & 2:
                 raise ValueError('Guild đang đóng tuyển thành viên.')

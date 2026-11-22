@@ -356,7 +356,10 @@ def settlement(arena):
         key=lambda i: (totals[i], pk['stats'][i][6], -i),
         default=None,
     )
-    account = lambda ident: arena.actors[ident].info['acct_id'] if ident is not None else 0
+
+    def account(ident):
+        return arena.actors[ident].info['acct_id'] if ident is not None else 0
+
     tail = (
         struct.pack(
             '<HffB7IH',

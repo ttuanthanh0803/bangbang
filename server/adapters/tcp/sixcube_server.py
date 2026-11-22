@@ -47,6 +47,7 @@ from server.adapters.persistence.battle_persistence import dump_arena, restore_a
 from server.adapters.persistence.server_logging import get_logger
 from server.adapters.persistence.storage_import import garage_payload, tank_instance_payload
 from server.adapters.tcp.policy import POLICY
+from server.config import DATA_DIR
 from server.domain.battle.battle_entry import ensure_test_ally, entry_packets
 from server.domain.battle.battle_runtime import SUPPORTED_TANKS, BattleArena
 from server.domain.battle.combat_data import preload as preload_combat_data
@@ -66,8 +67,6 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
-
-from server.config import DATA_DIR
 
 LOG_DIR = DATA_DIR / 'packet_log'
 LISTEN_PORT = 49119
@@ -1633,7 +1632,7 @@ def _client_handler(conn: socket.socket, addr) -> None:
                             continue
                         if session_state['battle']:
                             continue
-                        password = (
+                        _password = (
                             struct.unpack_from('<I', payload, 6)[0] if len(payload) >= 10 else 0
                         )
                         off = 10
@@ -2331,7 +2330,7 @@ def _serve(bind='0.0.0.0', ready=None) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind((bind, LISTEN_PORT))
-    except OSError as exc:
+    except OSError:
         log.exception('[sixcube] bind :%s failed', LISTEN_PORT)
         return
     sock.listen(32)
@@ -2342,7 +2341,7 @@ def _serve(bind='0.0.0.0', ready=None) -> None:
         try:
             conn, addr = sock.accept()
             threading.Thread(target=_client_handler, args=(conn, addr), daemon=True).start()
-        except Exception as exc:
+        except Exception:
             log.exception('[sixcube] accept error')
 
 
