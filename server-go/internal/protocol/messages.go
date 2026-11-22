@@ -27,6 +27,7 @@ const (
 	MsgCBattleMove   uint16 = 501
 	MsgCBattleSkill  uint16 = 503
 	MsgCBattleAttack uint16 = 510
+	MsgCBattleAim    uint16 = 514
 )
 
 // Server-to-client Sixcube message IDs used in lobby and session transport.
@@ -50,16 +51,20 @@ const (
 	MsgSChatConnected    uint16 = 3500
 
 	// Battle server-to-client message IDs.
-	MsgSBattleRespawn    uint16 = 1553
-	MsgSBattleStopMove   uint16 = 1554
-	MsgSBattleSpawnObj   uint16 = 1556
-	MsgSBattleBuffAdd    uint16 = 1558
-	MsgSBattleBuffRemove uint16 = 1559
-	MsgSBattleAttrSync   uint16 = 1560
-	MsgSBattleScene      uint16 = 1564
-	MsgSBattleCooldown   uint16 = 1572
-	MsgSBattleBuffUpdate uint16 = 1581
-	MsgSBattleCombatText uint16 = 1605
+	MsgSBattleRespawn     uint16 = 1553
+	MsgSBattleStopMove    uint16 = 1554
+	MsgSBattleSpawnObj    uint16 = 1556
+	MsgSBattleBuffAdd     uint16 = 1558
+	MsgSBattleBuffRemove  uint16 = 1559
+	MsgSBattleAttrSync    uint16 = 1560
+	MsgSBattleRetarget    uint16 = 1562
+	MsgSBattleScene       uint16 = 1564
+	MsgSBattleCooldown    uint16 = 1572
+	MsgSBattleCooldownChg uint16 = 1579
+	MsgSBattleBuffUpdate  uint16 = 1581
+	MsgSBattleInterrupt   uint16 = 1583
+	MsgSBattleBeamAim     uint16 = 1603
+	MsgSBattleCombatText  uint16 = 1605
 )
 
 var m8Messages = map[uint16]struct{}{

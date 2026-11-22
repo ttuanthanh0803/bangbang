@@ -45,8 +45,16 @@ type DamageOptions struct {
 	SourceGeneration   int
 	HasSourceGen       bool
 	CreditOverrideID   uint32
+	Lifesteal          *apd.Decimal
+	Execute            bool
 	FuryFlag           uint8
 	Tag                string
+}
+
+// ActorGenKey identifies an actor lifetime generation for per-life hit deduplication.
+type ActorGenKey struct {
+	ID         int
+	Generation int
 }
 
 // HitOutcome reports the atomic result of applying damage to a target actor.
@@ -99,9 +107,14 @@ type FlightProjectile struct {
 	ThroughWalls     bool
 	AttackerAP       *apd.Decimal
 	Power            *apd.Decimal
+	Lifesteal        *apd.Decimal
 	Reflected        bool
+	Proc             bool
+	DashID           uint32
 	Hits             []int
+	HitsGen          []ActorGenKey
 	CriticalDisplay  bool
+	Context          any
 	Tag              string
 }
 
@@ -138,13 +151,18 @@ type ShootOptions struct {
 	School          combatmath.School
 	Basic           bool
 	Raw             *apd.Decimal
+	Power           *apd.Decimal
+	Lifesteal       *apd.Decimal
+	Start           *geometry.Point
 	Target          *TankActor
 	SpeedMultiplier float64
 	RangeMultiplier float64
 	FixedDest       bool
 	ThroughWalls    bool
 	Reflected       bool
+	Proc            bool
 	CriticalDisplay bool
+	Context         any
 	Tag             string
 }
 
@@ -155,6 +173,7 @@ type TankBehavior interface {
 	Cast(a *Arena, self *TankActor, req CastRequest, nowMS int64) bool
 	OnEvent(a *Arena, self *TankActor, tag string, data any, nowMS int64)
 	OnFlight(a *Arena, self *TankActor, proj *FlightProjectile, nowMS int64)
+	HandleFlight(a *Arena, self *TankActor, proj *FlightProjectile, nowMS int64) bool
 	Update(a *Arena, self *TankActor, nowMS int64)
 	HandleInput(a *Arena, self *TankActor, msgID uint16, payload []byte, nowMS int64) bool
 	Interrupt(a *Arena, self *TankActor, reason string, nowMS int64)
@@ -236,6 +255,9 @@ func (*BaseBehavior) OnEvent(*Arena, *TankActor, string, any, int64) {}
 
 // OnFlight is a no-op default hook.
 func (*BaseBehavior) OnFlight(*Arena, *TankActor, *FlightProjectile, int64) {}
+
+// HandleFlight returns false by default so standard TankActor projectile step logic runs.
+func (*BaseBehavior) HandleFlight(*Arena, *TankActor, *FlightProjectile, int64) bool { return false }
 
 // Update is a no-op default hook.
 func (*BaseBehavior) Update(*Arena, *TankActor, int64) {}

@@ -1,0 +1,385 @@
+package tanks
+
+import (
+	"math"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
+	"github.com/bangbang/server-go/internal/pycompat"
+)
+
+var (
+	ironManSlots        = map[int]int{0: 363100, 1: 363201, 2: 363301, 10: 363401}
+	ironManChannelBuffs = []int{363301, 363303, 363304, 363302, 363308, 363309}
+)
+
+type ironManCast struct {
+	slot       int
+	generation int
+	start      geometry.Point
+	dest       geometry.Point
+	power      *apd.Decimal
+	began      arena.Deadline
+	beamAim    arena.Deadline
+	beamAngle  float64
+	beamGoal   float64
+	hasAngle   bool
+}
+
+// IronManBehavior ports server/domain/actions/ironman_actions.py (10000001).
+type IronManBehavior struct {
+	arena.BaseBehavior
+	skills map[int]gamedata.Row
+	beamDB gamedata.Row
+
+	ready           *ironManCast
+	channel         *ironManCast
+	shieldEpoch     int
+	cancelAvailable bool
+}
+
+func newIronManBehavior(cat *gamedata.Catalog) *IronManBehavior {
+	skills := make(map[int]gamedata.Row, len(ironManSlots))
+	for _, sid := range ironManSlots {
+		skills[sid] = skillRow(cat, sid)
+	}
+	return &IronManBehavior{
+		skills: skills,
+		beamDB: buffRow(cat, 363301),
+	}
+}
+
+func (im *IronManBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	skill := ironManSlots[slot]
+	end := self.CooldownEnd(slot)
+	if slot == 2 && im.cancelAvailable {
+		skill = 363601
+		end = 0
+	}
+	emitCooldownSlot(a, self, skill, slot, -1, end, 0, changed)
+}
+
+func (im *IronManBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	im.shieldEpoch++
+	amount := decMulStr(a.DecCtx, self.MaxHP, "0.3")
+	self.AddBuffShield(a, 363102, amount, self, 0, false, nowMS)
+}
+
+func (im *IronManBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
+	return im.ready != nil || im.channel != nil
+}
+
+func (im *IronManBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+	if im.channel != nil {
+		return 0
+	}
+	return base
+}
+
+func (im *IronManBehavior) OnShieldBreak(a *arena.Arena, self *arena.TankActor, shieldID string, nowMS int64) {
+	if shieldID != "363102" {
+		return
+	}
+	im.shieldEpoch++
+	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 363104, SourceID: self.ID}, nowMS)
+	if self.Alive {
+		self.ApplyBuff(a, arena.BuffSpec{TemplateID: 363103, SourceID: self.ID}, nowMS)
+		gen := self.Generation
+		epoch := im.shieldEpoch
+		id := self.ID
+		a.Queue(nowMS+15000, func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(id)
+			if !ok || !cur.Alive || cur.Generation != gen || im.shieldEpoch != epoch {
+				return
+			}
+			im.OnSpawn(ar, cur, dueMS)
+		})
+	}
+	selfPos := self.PositionAt(nowMS)
+	ap := self.CombatStat(a, "iAttack", nowMS)
+	raw := decMulStr(a.DecCtx, ap, "2.36")
+	for _, target := range a.ActorsInOrder() {
+		if target.Alive && target.Camp != self.Camp && target.IsAreaTargetable(a, nowMS) &&
+			geometry.Dist(selfPos, target.PositionAt(nowMS)) <= 300.0 {
+			_, _ = self.Damage(a, target, raw, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
+		}
+	}
+}
+
+func (im *IronManBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	if im.ready != nil {
+		slot := im.ready.slot
+		im.ready = nil
+		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(ironManSlots[slot])))
+	}
+	if im.channel != nil {
+		im.channel = nil
+		im.cancelAvailable = false
+		for _, tmpl := range append(append([]int(nil), ironManChannelBuffs...), 363601) {
+			self.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+		im.emitCD(a, self, 2, true)
+		im.emitCD(a, self, 2, false)
+	}
+}
+
+func (im *IronManBehavior) OnDeath(_ *arena.Arena, _ *arena.TankActor, _ *arena.TankActor, _ int64) {
+	im.ready = nil
+	im.channel = nil
+	im.cancelAvailable = false
+	im.shieldEpoch++
+}
+
+func (im *IronManBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
+	if proj.SkillTemplate != 363401 {
+		return
+	}
+	if target.HasBuff(363206, nowMS) {
+		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 363203, SourceID: self.ID}, nowMS)
+	}
+	target.ApplyBuff(a, arena.BuffSpec{TemplateID: 363402, SourceID: self.ID}, nowMS)
+	target.ApplyBuff(a, arena.BuffSpec{TemplateID: 363403, SourceID: self.ID}, nowMS)
+}
+
+func (im *IronManBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
+	if msgID != protocol.MsgCBattleAim {
+		return false
+	}
+	in, err := arena.DecodeAimInput(payload)
+	if err == nil && im.channel != nil && self.Alive && in.SceneID == a.SceneID {
+		cur := self.PositionAt(nowMS)
+		pt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
+		if pt != cur {
+			im.channel.dest = pt
+		}
+	}
+	return true
+}
+
+func (im *IronManBehavior) botBeamDest(self *arena.TankActor, nowMS int64) geometry.Point {
+	c := im.channel
+	start := self.PositionAt(nowMS)
+	if !c.hasAngle {
+		c.beamAngle = math.Atan2(c.dest.Y-start.Y, c.dest.X-start.X)
+		c.beamGoal = c.beamAngle
+		c.hasAngle = true
+	}
+	delta := math.Mod(c.beamGoal-c.beamAngle+math.Pi, 2*math.Pi)
+	if delta < 0 {
+		delta += 2 * math.Pi
+	}
+	delta -= math.Pi
+	degPerSec := float64(rowInt(im.beamDB, "fEffectValB", 60))
+	speedRad := degPerSec * math.Pi / 180.0
+	refMS := c.began.AtMS
+	if c.beamAim.Active {
+		refMS = c.beamAim.AtMS
+	}
+	step := speedRad * float64(max64(0, nowMS-refMS)) / 1000.0
+	if delta > step {
+		delta = step
+	} else if delta < -step {
+		delta = -step
+	}
+	c.beamAngle += delta
+	c.beamAim.Set(nowMS)
+	return roundPoint(geometry.Point{
+		X: start.X + 2000.0*math.Cos(c.beamAngle),
+		Y: start.Y + 2000.0*math.Sin(c.beamAngle),
+	})
+}
+
+func (im *IronManBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	if req.Slot == 2 && im.channel != nil && im.cancelAvailable && self.Alive {
+		im.Interrupt(a, self, "cancel", nowMS)
+		return true
+	}
+	skillID, ok := ironManSlots[req.Slot]
+	if !ok {
+		return false
+	}
+	if self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+		return true
+	}
+	dest := ptFromInt(req.Dest)
+	start := ptFromInt(req.Start)
+	if !a.Map.Inside(dest) || (start == dest && req.Slot != 1) {
+		return true
+	}
+	row := im.skills[skillID]
+	if req.Slot == 1 && geometry.Dist(start, dest) > float64(rowInt(row, "iRange", 400)) {
+		return true
+	}
+	var cdMS int64
+	if req.Slot == 0 {
+		cdMS = skillCooldown(a, self.FireIntervalMS(a, nowMS))
+	} else {
+		cdMS = skillCooldown(a, rowInt64(row, "iCoolTime", 8000))
+	}
+	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
+	power := self.CombatStat(a, "iAttack", nowMS)
+
+	if req.Slot == 0 {
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate: 363100,
+			School:        combatmath.SchoolPhysical,
+			Basic:         true,
+			Start:         &start,
+			Raw:           power,
+		}, nowMS)
+		im.emitCD(a, self, 0, false)
+		return true
+	}
+
+	body := self.PrepareDisplacement(a, nowMS, false, false)
+	self.Position = body
+	self.Motion = nil
+	cast := &ironManCast{
+		slot:       req.Slot,
+		generation: self.Generation,
+		start:      start,
+		dest:       dest,
+		power:      power,
+	}
+	im.ready = cast
+	readyTime := rowInt64(row, "iReadyTime", 200)
+	actorID := self.ID
+	a.Queue(nowMS+readyTime, func(ar *arena.Arena, dueMS int64) {
+		cur, exists := ar.Actor(actorID)
+		if !exists || !cur.Alive || im.ready != cast || cur.Generation != cast.generation {
+			return
+		}
+		im.onPrepared(ar, cur, cast, dueMS)
+	})
+	su := a.QueueSceneUpdate()
+	su.Moves = append(su.Moves, arena.MoveEvent{
+		Owner: uint32(self.ID), X: int16(start.X), Y: int16(start.Y), Speed: 0, Direction: 8, Kind: 5,
+	})
+	su.Skills = append(su.Skills, arena.SkillEvent{
+		Owner: uint32(self.ID), SkillID: uint32(skillID),
+		SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
+	})
+	im.emitCD(a, self, req.Slot, false)
+	return true
+}
+
+func (im *IronManBehavior) onPrepared(a *arena.Arena, self *arena.TankActor, cast *ironManCast, nowMS int64) {
+	im.ready = nil
+	skillID := ironManSlots[cast.slot]
+	a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
+		Owner: uint32(self.ID), SkillID: uint32(skillID),
+		SX: int16(cast.start.X), SY: int16(cast.start.Y), DX: int16(cast.dest.X), DY: int16(cast.dest.Y),
+	})
+	actorID := self.ID
+
+	switch cast.slot {
+	case 1:
+		destInt := intPoint(cast.dest)
+		obj1 := a.AddObject(363201, self.Camp, self.ID, destInt)
+		a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
+			ar.RemoveObject(obj1, true)
+			obj2 := ar.AddObject(363204, self.Camp, actorID, destInt)
+			for off := int64(500); off <= 3000; off += 500 {
+				ar.Queue(dueMS+off, func(ar2 *arena.Arena, tickMS int64) {
+					owner, ok := ar2.Actor(actorID)
+					if !ok {
+						return
+					}
+					dmg := decMulStr(ar2.DecCtx, cast.power, "0.75")
+					for _, target := range ar2.ActorsInOrder() {
+						if !target.Alive || target.Camp == owner.Camp || !target.IsAreaTargetable(ar2, tickMS) {
+							continue
+						}
+						if geometry.Dist(cast.dest, target.PositionAt(tickMS)) > 144.0 {
+							continue
+						}
+						_, _ = owner.Damage(ar2, target, dmg, arena.DamageOptions{School: combatmath.SchoolPhysical}, tickMS)
+						if target.HasBuff(363402, tickMS) {
+							target.ApplyBuff(ar2, arena.BuffSpec{TemplateID: 363203, SourceID: owner.ID}, tickMS)
+						}
+						target.ApplyBuff(ar2, arena.BuffSpec{TemplateID: 363206, SourceID: owner.ID}, tickMS)
+					}
+				})
+			}
+			ar.Queue(dueMS+3000, func(ar2 *arena.Arena, _ int64) {
+				ar2.RemoveObject(obj2, true)
+			})
+		})
+
+	case 10:
+		self.Shoot(a, cast.dest, arena.ShootOptions{
+			SkillTemplate: 363401,
+			School:        combatmath.SchoolPhysical,
+			Start:         &cast.start,
+			Raw:           decMulStr(a.DecCtx, cast.power, "2.67"),
+		}, nowMS)
+
+	case 2:
+		im.channel = cast
+		cast.began.Set(nowMS)
+		if !self.Human {
+			aim := im.botBeamDest(self, nowMS)
+			a.EmitPacket(arena.EncodeBeamAim(uint32(self.ID), int16(aim.X), int16(aim.Y)))
+		}
+		im.shieldEpoch++
+		self.RemoveBuffByTemplate(a, 363103, nowMS)
+		self.AddBuffShield(a, 363102, decMulStr(a.DecCtx, self.MaxHP, "0.3"), self, 0, false, nowMS)
+		for _, buffID := range ironManChannelBuffs {
+			self.ApplyBuff(a, arena.BuffSpec{TemplateID: buffID, SourceID: self.ID}, nowMS)
+		}
+		for off := int64(200); off <= 4000; off += 200 {
+			a.Queue(nowMS+off, func(ar *arena.Arena, dueMS int64) {
+				cur, ok := ar.Actor(actorID)
+				if !ok || !cur.Alive || im.channel != cast {
+					return
+				}
+				start := cur.PositionAt(dueMS)
+				dest := cast.dest
+				if !cur.Human {
+					dest = im.botBeamDest(cur, dueMS)
+				}
+				if dest == start {
+					return
+				}
+				ar.QueueSceneUpdate().Skills = append(ar.QueueSceneUpdate().Skills, arena.SkillEvent{
+					Owner: uint32(cur.ID), SkillID: 363501,
+					SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y),
+				})
+				dmg := decMulStr(ar.DecCtx, cast.power, "1.25")
+				ls := pycompat.MustDecimal("0.25")
+				for _, target := range ar.ActorsInOrder() {
+					if !target.Alive || target.Camp == cur.Camp || !target.IsAreaTargetable(ar, dueMS) {
+						continue
+					}
+					if stripHitCircleDistance(target.PositionAt(dueMS), start, dest, 600.0, 24.0) <= geometry.TankContactRadius {
+						_, _ = cur.Damage(ar, target, dmg, arena.DamageOptions{
+							School:    combatmath.SchoolPhysical,
+							Lifesteal: ls,
+						}, dueMS)
+					}
+				}
+			})
+		}
+		a.Queue(nowMS+1000, func(ar *arena.Arena, _ int64) {
+			cur, ok := ar.Actor(actorID)
+			if !ok || !cur.Alive || im.channel != cast {
+				return
+			}
+			im.cancelAvailable = true
+			im.emitCD(ar, cur, 2, true)
+			im.emitCD(ar, cur, 2, false)
+		})
+		a.Queue(nowMS+4000, func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(actorID)
+			if !ok || !cur.Alive || im.channel != cast {
+				return
+			}
+			im.Interrupt(ar, cur, "channel_end", dueMS)
+		})
+	}
+}

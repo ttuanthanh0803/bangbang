@@ -275,6 +275,53 @@ func EncodeCombatText(targetID uint32, deltaHP int32, furyFlag uint8, creditID u
 	return Packet{MsgID: protocol.MsgSBattleCombatText, Payload: buf}
 }
 
+// EncodeInterrupt builds MsgSBattleInterrupt (1583): <II.
+func EncodeInterrupt(ownerID, skillID uint32) Packet {
+	buf := make([]byte, 8)
+	binary.LittleEndian.PutUint32(buf[0:4], ownerID)
+	binary.LittleEndian.PutUint32(buf[4:8], skillID)
+	return Packet{MsgID: protocol.MsgSBattleInterrupt, Payload: buf}
+}
+
+// EncodeBeamAim builds MsgSBattleBeamAim (1603): <Ihh.
+func EncodeBeamAim(ownerID uint32, x, y int16) Packet {
+	buf := make([]byte, 8)
+	binary.LittleEndian.PutUint32(buf[0:4], ownerID)
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(x))
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(y))
+	return Packet{MsgID: protocol.MsgSBattleBeamAim, Payload: buf}
+}
+
+// EncodeRetarget builds MsgSBattleRetarget (1562): <Ihhhh.
+func EncodeRetarget(bulletID uint32, sx, sy, dx, dy int16) Packet {
+	buf := make([]byte, 12)
+	binary.LittleEndian.PutUint32(buf[0:4], bulletID)
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(sx))
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(sy))
+	binary.LittleEndian.PutUint16(buf[8:10], uint16(dx))
+	binary.LittleEndian.PutUint16(buf[10:12], uint16(dy))
+	return Packet{MsgID: protocol.MsgSBattleRetarget, Payload: buf}
+}
+
+// AimInput holds the decoded fields of MsgCBattleAim (514): <Ihh.
+type AimInput struct {
+	SceneID uint32
+	X       int16
+	Y       int16
+}
+
+// DecodeAimInput decodes a C514 beam/aim update payload.
+func DecodeAimInput(payload []byte) (AimInput, error) {
+	if len(payload) < 8 {
+		return AimInput{}, fmt.Errorf("%w: C514 requires 8 bytes, got %d", ErrInvalidInputPayload, len(payload))
+	}
+	return AimInput{
+		SceneID: binary.LittleEndian.Uint32(payload[0:4]),
+		X:       int16(binary.LittleEndian.Uint16(payload[4:6])),
+		Y:       int16(binary.LittleEndian.Uint16(payload[6:8])),
+	}, nil
+}
+
 // EncodeSpawnObject builds MsgSBattleSpawnObj (1556): <I + <IIhhiBiIiH.
 func EncodeSpawnObject(sceneID, objectID, templateID uint32, x, y int16, hp int32, camp uint8, maxHP int32, ownerID uint32) Packet {
 	buf := make([]byte, 4+32)

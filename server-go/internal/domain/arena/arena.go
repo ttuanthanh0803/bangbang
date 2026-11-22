@@ -67,18 +67,32 @@ type MatchResult struct {
 	ActorStats []ActorMatchStat
 }
 
+// RNG abstracts deterministic random number generation (standard rand.Rand or pycompat.PythonRandom).
+type RNG interface {
+	Float64() float64
+	Intn(n int) int
+}
+
+// ObservableShield captures one active shield entry matching observable_state.schema.json.
+type ObservableShield struct {
+	ShieldID  string `json:"shield_id"`
+	Remaining string `json:"remaining"`
+	School    string `json:"school"`
+	ExpiresMS int64  `json:"expires_ms"`
+}
+
 // ObservableActor matches observable_state.schema.json for deterministic Python/Go diffing.
 type ObservableActor struct {
-	ObjectID  int               `json:"object_id"`
-	TankID    int               `json:"tank_id"`
-	Camp      int               `json:"camp"`
-	Alive     bool              `json:"alive"`
-	HP        string            `json:"hp"`
-	MaxHP     string            `json:"max_hp"`
-	Position  [2]int            `json:"position"`
-	Shields   []combatmath.Shield `json:"shields"`
-	Buffs     []ObservableBuff  `json:"buffs"`
-	Cooldowns map[string]int64  `json:"cooldowns"`
+	ObjectID  int                `json:"object_id"`
+	TankID    int                `json:"tank_id"`
+	Camp      int                `json:"camp"`
+	Alive     bool               `json:"alive"`
+	HP        string             `json:"hp"`
+	MaxHP     string             `json:"max_hp"`
+	Position  [2]int             `json:"position"`
+	Shields   []ObservableShield `json:"shields"`
+	Buffs     []ObservableBuff   `json:"buffs"`
+	Cooldowns map[string]int64   `json:"cooldowns"`
 }
 
 // ObservableBuff captures one active buff inside ObservableActor.
@@ -148,7 +162,7 @@ type ArenaConfig struct {
 	Map           *geometry.BattleMap
 	Catalog       *gamedata.Catalog
 	Clock         clock.Clock
-	RNG           *rand.Rand
+	RNG           RNG
 	SerialStart   int
 	InputBuffer   int
 	TickInterval  time.Duration
@@ -170,7 +184,7 @@ type Arena struct {
 	Clock         clock.Clock
 	DecCtx        *pycompat.DecimalContext
 	Calc          *combatmath.Calculator
-	RNG           *rand.Rand
+	RNG           RNG
 	Deadlines     *DeadlineRegistry
 	KillTarget    int
 	MaxDurationMS int64
@@ -283,6 +297,27 @@ func (a *Arena) RegisterDeadline(deadlines ...*Deadline) {
 
 // AddActor inserts an actor into deterministic actor order and triggers OnSpawn.
 func (a *Arena) AddActor(actor *TankActor, nowMS int64) {
+	a.registerActor(actor)
+	if actor != nil {
+		actor.Behavior.OnSpawn(a, actor, nowMS)
+	}
+}
+
+// AddActorQueued inserts an actor and schedules OnSpawn on the event heap at spawnAtMS.
+// Matches BattleArena.__init__ for deterministic golden trace replay.
+func (a *Arena) AddActorQueued(actor *TankActor, spawnAtMS int64) {
+	a.registerActor(actor)
+	if actor != nil {
+		id := actor.ID
+		a.Queue(spawnAtMS, func(ar *Arena, dueMS int64) {
+			if cur, ok := ar.Actor(id); ok {
+				cur.Behavior.OnSpawn(ar, cur, dueMS)
+			}
+		})
+	}
+}
+
+func (a *Arena) registerActor(actor *TankActor) {
 	if actor == nil {
 		return
 	}
@@ -297,7 +332,65 @@ func (a *Arena) AddActor(actor *TankActor, nowMS int64) {
 	}
 	a.Deadlines.Register(&actor.ForcedUntil, &actor.RespawnAt)
 	a.actors.Set(actor.ID, actor)
-	actor.Behavior.OnSpawn(a, actor, nowMS)
+}
+
+// AddObject allocates an ObjectTypeMapObject ID, registers it, and emits S1556.
+func (a *Arena) AddObject(templateID, camp, ownerID int, pos geometry.IntPoint) uint32 {
+	id := a.NewObjectID(ObjectTypeMapObject)
+	a.objects.Set(id, geometry.Rect{
+		Left:   float64(pos.X),
+		Top:    float64(pos.Y),
+		Right:  float64(pos.X),
+		Bottom: float64(pos.Y),
+	})
+	a.EmitPacket(EncodeSpawnObject(a.SceneID, id, uint32(templateID), int16(pos.X), int16(pos.Y), 0, uint8(camp), 0, uint32(ownerID)))
+	return id
+}
+
+// RemoveObject deletes a dynamic map object and emits Removed or ExpiredBullets scene vector.
+func (a *Arena) RemoveObject(id uint32, destroyed bool) {
+	if !a.objects.Has(id) {
+		return
+	}
+	a.objects.Delete(id)
+	if destroyed {
+		a.scene.Removed = append(a.scene.Removed, id)
+	} else {
+		a.scene.ExpiredBullets = append(a.scene.ExpiredBullets, id)
+	}
+}
+
+// TeamVisible reports whether actor's camp has line-of-sight visibility to target within 960px.
+func (a *Arena) TeamVisible(actor, target *TankActor, nowMS int64) bool {
+	if actor == nil || target == nil || !target.Alive {
+		return false
+	}
+	targetPos := target.PositionAt(nowMS)
+	targetTypes := target.BuffTypes(a, nowMS)
+	_, invisible := targetTypes[26]
+	_, revealed := targetTypes[32]
+	if invisible && !revealed {
+		return false
+	}
+	for _, scout := range a.actors.Values() {
+		if !scout.Alive || scout.Camp != actor.Camp || scout.IsNPC {
+			continue
+		}
+		scoutPos := scout.PositionAt(nowMS)
+		if geometry.Dist(scoutPos, targetPos) > 960.0 {
+			continue
+		}
+		var exclude []geometry.Rect
+		if mr, ok := target.Behavior.(MapActorRect); ok {
+			if rect, hasRect := mr.CollisionRect(); hasRect {
+				exclude = []geometry.Rect{rect}
+			}
+		}
+		if _, blocked := a.Map.WallContact(scoutPos, targetPos, 0, exclude, false); !blocked {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveActor marks an actor out-of-room and emits a Removed scene event.
@@ -502,7 +595,7 @@ func (a *Arena) Step(nowMS int64) []Packet {
 	}
 	for a.pending.Len() > 0 && a.pending[0].dueMS <= nowMS {
 		ev := heap.Pop(&a.pending).(scheduledEvent)
-		ev.fn(a, nowMS)
+		ev.fn(a, ev.dueMS)
 		if a.finished {
 			break
 		}
@@ -573,6 +666,15 @@ func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 			}
 			return shields[i].ShieldID < shields[j].ShieldID
 		})
+		obsShields := make([]ObservableShield, 0, len(shields))
+		for _, s := range shields {
+			obsShields = append(obsShields, ObservableShield{
+				ShieldID:  s.ShieldID,
+				Remaining: pycompat.FormatString(s.Remaining),
+				School:    string(s.School),
+				ExpiresMS: s.ExpiresMS,
+			})
+		}
 		var buffs []ObservableBuff
 		for _, b := range actor.Buffs.Values() {
 			if b.End.Active && b.End.AtMS > nowMS {
@@ -607,7 +709,7 @@ func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 			HP:        pycompat.FormatString(actor.HP),
 			MaxHP:     pycompat.FormatString(actor.MaxHP),
 			Position:  [2]int{int(pycompat.Round(pos.X)), int(pycompat.Round(pos.Y))},
-			Shields:   shields,
+			Shields:   obsShields,
 			Buffs:     buffs,
 			Cooldowns: cooldowns,
 		})
