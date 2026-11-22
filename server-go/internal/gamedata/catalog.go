@@ -71,6 +71,7 @@ type Catalog struct {
 	battleMaps          map[string]json.RawMessage
 	map101Walls         json.RawMessage
 	cosmeticShopCatalog json.RawMessage
+	normalShopCatalog   json.RawMessage
 	skinEffectMaps      json.RawMessage
 	garageTrailer       []byte
 	characterSeedV1     json.RawMessage
@@ -112,6 +113,10 @@ func Load(dataDir string) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
+	normalShop := loadOptionalJSON(
+		filepath.Join(staticDir, "normal_shop_catalog.json"),
+		filepath.Join(filepath.Dir(dataDir), "server", "data_configs", "normal_shop_catalog.json"),
+	)
 	skinEffects, err := readValidJSON(filepath.Join(staticDir, "skin_effect_maps.json"))
 	if err != nil {
 		return nil, err
@@ -148,6 +153,7 @@ func Load(dataDir string) (*Catalog, error) {
 		battleMaps:          battleMaps,
 		map101Walls:         map101Walls,
 		cosmeticShopCatalog: cosmeticShop,
+		normalShopCatalog:   normalShop,
 		skinEffectMaps:      skinEffects,
 		garageTrailer:       garageTrailer,
 		characterSeedV1:     characterSeed,
@@ -502,6 +508,20 @@ func (c *Catalog) Map101Walls() json.RawMessage {
 // CosmeticShopCatalog returns a defensive copy of cosmetic_shop_catalog JSON.
 func (c *Catalog) CosmeticShopCatalog() json.RawMessage {
 	return json.RawMessage(bytes.Clone(c.cosmeticShopCatalog))
+}
+
+// NormalShopCatalog returns a defensive copy of normal_shop_catalog JSON if present.
+func (c *Catalog) NormalShopCatalog() json.RawMessage {
+	return json.RawMessage(bytes.Clone(c.normalShopCatalog))
+}
+
+func loadOptionalJSON(paths ...string) json.RawMessage {
+	for _, p := range paths {
+		if raw, err := os.ReadFile(p); err == nil && json.Valid(raw) {
+			return json.RawMessage(raw)
+		}
+	}
+	return nil
 }
 
 // SkinEffectMaps returns a defensive copy of skin_effect_maps JSON.

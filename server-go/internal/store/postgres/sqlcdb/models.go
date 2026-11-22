@@ -158,6 +158,14 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type ShopReceipt struct {
+	ProfileID   int64     `json:"profile_id"`
+	OperationID string    `json:"operation_id"`
+	IntentHash  string    `json:"intent_hash"`
+	ReceiptJson []byte    `json:"receipt_json"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 type User struct {
 	Username     string    `json:"username"`
 	PasswordHash string    `json:"password_hash"`

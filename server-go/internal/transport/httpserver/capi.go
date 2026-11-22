@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
@@ -75,6 +76,10 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 		})
 		return true
 	case "normalshopquery.php":
+		if shopCat, err := economy.LoadNormalShopCatalog(catalog); err == nil {
+			writeJSON(w, http.StatusOK, shopCat.PublicCatalogPayload())
+			return true
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"state": 1, "rows": []any{}})
 		return true
 	case "cshopquery.php":

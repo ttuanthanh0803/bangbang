@@ -38,6 +38,11 @@ const (
 	MsgCPrebattleLock    uint16 = 614
 	MsgCRoomsV1Request   uint16 = 60006
 
+	// Economy, shop, and inventory client-to-server IDs.
+	MsgCUseItem       uint16 = 153
+	MsgCBuyCosmetic   uint16 = 250
+	MsgCShopV1Request uint16 = 60008
+
 	// Battle client-to-server message IDs.
 	MsgCBattleMove   uint16 = 501
 	MsgCBattleSkill  uint16 = 503
@@ -58,6 +63,7 @@ const (
 	MsgSCharacterData    uint16 = 1016
 	MsgSAvatarUpdate     uint16 = 1023
 	MsgSSettingFlags     uint16 = 1036
+	MsgSCurrencyUpdate   uint16 = 1039
 	MsgSCharOptions      uint16 = 1047
 	MsgSInventoryList    uint16 = 1100
 	MsgSGarageList       uint16 = 1150
@@ -77,6 +83,7 @@ const (
 	MsgSPrebattleLocked  uint16 = 1728
 	MsgSChatConnected    uint16 = 3500
 	MsgSRoomsV1Reply     uint16 = 60007
+	MsgSShopV1Reply      uint16 = 60009
 
 	// Battle server-to-client message IDs.
 	MsgSBattleSelfData    uint16 = 1550

@@ -16,6 +16,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/auth"
 	"github.com/bangbang/server-go/internal/app/battle"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/tanks"
@@ -45,6 +46,7 @@ type Service struct {
 	onBarrierOpenHook func(roomID uint32, res rooms.BarrierResult)
 	connMu            sync.Mutex
 	connTokens        map[*session.ClientSession]uint32
+	shopSessions      map[*session.ClientSession]*economy.ShopSession
 	peerSessions      map[int64]*session.ClientSession
 	peerGens          map[int64]string
 }
@@ -89,6 +91,7 @@ func NewService(
 		advertisePort:  advertisePort,
 		supportedTanks: supported,
 		connTokens:     make(map[*session.ClientSession]uint32),
+		shopSessions:   make(map[*session.ClientSession]*economy.ShopSession),
 		peerSessions:   make(map[int64]*session.ClientSession),
 		peerGens:       make(map[int64]string),
 	}
@@ -401,6 +404,32 @@ func (s *Service) handleGATE(
 		}
 		return s.handleRoomFrame(ctx, cs, boundProfile, f)
 
+	case protocol.MsgCBuyCosmetic:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		res := economy.ApplyCosmeticBuy(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCUseItem:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		snap, err := s.loadSnapshot(ctx, boundProfile)
+		if err != nil {
+			return err
+		}
+		res := economy.ApplyCosmeticUse(ctx, s.pool, s.catalog, boundProfile, snap.Profile.CharUuid, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCShopV1Request:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		shopSess := s.getOrCreateShopSession(cs)
+		res := economy.HandleShopV1(ctx, s.pool, s.catalog, s.clk, shopSess, boundProfile, s.isProfileRestrictedForShop(boundProfile), f.Payload)
+		return s.sendFrames(cs, res.Frames)
+
 	default:
 		return nil
 	}
@@ -457,7 +486,42 @@ func (s *Service) getConnToken(cs *session.ClientSession) uint32 {
 func (s *Service) clearConnToken(cs *session.ClientSession) {
 	s.connMu.Lock()
 	delete(s.connTokens, cs)
+	delete(s.shopSessions, cs)
 	s.connMu.Unlock()
+}
+
+func (s *Service) getOrCreateShopSession(cs *session.ClientSession) *economy.ShopSession {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	sess, ok := s.shopSessions[cs]
+	if !ok {
+		sess = economy.NewShopSession()
+		s.shopSessions[cs] = sess
+	}
+	return sess
+}
+
+func (s *Service) isProfileRestrictedForShop(profileID int64) bool {
+	if s.battleMgr != nil {
+		if _, active := s.battleMgr.ActiveMatchForProfile(profileID); active {
+			return true
+		}
+	}
+	if s.roomHub != nil {
+		if _, inRoom := s.roomHub.RoomFor(profileID); inRoom {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) sendFrames(cs *session.ClientSession, frames [][]byte) error {
+	for _, raw := range frames {
+		if err := cs.Send(raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnapshot, error) {

@@ -1,6 +1,6 @@
 # 14: M4 — Kinh tế, xã hội, admin (epic)
 
-Status: needs-triage
+Status: ready-for-agent
 Blocked by: 11
 Spec: ../spec.md
 
@@ -17,4 +17,8 @@ Mọi giao dịch ngoài trận chạy trên Postgres có ledger.
 - Golden gói tin shop/guild/mail pass (trừ ca ADR-0008).
 
 ## Comments
-- Epic: sẽ tách thành ticket nhỏ khi tới lượt.
+- Epic đã được tách thành 4 sub-ticket:
+  - [14a](14a-m4-economy-ledger-shop-boxes-inventory.md): Postgres economy ledger, Normal Shop (`C60008`), Cosmetic Shop (`C250`/`C153`), Boxes (`fixed`/`random` all-or-nothing), Inventory & HTTP `/goodsshopquery.php` + `/capi/normalshopquery.php`.
+  - [14b](14b-m4-progression-upgrades-skins-halos-boosters-crystals-military.md): Nâng cấp tank, Skins, Halos, Boosters, Crystals & Military Rank.
+  - [14c](14c-m4-social-guilds-protocol-offline-mail-rewards.md): Guilds (realtime + HTTP `guild_protocol`), Offline Mail & Mail Rewards.
+  - [14d](14d-m4-admin-buff-91-tanks-accounts-loopback-diff.md): Admin Buff (cấp đủ 91 tank), quản trị tài khoản loopback + key file & kiểm thử M4 toàn diện.
