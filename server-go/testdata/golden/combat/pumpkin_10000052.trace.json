@@ -1,0 +1,1082 @@
+{
+  "schema_version": 1,
+  "scenario": "pumpkin_10000052",
+  "map_id": 101,
+  "seed": 1006,
+  "start_ms": 1000000,
+  "comparison_policy": {
+    "combat_math": "bit-exact",
+    "position_px_tolerance": 1,
+    "ignore_rng_stream": true
+  },
+  "frames": [
+    {
+      "at_ms": 1000000,
+      "trigger": "init",
+      "events": [
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2816",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1000040,
+      "trigger": "input",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "fires": 1
+          }
+        },
+        {
+          "msg_id": 1572,
+          "byte_len": 26,
+          "detail": {
+            "owner": 1,
+            "slot": 0,
+            "skill_id": 327100,
+            "count": -1,
+            "end_ms": 1000990,
+            "next_charge": 0
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2816",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1000200,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1605,
+          "byte_len": 15,
+          "detail": {
+            "payload_sha256_16": "2430139ee94afc1e"
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 28,
+          "detail": {
+            "hp": 1
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 24,
+          "detail": {
+            "blown_bullets": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2571.340",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1000240,
+      "trigger": "input",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "fires": 1
+          }
+        },
+        {
+          "msg_id": 1572,
+          "byte_len": 26,
+          "detail": {
+            "owner": 1,
+            "slot": 1,
+            "skill_id": 327201,
+            "count": 1,
+            "end_ms": 1004240,
+            "next_charge": 1008240
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 0,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2571.340",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1000800,
+      "trigger": "input",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "skills": 1
+          }
+        },
+        {
+          "msg_id": 1572,
+          "byte_len": 26,
+          "detail": {
+            "owner": 1,
+            "slot": 2,
+            "skill_id": 327301,
+            "count": -1,
+            "end_ms": 1030800,
+            "next_charge": 0
+          }
+        },
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 1
+          }
+        },
+        {
+          "msg_id": 1554,
+          "byte_len": 12,
+          "detail": {
+            "owner": 1,
+            "x": 444,
+            "y": 612
+          }
+        },
+        {
+          "msg_id": 1560,
+          "byte_len": 9,
+          "detail": {
+            "payload_sha256_16": "0a36924d8c71aec2"
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 50353,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2571.340",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1000840,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 24,
+          "detail": {
+            "blown_bullets": 1
+          }
+        },
+        {
+          "msg_id": 1556,
+          "byte_len": 35,
+          "detail": {
+            "payload_sha256_16": "a2d5cfe039643bfb"
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 24,
+          "detail": {
+            "removed": 1
+          }
+        },
+        {
+          "msg_id": 1605,
+          "byte_len": 15,
+          "detail": {
+            "payload_sha256_16": "27684bce57465f9d"
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 28,
+          "detail": {
+            "hp": 1
+          }
+        },
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 2
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 32,
+          "detail": {
+            "moves": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 50353,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            564,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327214,
+              "end_ms": 1001840,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1001300,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "fires": 1
+          }
+        },
+        {
+          "msg_id": 1560,
+          "byte_len": 9,
+          "detail": {
+            "payload_sha256_16": "d70e2f7ecd409994"
+          }
+        },
+        {
+          "msg_id": 1559,
+          "byte_len": 8,
+          "detail": {
+            "actor_id": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 0
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            785,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327214,
+              "end_ms": 1001840,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1001600,
+      "trigger": "input",
+      "events": [
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 1
+          }
+        },
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 1
+          }
+        },
+        {
+          "msg_id": 1572,
+          "byte_len": 26,
+          "detail": {
+            "owner": 1,
+            "slot": 10,
+            "skill_id": 327401,
+            "count": -1,
+            "end_ms": 1016600,
+            "next_charge": 0
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327214,
+              "end_ms": 1001840,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1001840,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1559,
+          "byte_len": 8,
+          "detail": {
+            "actor_id": 2
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1002100,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "fires": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1002600,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 42,
+          "detail": {
+            "fires": 1
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "2045.321",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1003000,
+      "trigger": "event",
+      "events": [
+        {
+          "msg_id": 1564,
+          "byte_len": 24,
+          "detail": {
+            "blown_bullets": 1
+          }
+        },
+        {
+          "msg_id": 1605,
+          "byte_len": 15,
+          "detail": {
+            "payload_sha256_16": "61cffaf15b6af6f7"
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 28,
+          "detail": {
+            "hp": 1
+          }
+        },
+        {
+          "msg_id": 1558,
+          "byte_len": 21,
+          "detail": {
+            "actor_id": 2
+          }
+        },
+        {
+          "msg_id": 1564,
+          "byte_len": 32,
+          "detail": {
+            "moves": 1
+          }
+        },
+        {
+          "msg_id": 1556,
+          "byte_len": 35,
+          "detail": {
+            "payload_sha256_16": "91b15cd06d091392"
+          }
+        }
+      ],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "1223.813",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327302,
+              "end_ms": 1004500,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    },
+    {
+      "at_ms": 1003000,
+      "trigger": "end",
+      "events": [],
+      "actors": [
+        {
+          "object_id": 1,
+          "tank_id": 10000052,
+          "camp": 1,
+          "alive": true,
+          "hp": "3072",
+          "max_hp": "3072",
+          "position": [
+            444,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327102,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            },
+            {
+              "template_id": 327401,
+              "end_ms": 1006600,
+              "stacks": 1
+            },
+            {
+              "template_id": 327402,
+              "end_ms": 9223372036854775807,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 1000990,
+            "1": 1004240,
+            "2": 1030800,
+            "10": 1016600
+          }
+        },
+        {
+          "object_id": 2,
+          "tank_id": 10000019,
+          "camp": 2,
+          "alive": true,
+          "hp": "1223.813",
+          "max_hp": "2816",
+          "position": [
+            804,
+            612
+          ],
+          "shields": [],
+          "buffs": [
+            {
+              "template_id": 327302,
+              "end_ms": 1004500,
+              "stacks": 1
+            }
+          ],
+          "cooldowns": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "10": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -17,3 +17,4 @@ Có số đo để chứng minh lợi ích của việc port và đặt mục ti
 - Không sửa `server/`.
 
 ## Comments
+- 2026-11-22: Done. Created `tools/golden_capture/baseline_benchmark.py` and recorded results in `tools/golden_capture/baseline.md` on 4v4 `pk_snow` rooms (8 actors/room) with `cpp` acceleration active: even at 1 room (8 actors) `p99_total = 31.06ms` (`sim_p99 = 23.51ms`, `persist_p99 = 7.55ms`); 2 rooms = `45.03ms`; 4 rooms = `103.82ms` (68.7% single-core CPU). `server/` untouched.

@@ -19,3 +19,4 @@ Xuất golden fixture cho các tương tác ngoài trận để Go so khớp res
 - `git diff --stat server/ data/` không có thay đổi.
 
 ## Comments
+- 2026-11-22: Done. Created `tools/golden_capture/protocol_capture.py` and generated reproducible fixtures in `server-go/testdata/golden/protocol/` (`http_auth_health.json`, `ws_validation.json`, `sixcube_auth_gate_chat.json`, `lobby_shop_guild_mail.json`, `README.md`), explicitly marking ADR-0008 divergences (`login_auto_register`, `login_test_account_1`). Verified byte-identical reproducibility across two fresh DB copies via `--verify-reproducible` and `pytest`.

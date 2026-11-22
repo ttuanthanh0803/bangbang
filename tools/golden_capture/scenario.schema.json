@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BangBang Oracle Combat Scenario",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "name",
+    "description",
+    "map_id",
+    "start_ms",
+    "end_ms",
+    "step_ms",
+    "seed",
+    "bot_attacks",
+    "actors",
+    "inputs"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "map_id": { "type": "integer", "minimum": 1 },
+    "start_ms": { "type": "integer", "minimum": 0 },
+    "end_ms": { "type": "integer", "minimum": 1 },
+    "step_ms": { "type": "integer", "minimum": 1 },
+    "seed": { "type": "integer" },
+    "bot_attacks": { "type": "boolean" },
+    "rng_overrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "random_floats": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 }
+        }
+      }
+    },
+    "actors": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object_id", "tank_id", "tank_level", "tank_strength", "camp"],
+        "properties": {
+          "object_id": { "type": "integer", "minimum": 1 },
+          "tank_id": { "type": "integer", "minimum": 10000000 },
+          "tank_level": { "type": "integer", "minimum": 1, "maximum": 10 },
+          "tank_strength": { "type": "integer", "minimum": 0 },
+          "camp": { "type": "integer", "enum": [1, 2] },
+          "name": { "type": "string" },
+          "position": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at_ms", "actor_id", "kind"],
+        "properties": {
+          "at_ms": { "type": "integer", "minimum": 0 },
+          "actor_id": { "type": "integer", "minimum": 1 },
+          "kind": { "type": "string", "enum": ["move", "basic", "skill", "tick"] },
+          "direction": { "type": "integer", "minimum": 0, "maximum": 8 },
+          "slot": { "type": "integer", "enum": [0, 1, 2, 4, 10] },
+          "target_id": { "type": "integer", "minimum": 0 },
+          "start": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer" }
+          },
+          "dest": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "integer" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -18,3 +18,4 @@ Spec: ../spec.md
 - `git diff --stat server/` không có thay đổi.
 
 ## Comments
+- 2026-11-22: Done. Created `tools/golden_capture/scenario.schema.json`, `observable_state.schema.json`, `validator.py`, `README.md`, and 3 sample scenarios (`sample_1v1_basic.json`, `sample_1v1_skill.json`, `sample_1v1_buff.json`). Verified by `pytest -v tools/golden_capture/test_m0.py` (`14 passed`). `server/` untouched.

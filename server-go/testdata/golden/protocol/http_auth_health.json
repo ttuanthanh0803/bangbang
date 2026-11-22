@@ -1,0 +1,124 @@
+{
+  "health": {
+    "status": 200,
+    "set_cookie_present": false,
+    "cookie": null,
+    "body": {
+      "ok": true,
+      "service": "bangbang-private",
+      "storage": "sqlite",
+      "schema": 1,
+      "instance": "<INSTANCE>",
+      "combat_acceleration": {
+        "requested": "auto",
+        "active": "cpp",
+        "abi_version": 1,
+        "checkpoint": "cpp",
+        "scope": "map rectangle queries, native nine-cell walking, checkpoint graph construction",
+        "checkpoint_source_sha256": "7927eb355b5fd35b743c30f49a9848c9e681b8c6298ccbdd98f4377c0c717935",
+        "checkpoint_binary_sha256": "bc57c8492ae58427d24f28a3eeac50f87b4de55ed9c54d2c005ac9f15cc7861f",
+        "checkpoint_startup_self_test": "passed",
+        "source_sha256": "a43df47fb9867ca8e53a7d5e8f1a2f6eaa2a44df12bc5d8a12d4264386b9c87e",
+        "binary_sha256": "90bb3ff74b0186b8645de5d548654fa475bcbc2df748d017f795d6c25cf18179",
+        "platform": "linux-x86_64",
+        "startup_self_test": "passed"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "login_auto_register",
+      "adr_0008_divergence": true,
+      "note": "Python auto-registers unknown username on /api/login; Go splits POST /api/register.",
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": "<SESSION_COOKIE>",
+        "body": {
+          "success": true,
+          "username": "oracle_user_1",
+          "loginToken": "<LOGIN_TOKEN>"
+        }
+      }
+    },
+    {
+      "name": "login_wrong_password",
+      "adr_0008_divergence": false,
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": null,
+        "body": {
+          "success": false,
+          "message": "Sai tài khoản hoặc mật khẩu."
+        }
+      }
+    },
+    {
+      "name": "login_invalid_length",
+      "adr_0008_divergence": false,
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": null,
+        "body": {
+          "success": false,
+          "message": "Tài khoản 3–32 ký tự, mật khẩu ≥ 6."
+        }
+      }
+    },
+    {
+      "name": "login_test_account_1",
+      "adr_0008_divergence": true,
+      "note": "Python allows special local test account \"1\"; Go removes it per ADR-0008.",
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": "<SESSION_COOKIE>",
+        "body": {
+          "success": true,
+          "username": "1",
+          "loginToken": "<LOGIN_TOKEN>"
+        }
+      }
+    },
+    {
+      "name": "session_refresh_valid",
+      "adr_0008_divergence": false,
+      "response": {
+        "status": 200,
+        "set_cookie_present": false,
+        "cookie": null,
+        "body": {
+          "success": true,
+          "username": "oracle_user_1",
+          "loginToken": "<LOGIN_TOKEN>"
+        }
+      }
+    },
+    {
+      "name": "session_missing_cookie",
+      "adr_0008_divergence": false,
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": null,
+        "body": {
+          "success": false
+        }
+      }
+    },
+    {
+      "name": "logout",
+      "adr_0008_divergence": false,
+      "response": {
+        "status": 200,
+        "set_cookie_present": true,
+        "cookie": null,
+        "body": {
+          "success": true
+        }
+      }
+    }
+  ]
+}

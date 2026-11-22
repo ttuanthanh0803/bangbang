@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "name": "assassin_10000048",
+  "description": "M2 Assassin: stealth Q(1), Space(2) mark & recast, R(10) strike.",
+  "map_id": 101,
+  "start_ms": 1000000,
+  "end_ms": 2600,
+  "step_ms": 20,
+  "seed": 1005,
+  "bot_attacks": false,
+  "actors": [
+    { "object_id": 1, "tank_id": 10000048, "tank_level": 5, "tank_strength": 0, "camp": 1, "name": "Assassin", "position": [444, 612] },
+    { "object_id": 2, "tank_id": 10000019, "tank_level": 5, "tank_strength": 0, "camp": 2, "name": "Gundam", "position": [540, 612] }
+  ],
+  "inputs": [
+    { "at_ms": 1000040, "actor_id": 1, "kind": "skill", "slot": 1, "target_id": 1, "dest": [444, 612] },
+    { "at_ms": 1000240, "actor_id": 1, "kind": "basic", "start": [444, 612], "dest": [540, 612] },
+    { "at_ms": 1000600, "actor_id": 1, "kind": "skill", "slot": 2, "target_id": 2, "dest": [540, 612] },
+    { "at_ms": 1001200, "actor_id": 1, "kind": "skill", "slot": 10, "target_id": 2, "dest": [540, 612] }
+  ]
+}
