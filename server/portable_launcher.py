@@ -1,7 +1,8 @@
-"""Portable entry point. Run with the bundled interpreter; no global Python/pip."""
+"""Linux entry point for BangBang Offline."""
 from __future__ import annotations
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,6 @@ sys.path.insert(0, str(ROOT / 'server'))
 def available_port(start):
     for port in range(start, start + 30):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            if os.name == 'nt':
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
                 probe.bind(('127.0.0.1', port))
             except OSError:
@@ -49,22 +48,17 @@ def open_pages(url):
 
 @contextlib.contextmanager
 def project_lock(directory):
-    import msvcrt
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / 'server.lock', 'a+b') as handle:
-        if handle.tell() == 0:
-            handle.write(b'0'); handle.flush()
-        handle.seek(0)
         try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             yield False
             return
         try:
             yield True
         finally:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 def main():
     parser = argparse.ArgumentParser(description='BangBang portable')
@@ -76,10 +70,8 @@ def main():
     parser.add_argument('--admin-key', type=Path, default=ROOT / 'data/admin_buff.key')
     args = parser.parse_args()
     os.chdir(ROOT)
-    if os.name != 'nt' or sys.maxsize < 2**32:
-        raise RuntimeError('Gói portable này dành cho Windows 64-bit.')
-    if sys.version_info[:3] != (3, 13, 15):
-        raise RuntimeError('Hãy chạy Choi_Ngay.bat để dùng đúng Python đi kèm.')
+    if sys.version_info < (3, 11):
+        raise RuntimeError('Yêu cầu Python 3.11 trở lên.')
     database = args.database.resolve()
     if not database.is_file():
         raise RuntimeError('Thiếu database mẫu. Giải nén đầy đủ gói game; không tự tạo hoặc ghi đè save.')

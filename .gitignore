@@ -21,3 +21,8 @@ __pycache__/
 /protocol_*.json
 /data/*test*.sqlite3
 **/provenance/
+
+.agents/
+.venv/
+.ruff_cache/
+.pytest_cache/
