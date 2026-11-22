@@ -1,0 +1,32 @@
+{
+  "avatar": 2801001,
+  "currency": {
+    "gold": 1000,
+    "silver": 5000,
+    "voucher": 0
+  },
+  "decorate_id": 0,
+  "inventory_slots": 90,
+  "level": 1,
+  "selected_tank_id": 10000001,
+  "sex": 1,
+  "tanks": [
+    {
+      "level": 1,
+      "stth_level": 0,
+      "tank_id": 10000001
+    },
+    {
+      "level": 1,
+      "stth_level": 0,
+      "tank_id": 10000002
+    },
+    {
+      "level": 1,
+      "stth_level": 0,
+      "tank_id": 10000008
+    }
+  ],
+  "version": 1,
+  "vip_level": 0
+}

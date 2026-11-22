@@ -1,0 +1,96 @@
+package config_test
+
+import (
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/bangbang/server-go/internal/config"
+)
+
+func mapEnv(values map[string]string) func(string) string {
+	return func(k string) string { return values[k] }
+}
+
+func TestLoadDefaults(t *testing.T) {
+	cfg, err := config.Load(nil, nil)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if cfg.Bind != "127.0.0.1" || cfg.HTTPPort != 19083 {
+		t.Fatalf("unexpected addr defaults: %s:%d", cfg.Bind, cfg.HTTPPort)
+	}
+	if cfg.Addr() != "127.0.0.1:19083" {
+		t.Fatalf("Addr() = %q, want 127.0.0.1:19083", cfg.Addr())
+	}
+	if cfg.ShutdownTimeout != 10*time.Second {
+		t.Fatalf("ShutdownTimeout = %v, want 10s", cfg.ShutdownTimeout)
+	}
+}
+
+func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
+	env := mapEnv(map[string]string{
+		"BB_BIND":             "0.0.0.0",
+		"BB_HTTP_PORT":        "18080",
+		"BB_LOG_LEVEL":        "warning",
+		"BB_LAUNCH_ID":        "env-launch",
+		"BB_PPROF_ADDR":       "127.0.0.1:6060",
+		"BB_SHUTDOWN_TIMEOUT": "15s",
+		"BB_SKIP_GAMEDATA":    "true",
+	})
+	args := []string{"--port", "19999", "--launch-id", "flag-launch"}
+	cfg, err := config.Load(args, env)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if cfg.Bind != "0.0.0.0" {
+		t.Fatalf("Bind = %q, want 0.0.0.0", cfg.Bind)
+	}
+	if cfg.HTTPPort != 19999 {
+		t.Fatalf("HTTPPort = %d, want 19999", cfg.HTTPPort)
+	}
+	if cfg.LaunchID != "flag-launch" {
+		t.Fatalf("LaunchID = %q, want flag-launch", cfg.LaunchID)
+	}
+	if cfg.ShutdownTimeout != 15*time.Second {
+		t.Fatalf("ShutdownTimeout = %v, want 15s", cfg.ShutdownTimeout)
+	}
+	if !cfg.SkipGamedata {
+		t.Fatal("SkipGamedata = false, want true")
+	}
+	lvl, err := config.ParseLogLevel(cfg.LogLevel)
+	if err != nil || lvl != slog.LevelWarn {
+		t.Fatalf("ParseLogLevel(%q) = (%v, %v), want warn", cfg.LogLevel, lvl, err)
+	}
+}
+
+func TestLoadValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "port too high", args: []string{"--port", "70000"}},
+		{name: "bad log level", args: []string{"--log-level", "verbose"}},
+		{name: "non-positive shutdown timeout", args: []string{"--shutdown-timeout", "0s"}},
+		{name: "non-loopback pprof ipv4", args: []string{"--pprof-addr", "0.0.0.0:6060"}},
+		{name: "non-loopback pprof hostname", args: []string{"--pprof-addr", "example.com:6060"}},
+		{name: "bad env port", env: map[string]string{"BB_HTTP_PORT": "abc"}},
+		{name: "bad env duration", env: map[string]string{"BB_SHUTDOWN_TIMEOUT": "nope"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Load(tc.args, mapEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoopbackPprofAccepted(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:6060", "localhost:6060", "[::1]:6060"} {
+		if _, err := config.Load([]string{"--pprof-addr", addr}, nil); err != nil {
+			t.Fatalf("expected loopback pprof addr %q to be valid, got: %v", addr, err)
+		}
+	}
+}

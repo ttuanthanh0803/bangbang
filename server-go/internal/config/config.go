@@ -1,0 +1,221 @@
+// Package config loads and validates runtime server configuration from flags and env vars.
+package config
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds immutable process startup settings.
+type Config struct {
+	Bind              string
+	HTTPPort          int
+	LogLevel          string
+	LaunchID          string
+	DataDir           string
+	WWWDir            string
+	DatabaseURL       string
+	DBMaxConns        int32
+	DBMaxConnLifetime time.Duration
+	DBMaxConnIdleTime time.Duration
+	AdvertiseHost     string
+	SecureCookies     bool
+	EnableAdminBuff   bool
+	PprofAddr         string
+	ShutdownTimeout   time.Duration
+	SkipGamedata      bool
+}
+
+// Defaults returns the baseline server configuration matching Python launcher defaults.
+func Defaults() Config {
+	return Config{
+		Bind:              "127.0.0.1",
+		HTTPPort:          19083,
+		LogLevel:          "info",
+		DataDir:           "../data",
+		WWWDir:            "../www",
+		DBMaxConns:        25,
+		DBMaxConnLifetime: 30 * time.Minute,
+		DBMaxConnIdleTime: 5 * time.Minute,
+		AdvertiseHost:     "127.0.0.1",
+		ShutdownTimeout:   10 * time.Second,
+	}
+}
+
+// Addr returns the host:port listen address for the HTTP/WS server.
+func (c Config) Addr() string {
+	return net.JoinHostPort(c.Bind, strconv.Itoa(c.HTTPPort))
+}
+
+// Load parses configuration with precedence: CLI flags > environment variables > defaults.
+func Load(args []string, getenv func(string) string) (Config, error) {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	cfg := Defaults()
+	if err := applyEnv(&cfg, getenv); err != nil {
+		return Config{}, err
+	}
+
+	fs := flag.NewFlagSet("bangbang-server", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&cfg.Bind, "bind", cfg.Bind, "HTTP/WS bind host")
+	fs.IntVar(&cfg.HTTPPort, "port", cfg.HTTPPort, "HTTP/WS listen port")
+	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "log level (debug|info|warn|error)")
+	fs.StringVar(&cfg.LaunchID, "launch-id", cfg.LaunchID, "launcher instance identifier")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "path to data directory")
+	fs.StringVar(&cfg.WWWDir, "www-dir", cfg.WWWDir, "path to www directory")
+	fs.StringVar(&cfg.DatabaseURL, "database-url", cfg.DatabaseURL, "PostgreSQL connection URL")
+	var maxConns int
+	fs.IntVar(&maxConns, "db-max-conns", int(cfg.DBMaxConns), "PostgreSQL pool max connections")
+	fs.DurationVar(&cfg.DBMaxConnLifetime, "db-max-conn-lifetime", cfg.DBMaxConnLifetime, "PostgreSQL pool max connection lifetime")
+	fs.DurationVar(&cfg.DBMaxConnIdleTime, "db-max-conn-idle-time", cfg.DBMaxConnIdleTime, "PostgreSQL pool max connection idle time")
+	fs.StringVar(&cfg.AdvertiseHost, "advertise-host", cfg.AdvertiseHost, "Advertised host in S906 server list")
+	fs.BoolVar(&cfg.SecureCookies, "secure-cookies", cfg.SecureCookies, "Set Secure flag on auth cookies")
+	fs.BoolVar(&cfg.EnableAdminBuff, "enable-admin-buff", cfg.EnableAdminBuff, "Enable loopback-only /admin/buff endpoints")
+	fs.StringVar(&cfg.PprofAddr, "pprof-addr", cfg.PprofAddr, "loopback pprof listen address")
+	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown timeout")
+	fs.BoolVar(&cfg.SkipGamedata, "skip-gamedata", cfg.SkipGamedata, "skip loading gamedata on startup")
+
+	if err := fs.Parse(args); err != nil {
+		return Config{}, fmt.Errorf("parse flags: %w", err)
+	}
+	if maxConns <= 0 {
+		return Config{}, fmt.Errorf("db-max-conns must be positive, got %d", maxConns)
+	}
+	cfg.DBMaxConns = int32(maxConns)
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func applyEnv(cfg *Config, getenv func(string) string) error {
+	if v := strings.TrimSpace(getenv("BB_BIND")); v != "" {
+		cfg.Bind = v
+	}
+	if v := strings.TrimSpace(getenv("BB_HTTP_PORT")); v != "" {
+		p, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_HTTP_PORT %q: %w", v, err)
+		}
+		cfg.HTTPPort = p
+	}
+	if v := strings.TrimSpace(getenv("BB_LOG_LEVEL")); v != "" {
+		cfg.LogLevel = v
+	}
+	if v := strings.TrimSpace(getenv("BB_LAUNCH_ID")); v != "" {
+		cfg.LaunchID = v
+	}
+	if v := strings.TrimSpace(getenv("BB_DATA_DIR")); v != "" {
+		cfg.DataDir = v
+	}
+	if v := strings.TrimSpace(getenv("BB_WWW_DIR")); v != "" {
+		cfg.WWWDir = v
+	}
+	if v := strings.TrimSpace(getenv("BB_DATABASE_URL")); v != "" {
+		cfg.DatabaseURL = v
+	}
+	if v := strings.TrimSpace(getenv("BB_DB_MAX_CONNS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("invalid BB_DB_MAX_CONNS %q", v)
+		}
+		cfg.DBMaxConns = int32(n)
+	}
+	if v := strings.TrimSpace(getenv("BB_ADVERTISE_HOST")); v != "" {
+		cfg.AdvertiseHost = v
+	}
+	if v := strings.TrimSpace(getenv("BB_SECURE_COOKIES")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_SECURE_COOKIES %q: %w", v, err)
+		}
+		cfg.SecureCookies = b
+	}
+	if v := strings.TrimSpace(getenv("BB_ENABLE_ADMIN_BUFF")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_ENABLE_ADMIN_BUFF %q: %w", v, err)
+		}
+		cfg.EnableAdminBuff = b
+	}
+	if v := strings.TrimSpace(getenv("BB_PPROF_ADDR")); v != "" {
+		cfg.PprofAddr = v
+	}
+	if v := strings.TrimSpace(getenv("BB_SHUTDOWN_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_SHUTDOWN_TIMEOUT %q: %w", v, err)
+		}
+		cfg.ShutdownTimeout = d
+	}
+	if v := strings.TrimSpace(getenv("BB_SKIP_GAMEDATA")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_SKIP_GAMEDATA %q: %w", v, err)
+		}
+		cfg.SkipGamedata = b
+	}
+	return nil
+}
+
+// Validate ensures configuration values are safe and well-formed.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.Bind) == "" {
+		return errors.New("bind host must not be empty")
+	}
+	if c.HTTPPort < 0 || c.HTTPPort > 65535 {
+		return fmt.Errorf("port %d out of range [0, 65535]", c.HTTPPort)
+	}
+	if c.DBMaxConns <= 0 {
+		return fmt.Errorf("db-max-conns must be positive, got %d", c.DBMaxConns)
+	}
+	if _, err := ParseLogLevel(c.LogLevel); err != nil {
+		return err
+	}
+	if c.ShutdownTimeout <= 0 {
+		return fmt.Errorf("shutdown-timeout must be positive, got %s", c.ShutdownTimeout)
+	}
+	if c.PprofAddr != "" {
+		host, _, err := net.SplitHostPort(c.PprofAddr)
+		if err != nil {
+			return fmt.Errorf("invalid pprof-addr %q: %w", c.PprofAddr, err)
+		}
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("pprof-addr %q must bind to loopback (127.0.0.1, localhost, or ::1)", c.PprofAddr)
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ParseLogLevel converts a textual log level into a slog.Level.
+func ParseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("unsupported log-level %q", raw)
+	}
+}

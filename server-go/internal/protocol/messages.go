@@ -1,0 +1,102 @@
+// Package protocol implements Sixcube binary framing, codecs, and packet builders.
+package protocol
+
+// Connection role identifiers for /html5/ws?role=...
+const (
+	RoleAUTH = "AUTH"
+	RoleGATE = "GATE"
+	RoleCHAT = "CHAT"
+)
+
+// Client-to-server Sixcube message IDs used in M1/M3/M4/M8 transport.
+const (
+	MsgCLogin             uint16 = 51
+	MsgCVersionCheck      uint16 = 52
+	MsgCBind              uint16 = 54
+	MsgCEnterWorld        uint16 = 56
+	MsgCChatHeartbeat     uint16 = 60
+	MsgCPing              uint16 = 61
+	MsgCClientReady       uint16 = 72
+	MsgCSaveSettingFlags  uint16 = 79
+	MsgCSaveCharOptions   uint16 = 88
+	MsgCFinalSync         uint16 = 165
+	MsgCHallDisplay       uint16 = 607
+	MsgCHallListLegacy    uint16 = 610
+)
+
+// Server-to-client Sixcube message IDs used in lobby and session transport.
+const (
+	MsgSAuthOK           uint16 = 901
+	MsgSAuthError        uint16 = 902
+	MsgSVersionOK        uint16 = 903
+	MsgSServerList       uint16 = 906
+	MsgSPingReply        uint16 = 1003
+	MsgSEnterToken       uint16 = 1005
+	MsgSCharPickApproved uint16 = 1008
+	MsgSCharacterData    uint16 = 1016
+	MsgSAvatarUpdate     uint16 = 1023
+	MsgSSettingFlags     uint16 = 1036
+	MsgSCharOptions      uint16 = 1047
+	MsgSInventoryList    uint16 = 1100
+	MsgSGarageList       uint16 = 1150
+	MsgSLegacyProgress   uint16 = 1303
+	MsgSTip              uint16 = 1501
+	MsgSHallDisplayList  uint16 = 1724
+	MsgSChatConnected    uint16 = 3500
+)
+
+var m8Messages = map[uint16]struct{}{
+	60000: {}, 60002: {}, 60004: {}, 60006: {}, 60008: {},
+	350: {}, 556: {}, 557: {},
+	68: {}, 69: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 88: {},
+	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 166: {},
+	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 250: {}, 304: {}, 558: {},
+	320: {}, 321: {}, 322: {},
+	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {},
+	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},
+	660: {}, 662: {}, 663: {}, 665: {}, 666: {}, 668: {}, 669: {}, 670: {}, 672: {},
+	778: {},
+}
+
+var roleBaseAllowed = map[string]map[uint16]struct{}{
+	RoleAUTH: {
+		51: {},
+		52: {},
+	},
+	RoleGATE: {
+		52: {}, 54: {}, 56: {}, 61: {}, 72: {}, 165: {},
+		215: {}, 501: {}, 503: {}, 509: {}, 510: {}, 512: {}, 514: {}, 552: {},
+		600: {}, 601: {}, 602: {}, 605: {}, 607: {}, 610: {}, 611: {}, 613: {}, 614: {},
+	},
+	RoleCHAT: {
+		54: {},
+		60: {},
+	},
+}
+
+// IsValidRole reports whether role is one of AUTH, GATE, or CHAT.
+func IsValidRole(role string) bool {
+	_, ok := roleBaseAllowed[role]
+	return ok
+}
+
+// IsM8Message reports whether msgID is an allowed outside-battle M8 message ID.
+func IsM8Message(msgID uint16) bool {
+	_, ok := m8Messages[msgID]
+	return ok
+}
+
+// IsAllowedMessage reports whether msgID is allowed on the given connection role.
+func IsAllowedMessage(role string, msgID uint16) bool {
+	allowed, ok := roleBaseAllowed[role]
+	if !ok {
+		return false
+	}
+	if _, ok := allowed[msgID]; ok {
+		return true
+	}
+	if role == RoleGATE {
+		return IsM8Message(msgID)
+	}
+	return false
+}

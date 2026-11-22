@@ -1,6 +1,6 @@
 # 05: M0 — Go pycompat
 
-Status: ready-for-human
+Status: done
 Spec: ../spec.md
 
 ## Mục tiêu
@@ -19,3 +19,4 @@ Thư viện `internal/pycompat` tái tạo ngữ nghĩa số học/cấu trúc d
 
 ## Comments
 - Cần cài Go 1.24+ (và Docker nếu ticket dùng Postgres) trước khi giao cho agent; hiện chưa có `go` trong môi trường.
+- 2026-11-22: Done (`go1.27.4` installed). Implemented `server-go/internal/pycompat/{math.go,decimal.go,ordered_map.go,pycompat_test.go}` with `github.com/cockroachdb/apd/v3` (`v3.2.3`, `prec=60`, `ROUND_HALF_UP`/`ROUND_CEILING`, per-Arena `DecimalContext`) and Python vector generator `tools/golden_capture/gen_pycompat_vectors.py` -> `server-go/testdata/golden/pycompat_vectors.json`. Verified `cd server-go && make check` (`go vet`, `go test -race`, `golangci-lint`: 0 issues) and benchmarks (`Round`: `2.55 ns/op, 0 allocs`; `FloorDivMod`: `0.28 ns/op, 0 allocs`; `DecimalDamageChain`: `2601 ns/op`).

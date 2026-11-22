@@ -1,6 +1,6 @@
 # 06: M1 — Skeleton Go, config, bootstrap
 
-Status: ready-for-human
+Status: done
 Spec: ../spec.md
 
 ## Mục tiêu
@@ -17,3 +17,4 @@ Khung chạy được của server Go.
 
 ## Comments
 - Cần cài Go 1.24+ (và Docker nếu ticket dùng Postgres) trước khi giao cho agent; hiện chưa có `go` trong môi trường.
+- 2026-11-22: Đã cài Go `go1.27.4` và hoàn tất skeleton `server-go/` (`cmd/bangbang-server`, `internal/{config,clock,bootstrap}`, `Makefile`, `.golangci.yml`). `make build && make check` (`go vet`, `go test -race`, `golangci-lint` 0 issues) và smoke test `./bangbang-server` (`/health` + `SIGTERM` exit 0) đều pass.

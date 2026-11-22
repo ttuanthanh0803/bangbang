@@ -1,0 +1,470 @@
+package lobby
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
+	"github.com/bangbang/server-go/internal/session"
+	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
+	"github.com/bangbang/server-go/internal/transport/wsbridge"
+)
+
+// Service handles AUTH, GATE, and CHAT lobby protocol messages and provides
+// SessionLookup for wsbridge.NativeGuard.
+type Service struct {
+	pool          *pgxpool.Pool
+	catalog       *gamedata.Catalog
+	authSvc       *auth.Service
+	cache         *session.Cache
+	registry      *session.OnlineRegistry
+	clk           clock.Clock
+	logger        *slog.Logger
+	advertiseHost string
+	advertisePort uint16
+	cleanupReg    func(cs *session.ClientSession, fn func())
+	connMu        sync.Mutex
+	connTokens    map[*session.ClientSession]uint32
+}
+
+// NewService constructs a lobby Service.
+func NewService(
+	pool *pgxpool.Pool,
+	catalog *gamedata.Catalog,
+	authSvc *auth.Service,
+	cache *session.Cache,
+	registry *session.OnlineRegistry,
+	clk clock.Clock,
+	logger *slog.Logger,
+	advertiseHost string,
+	advertisePort uint16,
+) *Service {
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if advertiseHost == "" {
+		advertiseHost = "127.0.0.1"
+	}
+	if advertisePort == 0 {
+		advertisePort = 19083
+	}
+	return &Service{
+		pool:          pool,
+		catalog:       catalog,
+		authSvc:       authSvc,
+		cache:         cache,
+		registry:      registry,
+		clk:           clk,
+		logger:        logger,
+		advertiseHost: advertiseHost,
+		advertisePort: advertisePort,
+		connTokens:    make(map[*session.ClientSession]uint32),
+	}
+}
+
+// SetSessionCleanupRegistrar injects wsbridge.Handler.RegisterCleanup without circular imports.
+func (s *Service) SetSessionCleanupRegistrar(fn func(cs *session.ClientSession, cb func())) {
+	s.cleanupReg = fn
+}
+
+// TokenOwner implements wsbridge.SessionLookup.
+func (s *Service) TokenOwner(ctx context.Context, token string) (string, error) {
+	if s.authSvc == nil {
+		return "", nil
+	}
+	entry, ok, err := s.authSvc.ResolveToken(ctx, token)
+	if err != nil || !ok {
+		return "", err
+	}
+	return entry.Username, nil
+}
+
+// ProfileOwner implements wsbridge.SessionLookup.
+func (s *Service) ProfileOwner(ctx context.Context, profileID int64) (string, error) {
+	q := sqlcdb.New(s.pool)
+	p, err := q.GetProfileByID(ctx, profileID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	return p.Username, nil
+}
+
+// HandleFrame dispatches one validated Sixcube frame for AUTH, GATE, or CHAT.
+func (s *Service) HandleFrame(
+	ctx context.Context,
+	cs *session.ClientSession,
+	role string,
+	username string,
+	boundProfile int64,
+	bound bool,
+	f protocol.Frame,
+) error {
+	switch role {
+	case protocol.RoleAUTH:
+		return s.handleAUTH(ctx, cs, username, f)
+	case protocol.RoleGATE:
+		return s.handleGATE(ctx, cs, username, boundProfile, bound, f)
+	case protocol.RoleCHAT:
+		return s.handleCHAT(ctx, cs, username, boundProfile, bound, f)
+	default:
+		return &wsbridge.GuardError{Code: websocket.StatusPolicyViolation, Message: "Unsupported role"}
+	}
+}
+
+func (s *Service) handleAUTH(ctx context.Context, cs *session.ClientSession, _ string, f protocol.Frame) error {
+	switch f.MsgID {
+	case protocol.MsgCVersionCheck:
+		return cs.Send(protocol.EncodeVersionOK())
+	case protocol.MsgCLogin:
+		r := protocol.NewReader(f.Payload)
+		if _, err := r.ReadU8(); err != nil {
+			return cs.Send(protocol.EncodeAuthError(1, "Yêu cầu đăng nhập không hợp lệ."))
+		}
+		vals := make([]string, 8)
+		for i := 0; i < 8; i++ {
+			v, err := r.ReadPString()
+			if err != nil {
+				return cs.Send(protocol.EncodeAuthError(1, "Yêu cầu đăng nhập không hợp lệ."))
+			}
+			vals[i] = v
+		}
+		reqUser, reqToken := vals[0], vals[1]
+
+		entry, ok, err := s.authSvc.ResolveToken(ctx, reqToken)
+		if err != nil || !ok || entry.Username != reqUser {
+			return cs.Send(protocol.EncodeAuthError(1, "Phiên đăng nhập hết hạn. Hãy đăng nhập lại trên web."))
+		}
+
+		profile, err := EnsureProfile(ctx, s.pool, s.catalog, s.clk, reqUser)
+		if err != nil {
+			return fmt.Errorf("ensure starter profile: %w", err)
+		}
+
+		now := s.clk.Now()
+		expires := now.Add(time.Hour)
+		gameToken, err := s.cache.MintGameToken(profile.ProfileID, reqUser, entry.LinkedCookieOrSelf(), expires, now)
+		if err != nil {
+			return fmt.Errorf("mint game token: %w", err)
+		}
+
+		if err := cs.Send(protocol.EncodeVersionOK()); err != nil {
+			return err
+		}
+		if err := cs.Send(protocol.EncodeAuthOK(gameToken, uint32(expires.Unix()), 1, uint32(profile.ProfileID))); err != nil {
+			return err
+		}
+		return cs.Send(protocol.EncodeServerList(s.advertiseHost, s.advertisePort, uint32(now.Unix())))
+	default:
+		return nil
+	}
+}
+
+func (s *Service) handleGATE(
+	ctx context.Context,
+	cs *session.ClientSession,
+	username string,
+	boundProfile int64,
+	bound bool,
+	f protocol.Frame,
+) error {
+	switch f.MsgID {
+	case protocol.MsgCVersionCheck:
+		return cs.Send(protocol.EncodeVersionOK())
+	case protocol.MsgCPing:
+		return cs.Send(protocol.EncodeTick(uint64(s.clk.Now().UnixMilli())))
+	case protocol.MsgCBind:
+		r := protocol.NewReader(f.Payload)
+		gameToken, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		ident32, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		profileID := int64(ident32)
+		gt, ok := s.cache.GetGameToken(gameToken, s.clk.Now())
+		if !ok || gt.ProfileID != profileID || gt.Username != username {
+			return &wsbridge.GuardError{
+				Code:    websocket.StatusPolicyViolation,
+				Message: "Phiên game không hợp lệ. Hãy đăng nhập lại.",
+			}
+		}
+		release, acquired := s.registry.Acquire(profileID)
+		if !acquired {
+			return &wsbridge.GuardError{
+				Code:    websocket.StatusPolicyViolation,
+				Message: "Nhân vật đang mở ở phiên khác. Hãy đóng phiên cũ trước.",
+			}
+		}
+		s.setConnToken(cs, gameToken)
+		releaseWrap := func() {
+			s.clearConnToken(cs)
+			release()
+		}
+		if s.cleanupReg != nil {
+			s.cleanupReg(cs, releaseWrap)
+		} else {
+			go func() {
+				<-cs.Context().Done()
+				releaseWrap()
+			}()
+		}
+
+		q := sqlcdb.New(s.pool)
+		profile, err := q.GetProfileByID(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		return cs.Send(protocol.EncodeCharPickApproved(profile.CharUuid))
+
+	case protocol.MsgCEnterWorld:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		snap, err := s.loadSnapshot(ctx, boundProfile)
+		if err != nil {
+			return err
+		}
+		snap.GameToken = s.getConnToken(cs)
+		if err := validateEnterWorld(f.Payload, snap.Profile); err != nil {
+			return &wsbridge.GuardError{Code: websocket.StatusPolicyViolation, Message: err.Error()}
+		}
+		batch, err := BuildC56Batch(s.catalog, snap)
+		if err != nil {
+			return err
+		}
+		return cs.Send(batch)
+
+	case protocol.MsgCClientReady:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		snap, err := s.loadSnapshot(ctx, boundProfile)
+		if err != nil {
+			return err
+		}
+		batch, err := BuildC72Batch(s.catalog, snap)
+		if err != nil {
+			return err
+		}
+		return cs.Send(batch)
+
+	case protocol.MsgCFinalSync:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		snap, err := s.loadSnapshot(ctx, boundProfile)
+		if err != nil {
+			return err
+		}
+		batch, err := BuildC165Batch(s.catalog, snap)
+		if err != nil {
+			return err
+		}
+		return cs.Send(batch)
+
+	case protocol.MsgCSaveSettingFlags:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		r := protocol.NewReader(f.Payload)
+		flags, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		q := sqlcdb.New(s.pool)
+		if err := q.UpsertProfileSetting(ctx, sqlcdb.UpsertProfileSettingParams{
+			ProfileID:  boundProfile,
+			SettingKey: int32(protocol.MsgCSaveSettingFlags),
+			Value:      strconv.FormatUint(uint64(flags), 10),
+		}); err != nil {
+			return err
+		}
+		w := protocol.NewWriter(4)
+		w.WriteU32(flags)
+		return cs.Send(protocol.EncodeFrame(protocol.MsgSSettingFlags, w.Bytes()))
+
+	case protocol.MsgCSaveCharOptions:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		r := protocol.NewReader(f.Payload)
+		rawJSON, err := r.ReadString(16384, false)
+		if err != nil {
+			return err
+		}
+		var opts map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(rawJSON), &opts); err != nil || opts == nil {
+			return errors.New("character options must be JSON object")
+		}
+		encoded, err := json.Marshal(rawJSON)
+		if err != nil {
+			return err
+		}
+		q := sqlcdb.New(s.pool)
+		if err := q.UpsertProfileSetting(ctx, sqlcdb.UpsertProfileSettingParams{
+			ProfileID:  boundProfile,
+			SettingKey: int32(protocol.MsgCSaveCharOptions),
+			Value:      string(encoded),
+		}); err != nil {
+			return err
+		}
+		w := protocol.NewWriter(2 + len(rawJSON))
+		w.WritePString(rawJSON)
+		return cs.Send(protocol.EncodeFrame(protocol.MsgSCharOptions, w.Bytes()))
+
+	case protocol.MsgCHallDisplay, protocol.MsgCHallListLegacy:
+		return cs.Send(protocol.EncodeHallDisplayList(nil, nil, 0, 1))
+
+	default:
+		return nil
+	}
+}
+
+func (s *Service) handleCHAT(
+	_ context.Context,
+	cs *session.ClientSession,
+	username string,
+	boundProfile int64,
+	_ bool,
+	f protocol.Frame,
+) error {
+	switch f.MsgID {
+	case protocol.MsgCBind:
+		r := protocol.NewReader(f.Payload)
+		gameToken, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		ident32, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		gt, ok := s.cache.GetGameToken(gameToken, s.clk.Now())
+		if !ok || gt.ProfileID != int64(ident32) || gt.Username != username {
+			return &wsbridge.GuardError{
+				Code:    websocket.StatusPolicyViolation,
+				Message: "Phiên game không hợp lệ. Hãy đăng nhập lại.",
+			}
+		}
+		return cs.Send(protocol.EncodeChatConnected())
+	case protocol.MsgCChatHeartbeat:
+		_ = boundProfile
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (s *Service) setConnToken(cs *session.ClientSession, tok uint32) {
+	s.connMu.Lock()
+	s.connTokens[cs] = tok
+	s.connMu.Unlock()
+}
+
+func (s *Service) getConnToken(cs *session.ClientSession) uint32 {
+	s.connMu.Lock()
+	tok := s.connTokens[cs]
+	s.connMu.Unlock()
+	return tok
+}
+
+func (s *Service) clearConnToken(cs *session.ClientSession) {
+	s.connMu.Lock()
+	delete(s.connTokens, cs)
+	s.connMu.Unlock()
+}
+
+func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnapshot, error) {
+	q := sqlcdb.New(s.pool)
+	profile, err := q.GetProfileByID(ctx, profileID)
+	if err != nil {
+		return LobbySnapshot{}, err
+	}
+	tanks, err := q.ListGarageTanksByProfile(ctx, profileID)
+	if err != nil {
+		return LobbySnapshot{}, err
+	}
+	rawItems, err := q.ListInventoryItemsByProfile(ctx, profileID)
+	if err != nil {
+		return LobbySnapshot{}, err
+	}
+	items := make(map[uint32][]protocol.InventoryItem)
+	for _, it := range rawItems {
+		cont := uint32(it.Container)
+		items[cont] = append(items[cont], protocol.InventoryItem{
+			UUID:       it.Uuid,
+			TemplateID: uint32(it.TemplateID),
+			LifeTime:   uint32(it.LifeTime),
+			ExtFlag:    uint32(it.ExtFlag),
+			Count:      it.Count,
+			Level:      uint8(it.Level),
+			UpLevel:    uint8(it.UpLevel),
+			Exp:        it.Exp,
+			Rank:       uint8(it.Rank),
+			UpCost:     it.UpCost,
+			RankCost:   it.RankCost,
+			CreateTime: uint32(it.CreateTime),
+			SlotNo:     it.SlotNo,
+		})
+	}
+	rawSettings, err := q.ListProfileSettingsByProfile(ctx, profileID)
+	if err != nil {
+		return LobbySnapshot{}, err
+	}
+	settings := make(map[int32]string, len(rawSettings))
+	for _, st := range rawSettings {
+		settings[st.SettingKey] = st.Value
+	}
+	return LobbySnapshot{
+		Profile:  profile,
+		Tanks:    tanks,
+		Items:    items,
+		Settings: settings,
+	}, nil
+}
+
+func validateEnterWorld(payload []byte, profile sqlcdb.Profile) error {
+	r := protocol.NewReader(payload)
+	charUUID, err := r.ReadPString()
+	if err != nil {
+		return err
+	}
+	if _, err := r.ReadPString(); err != nil {
+		return err
+	}
+	acctID, err := r.ReadU32()
+	if err != nil {
+		return err
+	}
+	if _, err := r.ReadPString(); err != nil { // enterKey
+		return err
+	}
+	if _, err := r.ReadI16(); err != nil { // isFirstLogin
+		return err
+	}
+	if charUUID != profile.CharUuid || (acctID != 0 && int64(acctID) != profile.ProfileID) {
+		return errors.New("nhân vật không thuộc phiên đăng nhập")
+	}
+	return nil
+}
