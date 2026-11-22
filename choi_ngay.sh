@@ -13,4 +13,4 @@ else
   exit 1
 fi
 
-exec "$PYTHON" -B -X utf8 "$ROOT/server/portable_launcher.py" "$@"
+exec "$PYTHON" -B -X utf8 -m server.launcher "$@"

@@ -33,5 +33,5 @@ indent-style = "space"
 line-ending = "lf"
 
 [tool.pytest.ini_options]
-pythonpath = ["server"]
+pythonpath = ["."]
 testpaths = ["tests"]
