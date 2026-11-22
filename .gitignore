@@ -13,7 +13,6 @@ __pycache__/
 .work/
 .dist/
 # Development material is not part of this player distribution.
-/docs/
 /tests/
 /tools/
 /flash/
