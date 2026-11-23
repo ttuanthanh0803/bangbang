@@ -1,6 +1,6 @@
 # 14c: M4 — Guilds (Realtime + HTTP), Offline Mail & Mail Rewards
 
-Status: ready-for-agent
+Status: done
 Blocked by: 14a
 Parent: 14
 Spec: ../spec.md

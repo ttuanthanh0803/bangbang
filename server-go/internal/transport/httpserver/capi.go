@@ -49,6 +49,11 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 		return true
 	}
 
+	if isGuildHTTPRoute(name) {
+		handleGuildHTTP(w, r, pool, catalog, clk, name, qs)
+		return true
+	}
+
 	gt := qs.Get("gt")
 	if !strings.HasPrefix(path, "/capi") && !strings.HasSuffix(name, ".php") {
 		return false

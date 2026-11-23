@@ -44,23 +44,55 @@ const (
 	MsgCShopV1Request uint16 = 60008
 
 	// Progression client-to-server IDs (14b).
-	MsgCExchangeCrystal   uint16 = 155
-	MsgCBoosterFeed       uint16 = 156
-	MsgCBoosterStrengthen uint16 = 157
-	MsgCBoosterRankUp     uint16 = 158
-	MsgCBoosterTransfer   uint16 = 159
-	MsgCBoosterEquip      uint16 = 166
-	MsgCTankUpgrade       uint16 = 203
-	MsgCTankStrengthen    uint16 = 204
-	MsgCTankSkin          uint16 = 207
-	MsgCTankHalo          uint16 = 210
-	MsgCCrystalList       uint16 = 423
-	MsgCCrystalSaveBoard  uint16 = 424
+	MsgCExchangeCrystal    uint16 = 155
+	MsgCBoosterFeed        uint16 = 156
+	MsgCBoosterStrengthen  uint16 = 157
+	MsgCBoosterRankUp      uint16 = 158
+	MsgCBoosterTransfer    uint16 = 159
+	MsgCBoosterEquip       uint16 = 166
+	MsgCTankUpgrade        uint16 = 203
+	MsgCTankStrengthen     uint16 = 204
+	MsgCTankSkin           uint16 = 207
+	MsgCTankHalo           uint16 = 210
+	MsgCCrystalList        uint16 = 423
+	MsgCCrystalSaveBoard   uint16 = 424
 	MsgCCrystalRenameBoard uint16 = 425
-	MsgCCrystalSell       uint16 = 426
-	MsgCCrystalEquipBoard uint16 = 427
-	MsgCCrystalCraft      uint16 = 430
-	MsgCCrystalQueryLimit uint16 = 560
+	MsgCCrystalSell        uint16 = 426
+	MsgCCrystalEquipBoard  uint16 = 427
+	MsgCCrystalCraft       uint16 = 430
+	MsgCCrystalQueryLimit  uint16 = 560
+
+	// Social: Guild & Offline Mail client-to-server IDs (14c).
+	MsgCGuildCreateTeam       uint16 = 68
+	MsgCGuildCreate           uint16 = 69
+	MsgCGuildRenameTeam       uint16 = 76
+	MsgCGuildRename           uint16 = 77
+	MsgCGuildSkillLearn       uint16 = 320
+	MsgCGuildSkillUnlockSlot  uint16 = 321
+	MsgCGuildSkillEquipSlot   uint16 = 322
+	MsgCGuildJoinByInvite     uint16 = 651
+	MsgCGuildLeave            uint16 = 652
+	MsgCGuildKick             uint16 = 653
+	MsgCGuildSetPost          uint16 = 654
+	MsgCGuildSetConfig        uint16 = 655
+	MsgCGuildApply            uint16 = 656
+	MsgCGuildQueryApply       uint16 = 657
+	MsgCGuildAcceptApply      uint16 = 658
+	MsgCGuildRejectApply      uint16 = 659
+	MsgCGuildUpgrade          uint16 = 660
+	MsgCGuildSetChannel       uint16 = 661
+	MsgCGuildSetNotice        uint16 = 662
+	MsgCGuildSetRecruit       uint16 = 663
+	MsgCGuildViewTeam         uint16 = 664
+	MsgCGuildDisbandTeam      uint16 = 665
+	MsgCGuildQuerySnapshot    uint16 = 666
+	MsgCGuildView             uint16 = 667
+	MsgCGuildMoveMember       uint16 = 668
+	MsgCGuildInviteTeam       uint16 = 669
+	MsgCGuildAcceptTeamInvite uint16 = 670
+	MsgCGuildResearchSkill    uint16 = 672
+	MsgCGuildInvite           uint16 = 778
+	MsgCMailV1Request         uint16 = 60000
 
 	// Battle client-to-server message IDs.
 	MsgCBattleMove   uint16 = 501
@@ -94,29 +126,42 @@ const (
 	MsgSTankUpdate       uint16 = 1151
 	MsgSTankUpgradeFail  uint16 = 1153
 	MsgSTankHaloResult   uint16 = 1160
-	MsgSLegacyProgress   uint16 = 1303
+	MsgSLegacyProgress      uint16 = 1303
+	MsgSMailUnreadCount     uint16 = 1230
+	MsgSGuildSkillSlots     uint16 = 1350
+	MsgSGuildSkillLearned   uint16 = 1351
 	MsgSCrystalBoardDetails uint16 = 1454
 	MsgSCrystalBoardNames   uint16 = 1455
 	MsgSCrystalSaveResult   uint16 = 1456
 	MsgSCrystalRenameResult uint16 = 1457
 	MsgSCrystalSellResult   uint16 = 1459
 	MsgSTip                 uint16 = 1501
+	MsgSGuildBuddyList      uint16 = 1508
 	MsgSCrystalExtraLimit   uint16 = 1524
-	MsgSReturnLobby      uint16 = 1017
-	MsgSEnterRoomOK      uint16 = 1700
-	MsgSRoomOp           uint16 = 1701
-	MsgSRoomMap          uint16 = 1704
-	MsgSStartGame        uint16 = 1705
-	MsgSLeaveBattle      uint16 = 1707
-	MsgSLoadedRate       uint16 = 1709
-	MsgSRoomCharChange   uint16 = 1711
-	MsgSPrebattlePair    uint16 = 1721
-	MsgSHallDisplayList  uint16 = 1724
-	MsgSPrebattleSelected uint16 = 1727
-	MsgSPrebattleLocked  uint16 = 1728
-	MsgSChatConnected    uint16 = 3500
-	MsgSRoomsV1Reply     uint16 = 60007
-	MsgSShopV1Reply      uint16 = 60009
+	MsgSReturnLobby         uint16 = 1017
+	MsgSEnterRoomOK         uint16 = 1700
+	MsgSRoomOp              uint16 = 1701
+	MsgSRoomMap             uint16 = 1704
+	MsgSStartGame           uint16 = 1705
+	MsgSLeaveBattle         uint16 = 1707
+	MsgSLoadedRate          uint16 = 1709
+	MsgSRoomCharChange      uint16 = 1711
+	MsgSPrebattlePair       uint16 = 1721
+	MsgSHallDisplayList     uint16 = 1724
+	MsgSPrebattleSelected   uint16 = 1727
+	MsgSPrebattleLocked     uint16 = 1728
+	MsgSGuildInfo           uint16 = 1800
+	MsgSGuildMemberLeft     uint16 = 1801
+	MsgSGuildMemberKicked   uint16 = 1802
+	MsgSGuildInviteNotify   uint16 = 1804
+	MsgSGuildApplyList      uint16 = 1816
+	MsgSGuildTeamInviteNotify uint16 = 1830
+	MsgSGuildTeamMembers    uint16 = 1831
+	MsgSGuildResearchList   uint16 = 1832
+	MsgSChatConnected       uint16 = 3500
+	MsgSMailV1Reply         uint16 = 60001
+	MsgSRoomsV1Reply        uint16 = 60007
+	MsgSShopV1Reply         uint16 = 60009
 
 	// Battle server-to-client message IDs.
 	MsgSBattleSelfData    uint16 = 1550
@@ -153,7 +198,7 @@ var m8Messages = map[uint16]struct{}{
 	320: {}, 321: {}, 322: {},
 	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {}, 560: {},
 	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},
-	660: {}, 662: {}, 663: {}, 665: {}, 666: {}, 668: {}, 669: {}, 670: {}, 672: {},
+	660: {}, 661: {}, 662: {}, 663: {}, 664: {}, 665: {}, 666: {}, 667: {}, 668: {}, 669: {}, 670: {}, 672: {},
 	778: {},
 }
 

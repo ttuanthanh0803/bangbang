@@ -1,6 +1,6 @@
 # 14: M4 — Kinh tế, xã hội, admin (epic)
 
-Status: ready-for-agent
+Status: done
 Blocked by: 11
 Spec: ../spec.md
 

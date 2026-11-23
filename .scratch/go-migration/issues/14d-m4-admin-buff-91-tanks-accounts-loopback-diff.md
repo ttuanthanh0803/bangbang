@@ -1,6 +1,6 @@
 # 14d: M4 — Admin Buff (91 Tanks), Account Lifecycle (Loopback + Key File) & Full M4 Diff Suite
 
-Status: ready-for-agent
+Status: done
 Blocked by: 14b, 14c
 Parent: 14
 Spec: ../spec.md

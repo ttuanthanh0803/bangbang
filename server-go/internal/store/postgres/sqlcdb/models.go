@@ -58,6 +58,68 @@ type GarageTank struct {
 	BattleGains     int32  `json:"battle_gains"`
 }
 
+type Guild struct {
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Level           int32  `json:"level"`
+	Coin            int64  `json:"coin"`
+	LeaderProfileID int64  `json:"leader_profile_id"`
+	ViceProfileID   int64  `json:"vice_profile_id"`
+	CreatedAtSec    int64  `json:"created_at_sec"`
+	Settings        int32  `json:"settings"`
+	MinLevel        int32  `json:"min_level"`
+	MinLadder       int32  `json:"min_ladder"`
+	Notice          string `json:"notice"`
+	Recruit         string `json:"recruit"`
+	Channel         string `json:"channel"`
+	ResearchJson    []byte `json:"research_json"`
+}
+
+type GuildAccount struct {
+	ProfileID      int64  `json:"profile_id"`
+	LearnedJson    []byte `json:"learned_json"`
+	SlotsJson      []byte `json:"slots_json"`
+	Flags          int32  `json:"flags"`
+	JoinedDay      string `json:"joined_day"`
+	DonationDay    string `json:"donation_day"`
+	SilverDonation int64  `json:"silver_donation"`
+	CashDonation   int64  `json:"cash_donation"`
+	LastSeenSec    int64  `json:"last_seen_sec"`
+}
+
+type GuildMember struct {
+	ProfileID        int64 `json:"profile_id"`
+	GuildID          int64 `json:"guild_id"`
+	TeamID           int64 `json:"team_id"`
+	JoinedAtSec      int64 `json:"joined_at_sec"`
+	TransferredAtSec int64 `json:"transferred_at_sec"`
+	Merit            int64 `json:"merit"`
+	AllMerit         int64 `json:"all_merit"`
+}
+
+type GuildRequest struct {
+	GuildID          int64     `json:"guild_id"`
+	ProfileID        int64     `json:"profile_id"`
+	TeamID           int64     `json:"team_id"`
+	Kind             string    `json:"kind"`
+	Inviter          string    `json:"inviter"`
+	StarterProfileID int64     `json:"starter_profile_id"`
+	ExpiresAtSec     int64     `json:"expires_at_sec"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+type GuildTeam struct {
+	ID              int64  `json:"id"`
+	GuildID         int64  `json:"guild_id"`
+	Name            string `json:"name"`
+	LeaderProfileID int64  `json:"leader_profile_id"`
+	CreatedAtSec    int64  `json:"created_at_sec"`
+	Level           int32  `json:"level"`
+	Coin            int64  `json:"coin"`
+	Glory           int64  `json:"glory"`
+	Merit           int64  `json:"merit"`
+}
+
 type InventoryItem struct {
 	ProfileID  int64  `json:"profile_id"`
 	Container  int32  `json:"container"`
@@ -85,6 +147,30 @@ type Ledger struct {
 	Reason       string    `json:"reason"`
 	RefID        string    `json:"ref_id"`
 	CreatedAt    time.Time `json:"created_at"`
+}
+
+type Mail struct {
+	ID               string      `json:"id"`
+	ProfileID        int64       `json:"profile_id"`
+	RecipientJson    []byte      `json:"recipient_json"`
+	Subject          string      `json:"subject"`
+	Body             string      `json:"body"`
+	RewardsJson      []byte      `json:"rewards_json"`
+	CreatedAtSec     int64       `json:"created_at_sec"`
+	ReadAtSec        pgtype.Int8 `json:"read_at_sec"`
+	ClaimedAtSec     pgtype.Int8 `json:"claimed_at_sec"`
+	ClaimReceiptJson []byte      `json:"claim_receipt_json"`
+}
+
+type MailSendReceipt struct {
+	RequestID     string      `json:"request_id"`
+	PayloadHash   string      `json:"payload_hash"`
+	MailID        string      `json:"mail_id"`
+	ProfileID     int64       `json:"profile_id"`
+	RecipientJson []byte      `json:"recipient_json"`
+	CreatedAtSec  int64       `json:"created_at_sec"`
+	ClaimedAtSec  pgtype.Int8 `json:"claimed_at_sec"`
+	DeletedAtSec  pgtype.Int8 `json:"deleted_at_sec"`
 }
 
 type MatchCommit struct {

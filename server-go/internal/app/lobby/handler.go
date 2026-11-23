@@ -49,6 +49,7 @@ type Service struct {
 	shopSessions      map[*session.ClientSession]*economy.ShopSession
 	peerSessions      map[int64]*session.ClientSession
 	peerGens          map[int64]string
+	chatSessions      map[int64]*session.ClientSession
 }
 
 // NewService constructs a lobby Service.
@@ -94,6 +95,7 @@ func NewService(
 		shopSessions:   make(map[*session.ClientSession]*economy.ShopSession),
 		peerSessions:   make(map[int64]*session.ClientSession),
 		peerGens:       make(map[int64]string),
+		chatSessions:   make(map[int64]*session.ClientSession),
 	}
 	svc.roomHub = rooms.NewHub(rooms.HubConfig{
 		Clock:         clk,
@@ -317,6 +319,11 @@ func (s *Service) handleGATE(
 			return err
 		}
 		_, _ = s.registerPeerSession(ctx, boundProfile, cs, snap)
+		economy.UpdateGuildLastSeen(ctx, s.pool, boundProfile, s.clk.Now().Unix())
+		_ = cs.Send(protocol.EncodeMailUnreadCount(economy.MailUnreadCount(ctx, s.pool, boundProfile)))
+		if guildSnap, gErr := economy.BuildGuildSnapshot(ctx, sqlcdb.New(s.pool), boundProfile, s.clk.Now().Format("2006-01-02"), s.onlineProfileSet()); gErr == nil {
+			_ = s.sendFrames(cs, guildSnap)
+		}
 		s.maybeSendReconnectSnapshot(cs, boundProfile)
 		s.flushRoomEvents(boundProfile)
 		return nil
@@ -408,6 +415,9 @@ func (s *Service) handleGATE(
 		if !bound {
 			return errors.New("missing bound profile")
 		}
+		if economy.IsGuildPurchase(f.Payload) {
+			return s.handleGuildFrame(ctx, cs, boundProfile, f)
+		}
 		res := economy.ApplyCosmeticBuy(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
 		return s.sendFrames(cs, res.Frames)
 
@@ -480,6 +490,47 @@ func (s *Service) handleGATE(
 		res := economy.ApplyCrystalOp(ctx, s.pool, s.catalog, s.clk, boundProfile, f.MsgID, f.Payload, inBattle, nil)
 		return s.sendFrames(cs, res.Frames)
 
+	case protocol.MsgCMailV1Request:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		res := economy.HandleMailV1(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCGuildCreateTeam,
+		protocol.MsgCGuildCreate,
+		protocol.MsgCGuildRenameTeam,
+		protocol.MsgCGuildRename,
+		protocol.MsgCGuildSkillLearn,
+		protocol.MsgCGuildSkillUnlockSlot,
+		protocol.MsgCGuildSkillEquipSlot,
+		protocol.MsgCGuildJoinByInvite,
+		protocol.MsgCGuildLeave,
+		protocol.MsgCGuildKick,
+		protocol.MsgCGuildSetPost,
+		protocol.MsgCGuildSetConfig,
+		protocol.MsgCGuildApply,
+		protocol.MsgCGuildQueryApply,
+		protocol.MsgCGuildAcceptApply,
+		protocol.MsgCGuildRejectApply,
+		protocol.MsgCGuildUpgrade,
+		protocol.MsgCGuildSetChannel,
+		protocol.MsgCGuildSetNotice,
+		protocol.MsgCGuildSetRecruit,
+		protocol.MsgCGuildViewTeam,
+		protocol.MsgCGuildDisbandTeam,
+		protocol.MsgCGuildQuerySnapshot,
+		protocol.MsgCGuildView,
+		protocol.MsgCGuildMoveMember,
+		protocol.MsgCGuildInviteTeam,
+		protocol.MsgCGuildAcceptTeamInvite,
+		protocol.MsgCGuildResearchSkill,
+		protocol.MsgCGuildInvite:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return s.handleGuildFrame(ctx, cs, boundProfile, f)
+
 	default:
 		return nil
 	}
@@ -511,6 +562,7 @@ func (s *Service) handleCHAT(
 				Message: "Phiên game không hợp lệ. Hãy đăng nhập lại.",
 			}
 		}
+		s.registerChatSession(int64(ident32), cs)
 		return cs.Send(protocol.EncodeChatConnected())
 	case protocol.MsgCChatHeartbeat:
 		_ = boundProfile
@@ -645,6 +697,72 @@ func validateEnterWorld(payload []byte, profile sqlcdb.Profile) error {
 	}
 	if charUUID != profile.CharUuid || (acctID != 0 && int64(acctID) != profile.ProfileID) {
 		return errors.New("nhân vật không thuộc phiên đăng nhập")
+	}
+	return nil
+}
+
+func (s *Service) registerChatSession(profileID int64, cs *session.ClientSession) {
+	s.connMu.Lock()
+	s.chatSessions[profileID] = cs
+	s.connMu.Unlock()
+
+	cleanup := func() {
+		s.connMu.Lock()
+		if s.chatSessions[profileID] == cs {
+			delete(s.chatSessions, profileID)
+		}
+		s.connMu.Unlock()
+	}
+	if s.cleanupReg != nil {
+		s.cleanupReg(cs, cleanup)
+	} else {
+		go func() {
+			<-cs.Context().Done()
+			cleanup()
+		}()
+	}
+}
+
+func (s *Service) onlineProfileSet() map[int64]bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	out := make(map[int64]bool, len(s.peerSessions)+len(s.chatSessions))
+	for pid := range s.peerSessions {
+		out[pid] = true
+	}
+	for pid := range s.chatSessions {
+		out[pid] = true
+	}
+	return out
+}
+
+func (s *Service) handleGuildFrame(ctx context.Context, cs *session.ClientSession, profileID int64, f protocol.Frame) error {
+	_, inBattle := s.battleMgr.ActiveMatchForProfile(profileID)
+	res := economy.ApplyGuildOp(ctx, s.pool, s.catalog, s.clk, profileID, f.MsgID, f.Payload, inBattle, s.onlineProfileSet())
+	if err := s.sendFrames(cs, res.CallerFrames); err != nil {
+		return err
+	}
+	if len(res.Events) > 0 {
+		s.connMu.Lock()
+		targets := make(map[int64][]*session.ClientSession, len(res.Events))
+		for uid := range res.Events {
+			if uid == profileID {
+				continue
+			}
+			if peerCS := s.peerSessions[uid]; peerCS != nil && peerCS != cs {
+				targets[uid] = append(targets[uid], peerCS)
+			}
+			if chatCS := s.chatSessions[uid]; chatCS != nil && chatCS != cs {
+				targets[uid] = append(targets[uid], chatCS)
+			}
+		}
+		s.connMu.Unlock()
+		for uid, conns := range targets {
+			frames := res.Events[uid]
+			for _, targetCS := range conns {
+				_ = s.sendFrames(targetCS, frames)
+			}
+		}
 	}
 	return nil
 }
