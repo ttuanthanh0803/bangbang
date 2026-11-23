@@ -1127,6 +1127,26 @@ def _client_handler(conn: socket.socket, addr) -> None:
                             conn.sendall(make_room_char_change(pb, ob))
                         continue  # Profile/inventory committed atomically; no battle checkpoint.
 
+                    elif mid == 151:
+                        packets, error = cosmetic_shop.sell_item(session_state, payload, world_db)
+                        reply = b''.join(_frame(msg, body) for msg, body in packets)
+                        conn.sendall(reply)
+                        _dump(addr, 'S->C', reply, tag='GATE-SELL-ITEM')
+                        if error:
+                            log.warning(f'[sixcube] Sell item C151 rejected: {error}')
+                        continue
+
+                    elif mid == 152:
+                        packets, error = cosmetic_shop.tidy_container(
+                            session_state, payload, world_db
+                        )
+                        reply = b''.join(_frame(msg, body) for msg, body in packets)
+                        conn.sendall(reply)
+                        _dump(addr, 'S->C', reply, tag='GATE-TIDY-BAG')
+                        if error:
+                            log.warning(f'[sixcube] Tidy bag C152 rejected: {error}')
+                        continue
+
                     elif mid == 0x0034:
                         # Version 1.0.1.8480 -> Send Version OK
                         f_ver = _frame(0x0387, b'\x00\x00')

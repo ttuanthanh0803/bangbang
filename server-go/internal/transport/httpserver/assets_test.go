@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,5 +275,43 @@ func TestAssetServerDefaultEmptyURLsLocalOnly(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rez/missing.png", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+}
+
+func TestDynamicFlashCubs(t *testing.T) {
+	t.Parallel()
+	mux := NewMux(Options{
+		WWWDir:        t.TempDir(),
+		AdvertiseHost: "192.168.10.19",
+		TCPPort:       49119,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/rez/server.cub", nil)
+	req.Host = "bangbang.ttuanthanh.tech"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("server.cub status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"<serverIp>192.168.10.19</serverIp>",
+		"<port>49119</port>",
+		"<redirectUrl>https://bangbang.ttuanthanh.tech/offline.html</redirectUrl>",
+		"<regionUrl>https://bangbang.ttuanthanh.tech/capi</regionUrl>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("server.cub missing %q in:\n%s", want, body)
+		}
+	}
+
+	recList := httptest.NewRecorder()
+	mux.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/rez/serverList.cub", nil))
+	if recList.Code != http.StatusOK {
+		t.Fatalf("serverList.cub status = %d, want 200", recList.Code)
+	}
+	if !strings.Contains(recList.Body.String(), `ip="192.168.10.19" port="49119"`) {
+		t.Fatalf("serverList.cub unexpected body:\n%s", recList.Body.String())
 	}
 }

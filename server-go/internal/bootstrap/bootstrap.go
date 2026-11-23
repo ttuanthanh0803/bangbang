@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,6 +24,7 @@ import (
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 	"github.com/bangbang/server-go/internal/transport/httpserver"
+	"github.com/bangbang/server-go/internal/transport/tcpbridge"
 	"github.com/bangbang/server-go/internal/transport/wsbridge"
 )
 
@@ -99,9 +101,18 @@ func Run(ctx context.Context, opts Options) error {
 		ownedPool = true
 	}
 
+	advHost := cfg.EffectiveAdvertiseHost()
+	advPort := listenPort
+	if cfg.TCPPort > 0 {
+		advPort = uint16(cfg.TCPPort)
+	}
+
 	var authSvc *auth.Service
 	var lobbySvc *lobby.Service
 	var wsHandler *wsbridge.Handler
+	var tcpServer *tcpbridge.Server
+	var tcpLn net.Listener
+	var policyLn net.Listener
 	if pool != nil {
 		cache := session.NewCache()
 		registry := session.NewOnlineRegistry()
@@ -121,8 +132,8 @@ func Run(ctx context.Context, opts Options) error {
 			registry,
 			clk,
 			logger,
-			cfg.AdvertiseHost,
-			listenPort,
+			advHost,
+			advPort,
 		)
 		wsHandler = wsbridge.NewHandler(
 			wsbridge.DefaultConfig(),
@@ -133,7 +144,40 @@ func Run(ctx context.Context, opts Options) error {
 			clk,
 			logger,
 		)
-		lobbySvc.SetSessionCleanupRegistrar(wsHandler.RegisterCleanup)
+		tcpServer = tcpbridge.NewServer(cache, lobbySvc, clk, logger)
+		lobbySvc.SetSessionCleanupRegistrar(func(cs *session.ClientSession, fn func()) {
+			if tcpServer.HasSession(cs) {
+				tcpServer.RegisterCleanup(cs, fn)
+				return
+			}
+			wsHandler.RegisterCleanup(cs, fn)
+		})
+
+		if cfg.TCPPort > 0 {
+			tcpAddrStr := net.JoinHostPort(cfg.TCPBind, strconv.Itoa(cfg.TCPPort))
+			tcpLn, err = net.Listen("tcp", tcpAddrStr)
+			if err != nil {
+				_ = ln.Close()
+				if ownedPool {
+					pool.Close()
+				}
+				return fmt.Errorf("listen sixcube tcp %s: %w", tcpAddrStr, err)
+			}
+		}
+		if cfg.PolicyPort > 0 {
+			policyAddrStr := net.JoinHostPort(cfg.TCPBind, strconv.Itoa(cfg.PolicyPort))
+			policyLn, err = net.Listen("tcp", policyAddrStr)
+			if err != nil {
+				if tcpLn != nil {
+					_ = tcpLn.Close()
+				}
+				_ = ln.Close()
+				if ownedPool {
+					pool.Close()
+				}
+				return fmt.Errorf("listen flash policy %s: %w", policyAddrStr, err)
+			}
+		}
 	}
 
 	handler := httpserver.NewMux(httpserver.Options{
@@ -148,6 +192,8 @@ func Run(ctx context.Context, opts Options) error {
 		AssetFallbackURL:   cfg.AssetFallbackURL,
 		AssetCacheFallback: cfg.AssetCacheFallback,
 		LaunchID:           cfg.LaunchID,
+		AdvertiseHost:      advHost,
+		TCPPort:            advPort,
 		SecureCookies:      cfg.SecureCookies,
 		EnableAdminBuff:    cfg.EnableAdminBuff,
 		StartedAt: func() int64 {
@@ -224,12 +270,29 @@ func Run(ctx context.Context, opts Options) error {
 		})
 	}
 
+	if tcpLn != nil && tcpServer != nil {
+		logger.Info("flash sixcube tcp listening", slog.String("addr", tcpLn.Addr().String()), slog.String("advertise_host", advHost), slog.Int("advertise_port", int(advPort)))
+		g.Go(func() error {
+			return tcpServer.Serve(gctx, tcpLn)
+		})
+	}
+	if policyLn != nil {
+		logger.Info("flash policy listening", slog.String("addr", policyLn.Addr().String()))
+		g.Go(func() error {
+			tcpbridge.ServePolicy(gctx, policyLn, logger)
+			return nil
+		})
+	}
+
 	g.Go(func() error {
 		<-gctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
 
 		var firstErr error
+		if tcpServer != nil {
+			tcpServer.CloseAll()
+		}
 		if wsHandler != nil {
 			wsHandler.CloseAll()
 		}

@@ -466,3 +466,57 @@ func TestNormalShopOpenBoxFixedAndRandomAllOrNothing(t *testing.T) {
 		t.Fatalf("box count after open=%d, want 1", boxCount)
 	}
 }
+
+func encodeNormalBuyPayload(kind int32, goods, coin uint32, price, count int32, coins [][2]int32) []byte {
+	w := protocol.NewWriter(22 + len(coins)*8)
+	w.WriteI32(kind)
+	w.WriteU32(goods)
+	w.WriteU32(coin)
+	w.WriteI32(price)
+	w.WriteI32(count)
+	w.WriteU16(uint16(len(coins)))
+	for _, c := range coins {
+		w.WriteU32(uint32(c[0]))
+		w.WriteI32(c[1])
+	}
+	return w.Bytes()
+}
+
+func TestFlashNormalShopBuyGiftMix(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "gift_mix", 500, 0, 40)
+
+	// 1. Split payment: 40 voucher + 60 gold for 998005119 (coinType 3, price 100, canUseGift=true).
+	res1 := economy.ApplyCosmeticBuy(
+		ctx, pool, cat, clk, prof.ProfileID,
+		encodeNormalBuyPayload(1, 998005119, 1, 100, 1, [][2]int32{{3, 40}, {1, 60}}),
+		false,
+	)
+	if res1.ErrorMsg != "" {
+		t.Fatalf("split gift+gold buy failed: %s", res1.ErrorMsg)
+	}
+
+	// 2. Gold-only payment on the same canUseGift=true, coinType=3 offer when voucher is now 0.
+	res2 := economy.ApplyCosmeticBuy(
+		ctx, pool, cat, clk, prof.ProfileID,
+		encodeNormalBuyPayload(1, 998005119, 1, 100, 1, [][2]int32{{1, 100}}),
+		false,
+	)
+	if res2.ErrorMsg != "" {
+		t.Fatalf("gold-only buy on gift offer failed: %s", res2.ErrorMsg)
+	}
+
+	after, err := q.GetProfileByID(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("GetProfileByID: %v", err)
+	}
+	if after.Voucher != 0 || after.Gold != 340 {
+		t.Fatalf("after balances: gold=%d voucher=%d, want gold=340 voucher=0", after.Gold, after.Voucher)
+	}
+}

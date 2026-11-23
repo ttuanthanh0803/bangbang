@@ -16,47 +16,76 @@ import (
 
 // Config holds immutable process startup settings.
 type Config struct {
-	Bind              string
-	HTTPPort          int
-	LogLevel          string
-	LaunchID          string
+	Bind               string
+	HTTPPort           int
+	TCPBind            string
+	TCPPort            int
+	PolicyPort         int
+	LogLevel           string
+	LaunchID           string
 	DataDir            string
 	WWWDir             string
 	AssetR2URL         string
 	AssetFallbackURL   string
 	AssetCacheFallback bool
 	DatabaseURL        string
-	DBMaxConns        int32
-	DBMaxConnLifetime time.Duration
-	DBMaxConnIdleTime time.Duration
-	AdvertiseHost     string
-	SecureCookies     bool
-	EnableAdminBuff   bool
-	PprofAddr         string
-	ShutdownTimeout   time.Duration
-	SkipGamedata      bool
+	DBMaxConns         int32
+	DBMaxConnLifetime  time.Duration
+	DBMaxConnIdleTime  time.Duration
+	AdvertiseHost      string
+	SecureCookies      bool
+	EnableAdminBuff    bool
+	PprofAddr          string
+	ShutdownTimeout    time.Duration
+	SkipGamedata       bool
 }
 
 // Defaults returns the baseline server configuration matching Python launcher defaults.
 func Defaults() Config {
 	return Config{
-		Bind:              "127.0.0.1",
-		HTTPPort:          19083,
-		LogLevel:          "info",
+		Bind:               "127.0.0.1",
+		HTTPPort:           19083,
+		TCPBind:            "0.0.0.0",
+		TCPPort:            49119,
+		PolicyPort:         41843,
+		LogLevel:           "info",
 		DataDir:            "../data",
 		WWWDir:             "../www",
 		AssetCacheFallback: true,
 		DBMaxConns:         25,
-		DBMaxConnLifetime: 30 * time.Minute,
-		DBMaxConnIdleTime: 5 * time.Minute,
-		AdvertiseHost:     "127.0.0.1",
-		ShutdownTimeout:   10 * time.Second,
+		DBMaxConnLifetime:  30 * time.Minute,
+		DBMaxConnIdleTime:  5 * time.Minute,
+		AdvertiseHost:      "127.0.0.1",
+		ShutdownTimeout:    10 * time.Second,
 	}
 }
 
 // Addr returns the host:port listen address for the HTTP/WS server.
 func (c Config) Addr() string {
 	return net.JoinHostPort(c.Bind, strconv.Itoa(c.HTTPPort))
+}
+
+// EffectiveAdvertiseHost returns AdvertiseHost when explicitly configured, or auto-detects
+// the host LAN IP when listening on 0.0.0.0 so remote Flash clients can connect.
+func (c Config) EffectiveAdvertiseHost() string {
+	if c.AdvertiseHost != "" && c.AdvertiseHost != "127.0.0.1" && c.AdvertiseHost != "0.0.0.0" {
+		return c.AdvertiseHost
+	}
+	if c.TCPBind == "0.0.0.0" || c.TCPBind == "::" {
+		if conn, err := net.DialTimeout("udp", "1.1.1.1:80", 500*time.Millisecond); err == nil {
+			defer func() { _ = conn.Close() }()
+			if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP != nil {
+				ip := udpAddr.IP.String()
+				if ip != "" && !strings.HasPrefix(ip, "127.") {
+					return ip
+				}
+			}
+		}
+	}
+	if c.AdvertiseHost != "" {
+		return c.AdvertiseHost
+	}
+	return "127.0.0.1"
 }
 
 // Load parses configuration with precedence: CLI flags > environment variables > defaults.
@@ -73,6 +102,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&cfg.Bind, "bind", cfg.Bind, "HTTP/WS bind host")
 	fs.IntVar(&cfg.HTTPPort, "port", cfg.HTTPPort, "HTTP/WS listen port")
+	fs.StringVar(&cfg.TCPBind, "tcp-bind", cfg.TCPBind, "Flash Sixcube TCP & Policy bind host")
+	fs.IntVar(&cfg.TCPPort, "tcp-port", cfg.TCPPort, "Flash Sixcube TCP listen port (0 disables)")
+	fs.IntVar(&cfg.PolicyPort, "policy-port", cfg.PolicyPort, "Flash socket policy listen port (0 disables)")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "log level (debug|info|warn|error)")
 	fs.StringVar(&cfg.LaunchID, "launch-id", cfg.LaunchID, "launcher instance identifier")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "path to data directory")
@@ -108,6 +140,23 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := strings.TrimSpace(getenv("BB_BIND")); v != "" {
 		cfg.Bind = v
+	}
+	if v := strings.TrimSpace(getenv("BB_TCP_BIND")); v != "" {
+		cfg.TCPBind = v
+	}
+	if v := strings.TrimSpace(getenv("BB_TCP_PORT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_TCP_PORT %q: %w", v, err)
+		}
+		cfg.TCPPort = n
+	}
+	if v := strings.TrimSpace(getenv("BB_POLICY_PORT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_POLICY_PORT %q: %w", v, err)
+		}
+		cfg.PolicyPort = n
 	}
 	if v := strings.TrimSpace(getenv("BB_HTTP_PORT")); v != "" {
 		p, err := strconv.Atoi(v)
@@ -195,6 +244,12 @@ func (c Config) Validate() error {
 	}
 	if c.HTTPPort < 0 || c.HTTPPort > 65535 {
 		return fmt.Errorf("port %d out of range [0, 65535]", c.HTTPPort)
+	}
+	if c.TCPPort < 0 || c.TCPPort > 65535 {
+		return fmt.Errorf("tcp-port %d out of range [0, 65535]", c.TCPPort)
+	}
+	if c.PolicyPort < 0 || c.PolicyPort > 65535 {
+		return fmt.Errorf("policy-port %d out of range [0, 65535]", c.PolicyPort)
 	}
 	if c.DBMaxConns <= 0 {
 		return fmt.Errorf("db-max-conns must be positive, got %d", c.DBMaxConns)

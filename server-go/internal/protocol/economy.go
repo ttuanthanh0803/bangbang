@@ -78,68 +78,130 @@ func DecodeShopV1Payload(body []byte) ([]byte, error) {
 	return body[2:], nil
 }
 
-// DecodeCosmeticBuy validates C250 payload matching server/app/economy/cosmetic_shop.py::_buy.
-func DecodeCosmeticBuy(payload []byte) (uint32, error) {
+// BuyPacket is the decoded C250 shop purchase payload.
+type BuyPacket struct {
+	Kind  int32
+	Goods uint32
+	Coin  uint32
+	Price int32
+	Count int32
+	Coins map[uint32]int32
+}
+
+// DecodeBuyPacket parses a C250 shop purchase payload matching cosmetic_shop._parse_buy_packet.
+func DecodeBuyPacket(payload []byte) (BuyPacket, error) {
 	if len(payload) < 22 {
-		return 0, errors.New("yêu cầu shop không hợp lệ")
+		return BuyPacket{}, errors.New("yêu cầu shop không hợp lệ")
 	}
 	r := NewReader(payload)
 	kind, err := r.ReadI32()
 	if err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	goods, err := r.ReadU32()
 	if err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	coin, err := r.ReadU32()
 	if err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	price, err := r.ReadI32()
 	if err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	count, err := r.ReadI32()
 	if err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	n, err := r.ReadU16()
 	if err != nil || n > 6 {
-		return 0, errors.New("yêu cầu mua không hợp lệ")
+		return BuyPacket{}, errors.New("yêu cầu mua không hợp lệ")
 	}
 	if err := checkTrailerPadding(payload, 22+int(n)*8); err != nil {
-		return 0, err
+		return BuyPacket{}, err
 	}
 	coins := make(map[uint32]int32, n)
 	for i := 0; i < int(n); i++ {
 		key, err := r.ReadU32()
 		if err != nil {
-			return 0, err
+			return BuyPacket{}, err
 		}
 		val, err := r.ReadI32()
 		if err != nil {
-			return 0, err
+			return BuyPacket{}, err
 		}
 		if _, dup := coins[key]; dup || key < 1 || key > 6 || val < 0 {
-			return 0, errors.New("yêu cầu thanh toán không hợp lệ")
+			return BuyPacket{}, errors.New("yêu cầu thanh toán không hợp lệ")
 		}
 		coins[key] = val
 	}
+	return BuyPacket{
+		Kind:  kind,
+		Goods: goods,
+		Coin:  coin,
+		Price: price,
+		Count: count,
+		Coins: coins,
+	}, nil
+}
+
+// DecodeSaleItem parses C151 RequestSaleItem (<Ih: container, slot_no).
+func DecodeSaleItem(payload []byte) (uint32, int16, error) {
+	if len(payload) < 6 {
+		return 0, 0, errors.New("yêu cầu bán vật phẩm không hợp lệ")
+	}
+	r := NewReader(payload)
+	container, err := r.ReadU32()
+	if err != nil {
+		return 0, 0, err
+	}
+	slotNo, err := r.ReadI16()
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := checkTrailerPadding(payload, 6); err != nil {
+		return 0, 0, err
+	}
+	return container, slotNo, nil
+}
+
+// DecodeCleanUpCont parses C152 RequestCleanUpCont (<I: container).
+func DecodeCleanUpCont(payload []byte) (uint32, error) {
+	if len(payload) < 4 {
+		return 0, errors.New("yêu cầu sắp xếp túi không hợp lệ")
+	}
+	r := NewReader(payload)
+	container, err := r.ReadU32()
+	if err != nil {
+		return 0, err
+	}
+	if err := checkTrailerPadding(payload, 4); err != nil {
+		return 0, err
+	}
+	return container, nil
+}
+
+// DecodeCosmeticBuy validates C250 payload matching server/app/economy/cosmetic_shop.py::_buy.
+func DecodeCosmeticBuy(payload []byte) (uint32, error) {
+	pkt, err := DecodeBuyPacket(payload)
+	if err != nil {
+		return 0, err
+	}
 	otherPaid := false
-	for k, v := range coins {
+	for k, v := range pkt.Coins {
 		if k != CosmeticSilverCoin && v != 0 {
 			otherPaid = true
 			break
 		}
 	}
-	if kind != 1 || coin != CosmeticSilverCoin || price != CosmeticFixedPrice || count != 1 || coins[CosmeticSilverCoin] != CosmeticFixedPrice || otherPaid {
+	if pkt.Kind != 1 || pkt.Coin != CosmeticSilverCoin || pkt.Price != CosmeticFixedPrice || pkt.Count != 1 || pkt.Coins[CosmeticSilverCoin] != CosmeticFixedPrice || otherPaid {
 		return 0, errors.New("mỗi avatar/nền mua một lần, giá 100 bạc và sở hữu vĩnh viễn")
 	}
-	if goods <= CosmeticGoodsBase {
+	if pkt.Goods <= CosmeticGoodsBase {
 		return 0, errors.New("mã avatar/nền không hợp lệ")
 	}
-	return goods - CosmeticGoodsBase, nil
+	return pkt.Goods - CosmeticGoodsBase, nil
 }
 
 // DecodeCosmeticUse validates C153 payload matching server/app/economy/cosmetic_shop.py::_use.

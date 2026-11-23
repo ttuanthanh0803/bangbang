@@ -1,5 +1,9 @@
 # Domain Docs & Production Rules
 
+> **Active Project Direction (Flash-First):** Chúng ta tập trung toàn bộ vào **phát triển trên Flash client** (Sixcube TCP `:49119`, Policy `:41843`, HTTP CAPI `/*.php` trong `server/` và `server-go/`). **Không phát triển thêm trên HTML5 nữa** (không thêm UI/action mới cho `www/html5/` hoặc `html5_bridge.py`).
+>
+> _Contradicts ADR-0003 (HTML5-only WebSocket) & ADR-0008 (No Flash TCP/Policy), but explicitly overridden by user direction because the project now targets the native Flash client._
+
 How engineering agents should consume `BangBang_Offline`'s domain docs and enforce production standards across the Python Oracle (`server/`) and Go server (`server-go/`).
 
 ## Before exploring, read these
@@ -78,3 +82,24 @@ If a change contradicts an existing ADR, surface it explicitly instead of silent
 - **Must do:** Wrap errors with context (`fmt.Errorf("...: %w", err)`), use structured `log/slog`, and handle every I/O, transaction, and socket write error explicitly.
 - **Must do:** Pass `cd server-go && make check` (`go vet ./...`, `go test -race ./...`, `golangci-lint run ./...`), Deadline reflection tests, and Observable State diff tests before closing any Go ticket.
 - **Do not:** Ignore returned errors (`_ = ...` on I/O/tx/closes), ship unvetted code with `-race` failures, or alter `server/` Oracle behavior to hide Go parity mismatches.
+
+---
+
+## Implementing Missing Flash Features (Python Sixcube / CAPI)
+
+HTML5 actions (`server/domain/actions/economy_actions.py`, `server/app/economy/normal_shop.py`, etc.) run over JSON/WebSocket via `html5_bridge.py`, whereas the Flash client sends native binary **Sixcube TCP** packets (`C->S`) and `.php` HTTP CAPI requests. To implement a missing Flash feature:
+
+1. **Identify the client trigger (`mid` or HTTP endpoint):**
+   - For HTTP CAPI, check server logs / browser DevTools Network for missing `/*.php` routes or XML attributes (`server/app/lobby/capi.py`, `server/app/economy/cosmetic_shop.py`).
+   - For Sixcube TCP, search the exported ActionScript sources in `.scratch/as_src/` (generated from `www/TankLib.dat` and decrypted `www/rez/zh_CN/module/*.swf` via `.scratch/export_as.py`, or opened in JPEXS Free Flash Decompiler).
+   - Trace from the UI handler (e.g., `PackageOperateProxy.onSellMenuClick`) → `MsgType` dispatch (e.g., `MsgType.SHOW_SELL_ITEM_ASK` handled in `GameUILayerModuleFactory/view/UILayer.as`) → confirmation dialog (e.g., `SellItemAskView.as`) → `Request*` packet class.
+2. **Decode the `C->S` binary payload:**
+   - Read `THIS_MSG_TYPE` (`mid`) and `writeToStream` / `readFromStream` in the `Request*` class (`writeUnsignedInt` = `<I`, `writeShort` = `<h`, `writeByte` = `<B`, `writeUTF` = `<H` length + UTF-8).
+3. **Reuse existing economy/inventory logic atomically:**
+   - Look up templates via `storage.template_rows('ItemTemplate_table.xml')` (and check existing HTML5 handlers in `server/domain/actions/economy_actions.py`, `server/app/lobby/crystals.py`, `server/app/economy/cosmetic_shop.py`).
+   - Perform all inventory/currency SQLite mutations inside a single `BEGIN IMMEDIATE` transaction (`inventory.load`, `inventory.save`, `_set(db, PROFILE, profile)`).
+4. **Emit the `S->C` notifications Flash expects:**
+   - Check the corresponding `Manager` (e.g., `TankLib/control/item/ItemManager.as`) and send the required packets (`1039` currency update, `1100` `NotifyItemList`, `1103` `NotifyDeleteItem`, `1501` system tip).
+5. **Wire and verify:**
+   - Register `elif mid == <id>:` in `server/adapters/tcp/sixcube_server.py`.
+   - Run `.venv/bin/ruff check` and `.venv/bin/ruff format --check` on modified Python files, then restart `./choi_ngay.sh` to verify end-to-end in Flash.

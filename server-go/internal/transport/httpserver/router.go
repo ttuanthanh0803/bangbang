@@ -33,9 +33,11 @@ type Options struct {
 	AssetCacheFallback bool
 	AssetHTTPClient    *http.Client
 	LaunchID           string
-	SecureCookies   bool
-	EnableAdminBuff bool
-	StartedAt       func() int64
+	AdvertiseHost      string
+	TCPPort            uint16
+	SecureCookies      bool
+	EnableAdminBuff    bool
+	StartedAt          func() int64
 }
 
 // NewMux constructs the complete HTTP/WS router preserving health, auth, WS, /capi*,
@@ -56,6 +58,8 @@ func NewMux(opts Options) http.Handler {
 		FallbackURL:   opts.AssetFallbackURL,
 		CacheFallback: opts.AssetCacheFallback,
 		HTTPClient:    opts.AssetHTTPClient,
+		AdvertiseHost: opts.AdvertiseHost,
+		TCPPort:       opts.TCPPort,
 		Logger:        logger,
 	})
 

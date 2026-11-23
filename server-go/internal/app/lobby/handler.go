@@ -421,6 +421,20 @@ func (s *Service) handleGATE(
 		res := economy.ApplyCosmeticBuy(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
 		return s.sendFrames(cs, res.Frames)
 
+	case protocol.MsgCSaleItem:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		res := economy.ApplySaleItem(ctx, s.pool, s.catalog, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCCleanUpCont:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		res := economy.ApplyCleanUpCont(ctx, s.pool, s.catalog, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, res.Frames)
+
 	case protocol.MsgCUseItem:
 		if !bound {
 			return errors.New("missing bound profile")

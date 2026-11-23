@@ -27,3 +27,5 @@ __pycache__/
 /server-go/bangbang-server
 /server-go/bin/
 .env.r2
+.scratch/as_src/
+.scratch/swf_decrypted/

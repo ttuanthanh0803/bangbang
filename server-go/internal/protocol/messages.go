@@ -39,6 +39,8 @@ const (
 	MsgCRoomsV1Request   uint16 = 60006
 
 	// Economy, shop, and inventory client-to-server IDs.
+	MsgCSaleItem      uint16 = 151
+	MsgCCleanUpCont   uint16 = 152
 	MsgCUseItem       uint16 = 153
 	MsgCBuyCosmetic   uint16 = 250
 	MsgCShopV1Request uint16 = 60008

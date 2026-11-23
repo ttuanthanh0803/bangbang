@@ -381,7 +381,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCHallListLegacy:
-		if len(f.Payload) == 1 && f.Payload[0] == 9 {
+		if len(f.Payload) >= 1 && f.Payload[0] == 9 && allZeroBytes(f.Payload[1:]) {
 			if err := s.roomHub.EnqueueRank(profileID, gen); err != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
 			}
@@ -416,12 +416,23 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCPrebattleLock:
-		if len(f.Payload) != 4 {
+		if len(f.Payload) < 4 || !allZeroBytes(f.Payload[4:]) {
+			s.logger.Warn("prebattle lock invalid payload", slog.Int64("profile_id", profileID), slog.Int("payload_len", len(f.Payload)))
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Mã phòng chọn xe không khớp."))
 		}
 		rid := binary.LittleEndian.Uint32(f.Payload[:4])
 		rd, startedLoading, lockErr := s.roomHub.LockSelection(profileID, gen, rid)
 		if lockErr != nil {
+			var curRoomID uint32
+			if cur, ok := s.roomHub.RoomFor(profileID); ok {
+				curRoomID = cur.View.RoomID
+			}
+			s.logger.Warn("prebattle lock failed",
+				slog.Int64("profile_id", profileID),
+				slog.Uint64("req_room_id", uint64(rid)),
+				slog.Uint64("cur_room_id", uint64(curRoomID)),
+				slog.Any("err", lockErr),
+			)
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), lockErr.Error()))
 		}
 		var lockedTankID uint32
@@ -459,7 +470,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCRoomLoadProgress:
-		if len(f.Payload) != 16 {
+		if len(f.Payload) < 16 || !allZeroBytes(f.Payload[16:]) {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Tiến trình tải không hợp lệ."))
 		}
 		sceneID := binary.LittleEndian.Uint32(f.Payload[0:4])
@@ -482,7 +493,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCBattleSceneReady:
-		if len(f.Payload) != 4 {
+		if len(f.Payload) < 4 || !allZeroBytes(f.Payload[4:]) {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu vào trận không hợp lệ."))
 		}
 		sceneID := binary.LittleEndian.Uint32(f.Payload[:4])
@@ -922,4 +933,13 @@ func toProtocolGarage(rows []sqlcdb.GarageTank) []protocol.GarageTank {
 		})
 	}
 	return out
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }

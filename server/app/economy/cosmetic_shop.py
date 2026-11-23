@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import struct
 import time
 import uuid
@@ -10,6 +11,8 @@ import xml.etree.ElementTree as ET
 
 import server.adapters.persistence.storage as storage
 import server.app.lobby.inventory as inventory
+
+log = logging.getLogger(__name__)
 
 CATALOG = 'cosmetic_shop_catalog'
 PROFILE = 'cosmetic_shop_profile'
@@ -258,14 +261,25 @@ def _try_normal_shop_buy(state, mid, payload, db):
     )
     if offer is None:
         return None
-    payment = next((p for p in offer['payments'] if p['coinType'] == coin), None)
-    if payment is None or count < 1:
+    paid = {k: v for k, v in coins.items() if v > 0}
+    effective_coin = next(iter(paid)) if len(paid) == 1 else coin
+    payment = next((p for p in offer['payments'] if p['coinType'] == effective_coin), None)
+    if payment is None or count < 1 or (coins and len(paid) != 1):
+        log.warning(
+            '[shop-buy] rejected goods=%s coin=%s price=%s count=%s coins=%s payments=%s',
+            goods,
+            coin,
+            price,
+            count,
+            coins,
+            offer['payments'],
+        )
         raise ValueError('Cách trả hoặc số lượng mua không hợp lệ.')
     expected_total = payment['price'] * count
     if (
-        price != payment['price']
-        or coins.get(coin) != expected_total
-        or any(v for k, v in coins.items() if k != coin)
+        (price != payment['price'] and not (price == 0 and effective_coin != coin))
+        or coins.get(effective_coin) != expected_total
+        or any(v for k, v in coins.items() if k != effective_coin)
     ):
         raise ValueError('Giá hoặc loại tiền thanh toán không khớp danh mục.')
     try:
@@ -377,6 +391,138 @@ def apply(state, mid, payload, db):
             else 'Yêu cầu shop không hợp lệ.'
         )
         return [tip(mid, message)], message
+
+
+def sell_item(state, payload, db):
+    """Handle Flash C151 RequestSaleItem (<Ih: container, slot_no) atomically."""
+    try:
+        if state.get('battle'):
+            raise ValueError('Hãy về sảnh hoặc phòng chờ để bán vật phẩm.')
+        container, slot_no = struct.unpack_from('<Ih', payload)
+        _end(payload, 6)
+        if container not in (2, 3):
+            raise ValueError('Chỉ hỗ trợ bán vật phẩm ở ngăn Vật phẩm hoặc Nguyên liệu.')
+        db.execute('BEGIN IMMEDIATE')
+        profile, containers = snapshot(db), inventory.load(db)
+        items = containers.get(str(container), [])
+        item = next((i for i in items if i['slot_no'] == slot_no and i['count'] > 0), None)
+        if item is None:
+            raise ValueError('Không tìm thấy vật phẩm trong ô đã chọn.')
+        tmpl = next(
+            (
+                r
+                for r in storage.template_rows('ItemTemplate_table.xml')
+                if int(r.get('nItemId') or 0) == item['template_id']
+            ),
+            None,
+        )
+        sale_price = int(tmpl.get('iSalePrice') or 0) if tmpl else 0
+        sale_coin = int(tmpl.get('nSaleCoinType') or 0) if tmpl else 0
+        if sale_price <= 0 or sale_coin not in range(1, 7):
+            raise ValueError('Vật phẩm này không thể bán.')
+        total = sale_price * item['count']
+        containers[str(container)] = [i for i in items if i is not item]
+        profile['currency'][sale_coin - 1] += total
+        inventory.save(containers, db)
+        _set(db, PROFILE, profile)
+        db.commit()
+        uid = item['uuid'].encode('utf-8')
+        delete_body = struct.pack('<IHhHH', container, 1, slot_no, 1, len(uid)) + uid
+        name = (tmpl.get('szName') or '').strip() or f'#{item["template_id"]}'
+        packets = [
+            (1039, struct.pack('<HH6i', 2, 0, *profile['currency'])),
+            (1103, delete_body),
+            tip(151, f'Đã bán {name} x{item["count"]}.'),
+        ]
+        return packets, None
+    except (ValueError, UnicodeError, struct.error) as exc:
+        db.rollback()
+        message = (
+            str(exc)
+            if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+            else 'Yêu cầu bán vật phẩm không hợp lệ.'
+        )
+        return [tip(151, message)], message
+
+
+def tidy_container(state, payload, db):
+    """Handle Flash C152 RequestCleanUpCont (<I: container) by stacking, sorting and compacting slots."""
+    try:
+        if state.get('battle'):
+            raise ValueError('Hãy về sảnh hoặc phòng chờ để sắp xếp túi.')
+        (container,) = struct.unpack_from('<I', payload)
+        _end(payload, 4)
+        if container not in (2, 3, 4, 5, 7):
+            raise ValueError('Ngăn túi không hỗ trợ sắp xếp.')
+        stack_limits = {
+            int(r['nItemId']): max(1, int(r.get('iStackMax') or 1))
+            for r in storage.template_rows('ItemTemplate_table.xml')
+            if r.get('nItemId')
+        }
+        db.execute('BEGIN IMMEDIATE')
+        containers = inventory.load(db)
+        items = [dict(i) for i in containers.get(str(container), []) if i.get('count', 0) > 0]
+        merged = []
+        for item in items:
+            limit = stack_limits.get(item['template_id'], 1)
+            if limit <= 1 or item['count'] >= limit:
+                merged.append(item)
+                continue
+            key = (
+                item['template_id'],
+                item['life_time'],
+                item['ext_flag'],
+                item['level'],
+                item['up_level'],
+                item['exp'],
+                item['rank'],
+            )
+            remaining = item['count']
+            for existing in merged:
+                ekey = (
+                    existing['template_id'],
+                    existing['life_time'],
+                    existing['ext_flag'],
+                    existing['level'],
+                    existing['up_level'],
+                    existing['exp'],
+                    existing['rank'],
+                )
+                if ekey == key and existing['count'] < limit:
+                    take = min(remaining, limit - existing['count'])
+                    existing['count'] += take
+                    remaining -= take
+                    if remaining == 0:
+                        break
+            if remaining > 0:
+                item['count'] = remaining
+                merged.append(item)
+        merged.sort(
+            key=lambda i: (
+                i['template_id'],
+                -i['level'],
+                -i['count'],
+                i['create_time'],
+                i['uuid'],
+            )
+        )
+        for slot_no, item in enumerate(merged):
+            item['slot_no'] = slot_no
+        containers[str(container)] = merged
+        inventory.save(containers, db)
+        db.commit()
+        return [
+            (1100, inventory.list_payload(container, merged, notify_type=1)),
+            tip(152, 'Đã sắp xếp túi đồ.'),
+        ], None
+    except (ValueError, UnicodeError, struct.error) as exc:
+        db.rollback()
+        message = (
+            str(exc)
+            if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+            else 'Yêu cầu sắp xếp túi không hợp lệ.'
+        )
+        return [tip(152, message)], message
     except BaseException:
         db.rollback()
         raise

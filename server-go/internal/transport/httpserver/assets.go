@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -28,6 +29,8 @@ type assetConfig struct {
 	HTTPClient       *http.Client
 	MaxFallbackBytes int64
 	NegativeTTL      time.Duration
+	AdvertiseHost    string
+	TCPPort          uint16
 	Logger           *slog.Logger
 }
 
@@ -39,6 +42,8 @@ type assetServer struct {
 	client           *http.Client
 	maxFallbackBytes int64
 	negativeTTL      time.Duration
+	advertiseHost    string
+	tcpPort          uint16
 	logger           *slog.Logger
 
 	mu       sync.Mutex
@@ -58,6 +63,14 @@ func newAssetServer(cfg assetConfig) *assetServer {
 	if negTTL <= 0 {
 		negTTL = defaultNegativeTTL
 	}
+	advHost := strings.TrimSpace(cfg.AdvertiseHost)
+	if advHost == "" {
+		advHost = "127.0.0.1"
+	}
+	tcpPort := cfg.TCPPort
+	if tcpPort == 0 {
+		tcpPort = 49119
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -70,6 +83,8 @@ func newAssetServer(cfg assetConfig) *assetServer {
 		client:           client,
 		maxFallbackBytes: maxBytes,
 		negativeTTL:      negTTL,
+		advertiseHost:    advHost,
+		tcpPort:          tcpPort,
 		logger:           logger,
 		negative:         make(map[string]time.Time),
 	}
@@ -84,6 +99,10 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleaned := path.Clean("/" + reqPath)
 	if cleaned == "/" || cleaned == "/index.html" {
 		cleaned = "/index.html"
+	}
+	if isDynamicFlashCub(cleaned) {
+		s.serveDynamicFlashCub(w, r, cleaned)
+		return
 	}
 
 	var absRoot string
@@ -322,6 +341,55 @@ func isAdminOrAPIPath(cleaned string) bool {
 
 func isDynamicFlashCub(cleaned string) bool {
 	return cleaned == "/rez/server.cub" || cleaned == "/rez/serverList.cub"
+}
+
+func (s *assetServer) serveDynamicFlashCub(w http.ResponseWriter, r *http.Request, cleaned string) {
+	proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
+	if proto != "http" && proto != "https" {
+		if r.TLS != nil {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	host := r.Host
+	if host == "" {
+		host = s.advertiseHost
+	}
+	baseURL := fmt.Sprintf("%s://%s", proto, host)
+
+	var xmlBody string
+	if cleaned == "/rez/server.cub" {
+		xmlBody = fmt.Sprintf(
+			"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"+
+				"<config><localDatas><localData>\n"+
+				"<serverIp>%s</serverIp><port>%d</port><loginType>1</loginType>\n"+
+				"<localeDefine>vi_VN</localeDefine><redirectUrl>%s/offline.html</redirectUrl>\n"+
+				"<homeUrl>%s/offline.html</homeUrl><sourceRootPath></sourceRootPath>\n"+
+				"<templetLoadType>0</templetLoadType><serverListPath>rez/serverList.cub</serverListPath>\n"+
+				"<loginFailUrl>%s/offline.html</loginFailUrl><regionUrl>%s/capi</regionUrl>\n"+
+				"<chargeUrl>%s/offline.html</chargeUrl><bulletinUrl>%s/offline.html</bulletinUrl>\n"+
+				"<multiClient>1</multiClient><isNeedCheckActive>0</isNeedCheckActive><datadiff>8</datadiff>\n"+
+				"<regionHead>299000</regionHead>\n"+
+				"</localData></localDatas></config>\n",
+			s.advertiseHost, s.tcpPort, baseURL, baseURL, baseURL, baseURL, baseURL, baseURL,
+		)
+	} else {
+		xmlBody = fmt.Sprintf(
+			"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"+
+				"<config><localDatas><localData><region name=\"Private\">"+
+				"<server ip=\"%s\" port=\"%d\" name=\"Private-01\" sid=\"299001\" isNew=\"1\" isHot=\"1\" isDefault=\"1\" />"+
+				"</region></localData></localDatas></config>\n",
+			s.advertiseHost, s.tcpPort,
+		)
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Content-Length", strconv.Itoa(len(xmlBody)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, xmlBody)
+	}
 }
 
 func isR2AssetPath(cleaned string) bool {
