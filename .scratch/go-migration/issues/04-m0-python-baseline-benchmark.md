@@ -1,6 +1,6 @@
 # 04: M0 — Baseline hiệu năng Python
 
-Status: ready-for-agent
+Status: done
 Spec: ../spec.md
 
 ## Mục tiêu

@@ -1,6 +1,6 @@
 # 02: M0 — Python combat trace runner
 
-Status: ready-for-agent
+Status: done
 Blocked by: 01
 Spec: ../spec.md
 

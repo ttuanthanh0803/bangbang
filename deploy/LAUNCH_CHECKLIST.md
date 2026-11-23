@@ -1,0 +1,55 @@
+# BangBang Go Server — Production Launch Checklist
+
+Use this checklist before opening public traffic on the Go server (`server-go`).
+
+## 1. Database & Migrations
+- [ ] Provision production PostgreSQL 16+ instance with `max_connections` sized for `pgxpool` + ops headroom.
+- [ ] Run embedded `goose` migrations against production DB and verify `goose_db_version` is at latest (`00006_progression.sql` or higher).
+- [ ] Verify `BANGBANG_DATABASE_URL` uses SSL (`sslmode=require` or `verify-full`) in production.
+
+## 2. Backup & Restore Drill
+- [ ] Configure daily/hourly cron or systemd timer running `deploy/backup/pg_backup_restore.sh all`.
+- [ ] Execute a manual backup & restore drill against a scratch DB:
+  ```bash
+  PG_DSN="$BANGBANG_DATABASE_URL" BACKUP_DIR=/var/backups/bangbang ./deploy/backup/pg_backup_restore.sh all
+  ```
+- [ ] Confirm exit code `0`, valid `.sha256` checksum, and off-host replication of `/var/backups/bangbang`.
+
+## 3. TLS, Reverse Proxy & Network Hardening
+- [ ] Deploy `deploy/nginx/bangbang.conf` with valid TLS 1.3 certificates (`fullchain.pem` / `privkey.pem`).
+- [ ] Verify HTTP -> HTTPS 301 redirect and HSTS header.
+- [ ] Verify `/html5/ws` WebSocket upgrade succeeds over `wss://` with `Origin` validation enabled.
+- [ ] Verify `429 Too Many Requests` triggers on abusive `/api/login` or HTTP flood bursts (both Nginx `limit_req` and Go `WrapWithHardening` token bucket).
+- [ ] Verify security headers on responses: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`.
+
+## 4. Admin & Secrets Hygiene
+- [ ] Confirm `BANGBANG_ENABLE_ADMIN_BUFF=false` (or unset) in public production.
+- [ ] Confirm `/admin/buff` and `/api/admin/buff-91` return `403 Forbidden` from external IPs (both Nginx `deny all` and Go `isLoopbackRequest` guard).
+- [ ] Confirm `BANGBANG_SECURE_COOKIES=true` so session cookies carry `HttpOnly; Secure; SameSite=Lax`.
+- [ ] Confirm no default/dev secrets or test accounts (`1`) are enabled in production.
+
+## 5. Performance, Load & Soak Verification
+- [ ] Run 2,000 CCU (250 concurrent 4v4 arenas) load profile on target hardware (8 vCPU / 16 GB):
+  ```bash
+  cd server-go && go test -v ./internal/domain/tanks -run TestLoad2000CCU4v4Profile
+  ```
+  Target: `p99` tick latency `< 5ms`, host CPU `< 70%`.
+- [ ] Run goroutine leak soak test under `-race`:
+  ```bash
+  cd server-go && go test -race -v ./internal/domain/tanks -run TestSoakNoGoroutineLeak
+  ```
+  Target: zero data races, `runtime.NumGoroutine()` returns to baseline.
+
+## 6. Observability & Alerting
+- [ ] Verify `GET /healthz` returns `200 {"ok":true,"status":"alive"}`.
+- [ ] Verify `GET /readyz` returns `200 {"ok":true,"status":"ready"}` when Postgres is reachable and `503` when unreachable.
+- [ ] Configure Prometheus scrape on `127.0.0.1:8080/metrics` (blocked externally by Nginx).
+- [ ] Configure alerts:
+  - `bangbang_http_5xx_total` rate > 1% for 2m -> Page on-call.
+  - `bangbang_http_rate_limited_total` spike -> DDoS/abuse warning.
+  - `go_goroutines` monotonic growth over 15m -> Leak warning.
+  - `/readyz` non-200 for 30s -> Critical outage alert.
+
+## 7. Rollback Plan
+- [ ] Keep previous release binary and DB backup snapshot ready.
+- [ ] In case of critical regression: drain traffic via Nginx, restore previous binary, and if schema changed, restore pre-deploy `pg_dump` snapshot.

@@ -1,6 +1,6 @@
 # 01: M0 — Định dạng kịch bản Oracle và Observable State
 
-Status: ready-for-agent
+Status: done
 Spec: ../spec.md
 
 ## Mục tiêu

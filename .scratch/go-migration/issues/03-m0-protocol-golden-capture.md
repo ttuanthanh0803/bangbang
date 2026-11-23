@@ -1,6 +1,6 @@
 # 03: M0 — Golden capture giao thức HTTP/WS và lobby
 
-Status: ready-for-agent
+Status: done
 Spec: ../spec.md
 
 ## Mục tiêu
