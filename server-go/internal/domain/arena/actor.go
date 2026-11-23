@@ -590,6 +590,9 @@ func (t *TankActor) Blocked(a *Arena, action string, nowMS int64) bool {
 	if !t.Alive || t.InStasis(nowMS) {
 		return true
 	}
+	if (action == "attack" || action == "basic") && a.ForcedBasicActor == t.ID {
+		return false
+	}
 	types := t.BuffTypes(a, nowMS)
 	if _, stun := types[30]; stun {
 		return true
@@ -613,12 +616,25 @@ func (t *TankActor) SkillSealed(a *Arena, slot int, nowMS int64) bool {
 	if !t.Alive || t.InStasis(nowMS) {
 		return true
 	}
-	types := t.BuffTypes(a, nowMS)
-	if _, silent := types[66]; silent {
-		return true
-	}
-	if slot != 0 {
-		if _, sealed := types[35]; sealed {
+	slotBit := map[int]int{0: 1, 1: 2, 2: 4, 10: 8}[slot]
+	for _, b := range t.Buffs.Values() {
+		if !b.End.Active || b.End.AtMS <= nowMS {
+			continue
+		}
+		if !b.xmlCached && a.Catalog != nil {
+			b.populateXMLCache(a)
+		}
+		eff := b.EffectType
+		if eff != 66 && (eff != 35 || slot == 0) {
+			continue
+		}
+		mask := 0
+		if a != nil && a.Catalog != nil {
+			if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil {
+				mask, _ = strconv.Atoi(strings.TrimSpace(row["fEffectValB"]))
+			}
+		}
+		if mask == 0 || (mask&slotBit) != 0 {
 			return true
 		}
 	}
@@ -631,7 +647,7 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 		return 0
 	}
 	types := t.BuffTypes(a, nowMS)
-	if _, root := types[36]; root {
+	if _, root := types[36]; root || t.HasBuff(366801, nowMS) {
 		return 0
 	}
 	base := float64(statIntOrDefault(t.Stats, "iSpeed", 180))
@@ -653,7 +669,9 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 			if !b.xmlCached && a.Catalog != nil {
 				b.populateXMLCache(a)
 			}
-			if b.EffectType == 201 && (b.TypeParam == 11 || b.TemplateID == 381203) && b.TemplateID != 358607 {
+			if b.TemplateID == 362107 {
+				delta = pycompat.MustDecimal("-0.5")
+			} else if b.EffectType == 201 && (b.TypeParam == 11 || b.TemplateID == 381203) && b.TemplateID != 358607 {
 				val := cloneDecimal(b.xmlEffValA)
 				if b.Stacks > 1 && b.xmlStackAdd != nil {
 					var mul apd.Decimal
@@ -702,6 +720,13 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 	}
 	mult := math.Max(0, 1.0+bonusSum+slowMin)
 	speed := float64(pycompat.Round(math.Max(0, base*mult+flat)))
+	if ov, ok := t.Behavior.(interface {
+		SpeedOverride(*Arena, *TankActor, int64) (float64, bool)
+	}); ok {
+		if v, active := ov.SpeedOverride(a, t, nowMS); active {
+			return v
+		}
+	}
 	return t.Behavior.Speed(a, t, speed, nowMS)
 }
 
@@ -811,6 +836,13 @@ func (t *TankActor) CombatStat(a *Arena, key string, nowMS int64) *apd.Decimal {
 			flatPost = append(flatPost, delta)
 		}
 	}
+	for _, other := range a.ActorsInOrder() {
+		if ext, ok := other.Behavior.(TargetStatLoanProvider); ok {
+			if delta := ext.TargetStatLoanDelta(t, key, nowMS); delta != nil {
+				flatPost = append(flatPost, delta)
+			}
+		}
+	}
 	var lower *apd.Decimal
 	if key != "iArmor" && key != "iEgArmor" {
 		lower = pycompat.DecimalFromInt(0)
@@ -883,9 +915,8 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 		stacks = min(stacksMax, existing.Stacks+1)
 	}
 	instID := a.NewObjectID(ObjectTypeBuff)
-	version := 1
+	version := t.BuffVersions[spec.TemplateID] + 1
 	if existing != nil {
-		version = existing.Version + 1
 		a.EmitPacket(EncodeBuffRemove(uint32(t.ID), existing.InstID))
 		t.Buffs.Delete(existing.InstID)
 	}
@@ -1139,10 +1170,44 @@ func (t *TankActor) RestoreHP(a *Arena, raw *apd.Decimal, src *TankActor, nowMS 
 	if !t.Alive || t.InStasis(nowMS) {
 		return combatmath.HealResult{}, nil
 	}
+	if t.HasBuff(510610, nowMS) {
+		return combatmath.HealResult{}, nil
+	}
+	amount := raw
+	if t.HasBuff(510901, nowMS) {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Mul(&tmp, amount, pycompat.MustDecimal("1.3"))
+		amount = &tmp
+	}
+	healBonus := t.AttrBonus(a, []int{21}, nowMS)
+	mult := pycompat.DecimalFromInt(1)
+	if healBonus != nil && healBonus.Sign() != 0 {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Add(&tmp, mult, healBonus)
+		if tmp.Sign() < 0 {
+			mult = pycompat.DecimalFromInt(0)
+		} else {
+			mult = &tmp
+		}
+	}
+	var scaled apd.Decimal
+	_ = a.DecCtx.Mul(&scaled, amount, mult)
+	var wounds []*apd.Decimal
+	for _, tmpl := range []int{
+		343111, 343112, 343113, 343114, 343115, 343116, 343117, 343118, 343119, 343120,
+		364102, 364105, 364106, 364107, 334111, 368102, 368311,
+		305100, 305101, 305102, 305301, 380121, 380122, 380123, 380124, 380125,
+	} {
+		if t.HasBuff(tmpl, nowMS) {
+			wounds = append(wounds, pycompat.MustDecimal("0.3"))
+			break
+		}
+	}
 	res, err := a.Calc.Heal(combatmath.HealInput{
-		Raw:   raw,
-		HP:    t.HP,
-		MaxHP: t.MaxHP,
+		Raw:             &scaled,
+		HP:              t.HP,
+		MaxHP:           t.MaxHP,
+		WoundReductions: wounds,
 	})
 	if err != nil {
 		return combatmath.HealResult{}, err
@@ -1294,7 +1359,7 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		sourceBonus = behBonus
 	}
 	reductions := append([]*apd.Decimal(nil), opts.Reductions...)
-	if !opts.IgnoreReductions {
+	if !opts.IgnoreReductions && !target.HasBuff(306341, nowMS) {
 		if target.HasBuff(330305, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.99"))
 		}
@@ -1310,6 +1375,108 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		if target.HasBuff(322305, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
+		if inst, ok := t.BuffByTemplate(340104, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if !opts.Basic && t.HasBuff(378302, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if inst, ok := t.BuffByTemplate(388411, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if school == combatmath.SchoolPhysical {
+			if inst, ok := t.BuffByTemplate(388112, nowMS); ok {
+				var d apd.Decimal
+				_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.05"), pycompat.DecimalFromInt(int64(inst.Stacks)))
+				reductions = append(reductions, &d)
+			}
+		}
+		if opts.Basic && target.HasBuff(380401, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(387302, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if inst, ok := target.BuffByTemplate(387314, nowMS); ok {
+			var d apd.Decimal
+			_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.05"), pycompat.DecimalFromInt(int64(max(1, inst.Stacks))))
+			reductions = append(reductions, &d)
+		}
+		if !opts.Basic && target.HasBuff(389305, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+	} else if target.HasBuff(306341, nowMS) || opts.IgnoreReductions {
+		reductions = nil
+	}
+	reductionPct := opts.ReductionPct
+	addArmorRed := func(val string) {
+		if reductionPct == nil {
+			reductionPct = pycompat.MustDecimal(val)
+			return
+		}
+		var sum apd.Decimal
+		_ = a.DecCtx.Add(&sum, reductionPct, pycompat.MustDecimal(val))
+		reductionPct = &sum
+	}
+	if school == combatmath.SchoolPhysical {
+		if target.HasBuff(306101, nowMS) {
+			addArmorRed("0.2")
+		}
+		if target.HasBuff(306311, nowMS) {
+			addArmorRed("0.4")
+		}
+	} else {
+		if target.HasBuff(306102, nowMS) {
+			addArmorRed("0.2")
+		}
+		if target.HasBuff(306321, nowMS) {
+			addArmorRed("0.4")
+		}
+	}
+	incomingBonus := opts.IncomingBonus
+	addIncoming := func(val string) {
+		if incomingBonus == nil {
+			incomingBonus = pycompat.MustDecimal(val)
+			return
+		}
+		var sum apd.Decimal
+		_ = a.DecCtx.Add(&sum, incomingBonus, pycompat.MustDecimal(val))
+		incomingBonus = &sum
+	}
+	if target.HasBuff(303305, nowMS) {
+		addIncoming("0.3")
+	}
+	if target.HasBuff(510841, nowMS) {
+		addIncoming("0.15")
+	}
+	if (target.HasBuff(381131, nowMS) && target.HasBuff(381132, nowMS)) ||
+		(target.HasBuff(381412, nowMS) && target.HasBuff(381415, nowMS)) {
+		addIncoming("0.1")
+	}
+	if target.HasBuff(321113, nowMS) {
+		addIncoming("0.25")
+	}
+	if opts.Basic && target.HasBuff(379412, nowMS) {
+		addIncoming("0.25")
+	}
+	if target.HasBuff(358505, nowMS) {
+		addIncoming("0.15")
+	}
+	if opts.Basic && target.HasBuff(384337, nowMS) {
+		addIncoming("0.5")
+	}
+	if opts.Basic && target.HasBuff(314101, nowMS) && target.MaxHP.Sign() > 0 {
+		var missing, ratio, red apd.Decimal
+		_ = a.DecCtx.Sub(&missing, target.MaxHP, target.HP)
+		_ = a.DecCtx.Quo(&ratio, &missing, target.MaxHP)
+		_ = a.DecCtx.Mul(&red, &ratio, pycompat.MustDecimal("-0.6"))
+		if incomingBonus == nil {
+			incomingBonus = &red
+		} else {
+			var sum apd.Decimal
+			_ = a.DecCtx.Add(&sum, incomingBonus, &red)
+			incomingBonus = &sum
+		}
 	}
 	penPct := opts.PenetrationPct
 	if attr34 := t.AttrBonus(a, []int{34}, nowMS); attr34 != nil && attr34.Sign() != 0 {
@@ -1321,6 +1488,24 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 			penPct = attr34
 		}
 	}
+	if school == combatmath.SchoolPhysical && t.HasBuff(358913, nowMS) {
+		base := pycompat.DecimalFromInt(0)
+		if penPct != nil {
+			base = penPct
+		}
+		var sub apd.Decimal
+		_ = a.DecCtx.Sub(&sub, base, pycompat.MustDecimal("0.15"))
+		penPct = &sub
+	}
+	if school == combatmath.SchoolPhysical && t.HasBuff(377121, nowMS) {
+		base := pycompat.DecimalFromInt(0)
+		if penPct != nil {
+			base = penPct
+		}
+		var add apd.Decimal
+		_ = a.DecCtx.Add(&add, base, pycompat.MustDecimal("0.5"))
+		penPct = &add
+	}
 	if penPct != nil && penPct.Sign() < 0 {
 		penPct = pycompat.DecimalFromInt(0)
 	}
@@ -1329,19 +1514,19 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		School:                    school,
 		Armor:                     armor,
 		ArmorConstant:             opts.ArmorConstant,
-		ReductionPct:              opts.ReductionPct,
+		ReductionPct:              reductionPct,
 		ReductionFlat:             opts.ReductionFlat,
 		PenetrationPct:            penPct,
 		PenetrationFlat:           penFlat,
 		SourceConditionMultiplier: sourceBonus,
 		OutgoingBonus:             nil,
-		IncomingBonus:             opts.IncomingBonus,
+		IncomingBonus:             incomingBonus,
 		Reductions:                reductions,
 		Critical:                  opts.Critical,
 		CanCritical:               opts.CanCrit && school != combatmath.SchoolTrue,
 		CriticalMultiplier:        opts.CriticalMultiplier,
 		Immune:                    target.DamageImmune(a, t, opts, nowMS),
-		InverseArmor:              opts.InverseArmor,
+		InverseArmor:              opts.InverseArmor || (opts.Basic && t.HasBuff(379113, nowMS)),
 	})
 	if err != nil {
 		return HitOutcome{}, err
@@ -1513,6 +1698,7 @@ func (t *TankActor) Shoot(a *Arena, dest geometry.Point, opts ShootOptions, nowM
 		Lifesteal:        opts.Lifesteal,
 		Reflected:        opts.Reflected,
 		Proc:             opts.Proc,
+		InverseArmor:     opts.InverseArmor,
 		CriticalDisplay:  opts.CriticalDisplay,
 		Context:          opts.Context,
 		Tag:              opts.Tag,
@@ -1687,6 +1873,7 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 			Basic:            proj.Basic,
 			BulletID:         proj.ID,
 			Reflected:        proj.Reflected,
+			InverseArmor:     proj.InverseArmor,
 			Lifesteal:        proj.Lifesteal,
 			AttackerAP:       proj.AttackerAP,
 			SourceGeneration: proj.SourceGeneration,
@@ -1849,7 +2036,7 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 
 	case protocol.MsgCBattleSkill:
 		in, err := DecodeSkillInput(payload)
-		if err != nil || in.SceneID != a.SceneID || t.Blocked(a, "attack", nowMS) {
+		if err != nil || in.SceneID != a.SceneID || t.Blocked(a, "skill:"+strconv.Itoa(int(in.Slot)), nowMS) {
 			return
 		}
 		slot := int(in.Slot)

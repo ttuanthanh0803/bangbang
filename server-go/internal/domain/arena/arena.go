@@ -211,6 +211,7 @@ type Arena struct {
 	Catalog       *gamedata.Catalog
 	Clock         clock.Clock
 	DecCtx        *pycompat.DecimalContext
+	ForcedBasicActor int
 	Calc          *combatmath.Calculator
 	RNG           RNG
 	Deadlines     *DeadlineRegistry

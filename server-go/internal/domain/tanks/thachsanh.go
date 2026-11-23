@@ -1,0 +1,301 @@
+package tanks
+
+import (
+	"math"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
+)
+
+var thachSanhSlots = map[int]int{0: 338100, 1: 338201, 2: 338301, 10: 338101}
+var thachSanhSpace = []int{338302, 338303, 338304, 338305, 338306}
+
+type thachRoll struct {
+	generation int
+}
+
+// ThachSanhBehavior implements tank 10000063 (Thach Sanh).
+type ThachSanhBehavior struct {
+	arena.BaseBehavior
+	roll *thachRoll
+}
+
+// NewThachSanhBehavior constructs a ThachSanh tank behavior.
+func NewThachSanhBehavior() arena.TankBehavior {
+	return &ThachSanhBehavior{}
+}
+
+func (t *ThachSanhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	skill := thachSanhSlots[slot]
+	if slot == 0 && self.HasBuff(338302, nowMS) {
+		skill = 338311
+	}
+	emitCooldownSlot(a, self, skill, slot, -1, self.CooldownEnd(slot), 0, changed)
+}
+
+func (t *ThachSanhBehavior) emitBasicSlot(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.emitCD(a, self, 0, true, nowMS)
+	t.emitCD(a, self, 0, false, nowMS)
+}
+
+func (t *ThachSanhBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	applyBuffIDs(a, self, self, nowMS, 338411, 338412, 338413)
+	t.emitBasicSlot(a, self, nowMS)
+}
+
+func (t *ThachSanhBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
+	if buff != nil && buff.TemplateID == 338302 {
+		t.emitBasicSlot(a, self, nowMS)
+	}
+}
+
+func (t *ThachSanhBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
+	return t.BaseBehavior.Blocked(a, self, action, nowMS) || t.roll != nil
+}
+
+func (t *ThachSanhBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	if t.roll == nil {
+		return
+	}
+	t.roll = nil
+	self.Position = intPoint(self.PositionAt(nowMS))
+	self.Motion = nil
+	self.ForcedUntil.Set(nowMS)
+	emitMoveScene(a, self, self.Position, 0, 5)
+	removeBuffIDs(a, self, nowMS, 338106)
+}
+
+func (t *ThachSanhBehavior) reward(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
+	if !self.Alive || self.Generation != gen {
+		return
+	}
+	applyBuffIDs(a, self, self, nowMS, 338421)
+	if self.HasBuff(338305, nowMS) {
+		for _, tmpl := range thachSanhSpace {
+			var endMS int64
+			for _, b := range self.Buffs.Values() {
+				if b.TemplateID == tmpl {
+					endMS = b.End.AtMS
+				}
+			}
+			if endMS > nowMS {
+				applyBuffDur(a, self, self, tmpl, endMS-nowMS+5000, nowMS)
+			}
+		}
+		applyBuffIDs(a, self, self, nowMS, 338405, 338406)
+		self.SetCooldown(10, 338101, 0)
+		t.emitCD(a, self, 10, false, nowMS)
+	}
+}
+
+func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) {
+	raw := proj.Raw
+	if proj.SkillTemplate == 338201 {
+		if budget, ok := proj.Context.(map[arena.ActorGenKey]*apd.Decimal); ok && budget != nil {
+			key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
+			used := budget[key]
+			if used == nil {
+				used = pycompat.DecimalFromInt(0)
+			}
+			capAmt := decSub(a.DecCtx, decMulStr(a.DecCtx, proj.Power, "2.25"), used)
+			if capAmt.Sign() < 0 {
+				capAmt = pycompat.DecimalFromInt(0)
+			}
+			if raw.Cmp(capAmt) > 0 {
+				raw = capAmt
+			}
+			budget[key] = decAdd(a.DecCtx, used, raw)
+		}
+	}
+	if raw.Sign() > 0 {
+		wasAlive := target.Alive
+		var ls *apd.Decimal
+		if proj.SourceGeneration == self.Generation {
+			ls = proj.Lifesteal
+		}
+		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
+			School:    combatmath.SchoolPhysical,
+			Basic:     proj.Basic,
+			Lifesteal: ls,
+		}, nowMS)
+		if wasAlive && !target.Alive {
+			t.reward(a, self, proj.SourceGeneration, nowMS)
+		}
+	}
+	if proj.SkillTemplate == 338201 {
+		applyBuffIDs(a, self, target, nowMS, 338202)
+	}
+}
+
+func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
+	switch proj.SkillTemplate {
+	case 338100, 338311, 338201:
+	default:
+		return false
+	}
+	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	type contact struct {
+		f float64
+		a *arena.TankActor
+	}
+	var contacts []contact
+	for _, tgt := range a.ActorsInOrder() {
+		if tgt.Alive && tgt.Camp != self.Camp && !proj.HasHit(tgt.ID) {
+			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
+				contacts = append(contacts, contact{f: f, a: tgt})
+			}
+		}
+	}
+	for i := 0; i < len(contacts); i++ {
+		for j := i + 1; j < len(contacts); j++ {
+			if contacts[j].f < contacts[i].f || (contacts[j].f == contacts[i].f && contacts[j].a.ID < contacts[i].a.ID) {
+				contacts[i], contacts[j] = contacts[j], contacts[i]
+			}
+		}
+	}
+	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
+	for _, c := range contacts {
+		if hasWall && c.f >= wallFrac {
+			break
+		}
+		proj.RecordHit(c.a.ID)
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		t.hitTarget(a, self, c.a, proj, nowMS)
+		if proj.SkillTemplate != 338311 {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+			return true
+		}
+	}
+	if nowMS >= proj.Finish.AtMS || hasWall {
+		a.UnregisterProjectile(proj.ID)
+		if hasWall {
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+		} else {
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		}
+		return true
+	}
+	proj.Previous.Set(nowMS)
+	ownerID := self.ID
+	a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+		if owner, ok := ar.Actor(ownerID); ok {
+			owner.FlightStep(ar, proj, dueMS)
+		} else {
+			ar.UnregisterProjectile(proj.ID)
+		}
+	})
+	return true
+}
+
+func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	slot := req.Slot
+	skillID, ok := thachSanhSlots[slot]
+	if !ok || !self.Alive || t.roll != nil || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) {
+		return false
+	}
+	if slot != 10 && self.Blocked(a, "attack", nowMS) {
+		return false
+	}
+	start := ptFromInt(req.Start)
+	dest := ptFromInt(req.Dest)
+	if slot != 2 && (!a.Map.Inside(dest) || start == dest) {
+		return false
+	}
+	baseCD := int64(8000)
+	switch slot {
+	case 0:
+		baseCD = self.FireIntervalMS(a, nowMS)
+	case 2:
+		baseCD = 30000
+	}
+	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	t.emitCD(a, self, slot, false, nowMS)
+	power := self.CombatStat(a, "iAttack", nowMS)
+	switch slot {
+	case 0:
+		critChance, _ := self.AttrBonus(a, []int{27}, nowMS).Float64()
+		if critChance > 1 {
+			critChance = 1
+		}
+		critical := a.RNG.Float64() < critChance
+		ratio := pycompat.DecimalFromInt(1)
+		if critical {
+			ratio = decAdd(a.DecCtx, pycompat.DecimalFromInt(2), self.AttrBonus(a, []int{31}, nowMS))
+			if ratio.Cmp(pycompat.DecimalFromInt(1)) < 0 {
+				ratio = pycompat.DecimalFromInt(1)
+			}
+		}
+		tmpl := 338100
+		if self.HasBuff(338302, nowMS) {
+			tmpl = 338311
+		}
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate:   tmpl,
+			School:          combatmath.SchoolPhysical,
+			Basic:           true,
+			Raw:             decMul(a.DecCtx, decMulStr(a.DecCtx, power, "1.5"), ratio),
+			Start:           &start,
+			Power:           power,
+			SpeedMultiplier: 1.5,
+			Lifesteal:       self.AttrBonus(a, []int{28}, nowMS),
+		}, nowMS)
+	case 1:
+		budget := make(map[arena.ActorGenKey]*apd.Decimal)
+		for _, off := range []float64{-15, -7.5, 0, 7.5, 15} {
+			aim := angleStepDest(start, dest, off, 600)
+			self.Shoot(a, aim, arena.ShootOptions{
+				SkillTemplate: 338201,
+				School:        combatmath.SchoolPhysical,
+				Raw:           decMulStr(a.DecCtx, power, "1.5"),
+				Start:         &start,
+				Power:         power,
+				Context:       budget,
+			}, nowMS)
+		}
+	case 2:
+		_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, self.MaxHP, "0.25"), self, nowMS)
+		applyBuffIDs(a, self, self, nowMS, thachSanhSpace...)
+		t.emitBasicSlot(a, self, nowMS)
+	case 10:
+		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		for _, b := range self.Buffs.Values() {
+			row := buffRow(a.Catalog, b.TemplateID)
+			et := rowInt(row, "nEffectType", 0)
+			if row["iAspect"] == "-1" && (et == 30 || et == 35 || et == 36 || et == 66 || (et == 201 && row["nTypeParam"] == "11" && rowDec(row, "fEffectValA", "0").Sign() < 0)) {
+				self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
+			}
+		}
+		self.SetCooldown(1, 338201, 0)
+		t.emitCD(a, self, 1, false, nowMS)
+		applyBuffIDs(a, self, self, nowMS, 338103, 338104, 338105, 338106)
+		rollDest := geometry.PointAt(start, dest, 264.0/geometry.Dist(start, dest))
+		dur := self.SetMotion(a, body, rollDest, 720, 0, 4, nowMS)
+		if self.Motion != nil {
+			self.ForcedUntil.Set(self.Motion.End.AtMS)
+			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 4)
+			emitSkillScene(a, self, 338101, start, self.Motion.Dest, 0)
+		}
+		roll := &thachRoll{generation: self.Generation}
+		t.roll = roll
+		ownerID := self.ID
+		a.Queue(nowMS+dur, func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(ownerID)
+			if ok && t.roll == roll {
+				cur.PrepareDisplacement(ar, dueMS, false, false)
+				t.Interrupt(ar, cur, "roll_end", dueMS)
+			}
+		})
+	}
+	return true
+}

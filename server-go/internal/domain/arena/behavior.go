@@ -111,6 +111,7 @@ type FlightProjectile struct {
 	Lifesteal        *apd.Decimal
 	Reflected        bool
 	Proc             bool
+	InverseArmor     bool
 	DashID           uint32
 	Hits             []int
 	HitsGen          []ActorGenKey
@@ -162,6 +163,7 @@ type ShootOptions struct {
 	ThroughWalls    bool
 	Reflected       bool
 	Proc            bool
+	InverseArmor    bool
 	CriticalDisplay bool
 	Context         any
 	Tag             string
@@ -245,6 +247,11 @@ type BorrowedKitHost interface {
 // StatLoanProvider marks actors providing/receiving temporary flat stat loans (e.g., Groot link).
 type StatLoanProvider interface {
 	StatLoanDelta(statKey string, nowMS int64) *apd.Decimal
+}
+
+// TargetStatLoanProvider marks actors imposing temporary flat stat loans onto another actor.
+type TargetStatLoanProvider interface {
+	TargetStatLoanDelta(target *TankActor, statKey string, nowMS int64) *apd.Decimal
 }
 
 // MapActorRect marks static map actors/destructible obstacles using an axis-aligned collision rect.

@@ -1,0 +1,481 @@
+package tanks
+
+import (
+	"math"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
+)
+
+var kiritoSlots = map[int]int{0: 371100, 1: 371201, 2: 371301, 10: 371401}
+
+type kiritoCast struct {
+	slot       int
+	skill      int
+	start      geometry.Point
+	dest       geometry.Point
+	power      *apd.Decimal
+	end        arena.Deadline
+	previous   arena.Deadline
+	hits       map[arena.ActorGenKey]bool
+	wall       bool
+	objects    []uint32
+	visObj     uint32
+	generation int
+}
+
+// KiritoBehavior implements tank 10000096 (Kirito).
+type KiritoBehavior struct {
+	arena.BaseBehavior
+	ready          *kiritoCast
+	dash           *kiritoCast
+	vanish         *kiritoCast
+	passiveReadyAt arena.Deadline
+}
+
+// NewKiritoBehavior constructs a Kirito tank behavior.
+func NewKiritoBehavior() arena.TankBehavior {
+	return &KiritoBehavior{}
+}
+
+func (t *KiritoBehavior) Init(a *arena.Arena, self *arena.TankActor) {
+	a.RegisterDeadline(&t.passiveReadyAt)
+}
+
+func (t *KiritoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	skill := kiritoSlots[slot]
+	if slot == 0 && self.HasBuff(371121, nowMS) {
+		skill = 371131
+	}
+	emitCooldownSlot(a, self, skill, slot, -1, self.CooldownEnd(slot), 0, changed)
+}
+
+func (t *KiritoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.ready, t.dash, t.vanish = nil, nil, nil
+	t.passiveReadyAt.Clear()
+	applyBuffIDs(a, self, self, nowMS, 371101, 371102)
+	t.emitCD(a, self, 0, true, nowMS)
+}
+
+func (t *KiritoBehavior) rescue(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.passiveReadyAt.Set(nowMS + 30000)
+	self.SetCooldown(1, 371201, 0)
+	self.SetCooldown(10, 371401, 0)
+	applyBuffIDs(a, self, self, nowMS, 371111, 371113)
+	t.emitCD(a, self, 1, false, nowMS)
+	t.emitCD(a, self, 10, false, nowMS)
+}
+
+func (t *KiritoBehavior) PreventLethalHit(a *arena.Arena, self *arena.TankActor, _ combatmath.HitResult, _ *arena.TankActor, _ arena.DamageOptions, nowMS int64) (*apd.Decimal, bool) {
+	if self.Alive && nowMS >= t.passiveReadyAt.AtMS {
+		t.rescue(a, self, nowMS)
+		return self.HP, true
+	}
+	return nil, false
+}
+
+func (t *KiritoBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	applyBuffIDs(a, self, self, nowMS, 371121, 371122, 371123, 371124)
+	t.emitCD(a, self, 0, true, nowMS)
+}
+
+func (t *KiritoBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
+	if buff == nil {
+		return
+	}
+	if buff.TemplateID == 371121 {
+		self.RemoveBuffByTemplate(a, 371122, nowMS)
+		t.emitCD(a, self, 0, true, nowMS)
+	}
+	if buff.TemplateID == 371111 && buff.End.Active && nowMS >= buff.End.AtMS && self.Alive {
+		applyBuffIDs(a, self, self, nowMS, 371114)
+	}
+}
+
+func (t *KiritoBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, school combatmath.School, nowMS int64) {
+	out := dealSchoolDamage(a, self, target, raw, school, 371100, nowMS)
+	if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive {
+		t.empower(a, self, nowMS)
+	}
+}
+
+func (t *KiritoBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
+	if t.ready != nil || t.vanish != nil {
+		return 0, true
+	}
+	return 0, false
+}
+
+func (t *KiritoBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
+	return t.ready != nil || t.vanish != nil || t.dash != nil || t.BaseBehavior.Blocked(a, self, action, nowMS)
+}
+
+func (t *KiritoBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, nowMS int64) bool {
+	if t.vanish == nil {
+		return false
+	}
+	src, ok := a.Actor(spec.SourceID)
+	return ok && src.Camp != self.Camp
+}
+
+func (t *KiritoBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow bool, nowMS int64) bool {
+	return t.vanish != nil
+}
+
+func (t *KiritoBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
+	return t.vanish != nil
+}
+
+func (t *KiritoBehavior) DamageImmune(a *arena.Arena, self, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) bool {
+	return t.vanish != nil
+}
+
+func (t *KiritoBehavior) endVanish(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	cast := t.vanish
+	t.vanish = nil
+	if cast == nil {
+		return
+	}
+	removeBuffIDs(a, self, nowMS, 371306, 371401, 371302)
+	for _, id := range cast.objects {
+		a.RemoveObject(id, true)
+	}
+	self.SyncSpeed(a, nowMS)
+}
+
+func (t *KiritoBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	if t.vanish != nil && self.Alive {
+		return
+	}
+	if t.ready != nil {
+		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(t.ready.skill)))
+		t.ready = nil
+	}
+	if t.dash != nil {
+		t.dash = nil
+		self.Position = intPoint(self.PositionAt(nowMS))
+		self.Motion = nil
+		self.ForcedUntil.Clear()
+		removeBuffIDs(a, self, nowMS, 371201)
+	}
+	if !self.Alive {
+		t.endVanish(a, self, nowMS)
+	}
+	self.SyncSpeed(a, nowMS)
+}
+
+func (t *KiritoBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.ready != nil && self.SkillSealed(a, t.ready.slot, nowMS) {
+		t.Interrupt(a, self, "sealed", nowMS)
+	}
+}
+
+func (t *KiritoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
+	if proj.SkillTemplate != 371100 && proj.SkillTemplate != 371131 {
+		return false
+	}
+	piercingStep(a, self, proj, nowMS, false, 36.0, func(tgt *arena.TankActor) {
+		current := self.Alive && proj.SourceGeneration == self.Generation
+		var ls *apd.Decimal
+		if proj.SkillTemplate == 371131 && current {
+			ls = pycompat.MustDecimal("0.25")
+		}
+		out, _ := self.Damage(a, tgt, proj.Raw, arena.DamageOptions{
+			School:    combatmath.SchoolPhysical,
+			Basic:     true,
+			SkillID:   proj.SkillTemplate,
+			Lifesteal: ls,
+		}, nowMS)
+		if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && current && proj.SkillTemplate == 371131 {
+			applyBuffIDs(a, self, self, nowMS, 371132)
+		}
+	})
+	return true
+}
+
+func (t *KiritoBehavior) carry(a *arena.Arena, self, tgt *arena.TankActor, cast *kiritoCast, nowMS int64) {
+	if !tgt.Alive || tgt.CCImmune(a, false, nowMS) {
+		return
+	}
+	curPos := tgt.PositionAt(nowMS)
+	start := ptFromInt(tgt.StopPosition(a, nowMS, false))
+	dest := cast.dest
+	hitWall := cast.wall
+	if frac, hw := a.Map.WallContact(start, dest, 36, nil, false); hw {
+		dest = geometry.PointAt(start, dest, math.Max(0, frac-0.0001))
+		hitWall = true
+	}
+	if tgt.Behavior != nil {
+		tgt.Behavior.Interrupt(a, tgt, "carry", nowMS)
+	}
+	if start != curPos {
+		tgt.Position = intPoint(start)
+		tgt.Motion = nil
+		emitMoveScene(a, tgt, tgt.Position, 0, 5)
+	}
+	dur := tgt.SetMotion(a, start, dest, 1200, 0, 1, nowMS)
+	tgt.ForcedUntil.Set(nowMS + dur)
+	applyBuffIDs(a, self, tgt, nowMS, 371221)
+	if tgt.Motion != nil {
+		emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 1200, 1)
+	}
+	mRef := tgt.Motion
+	ownerID := self.ID
+	tID := tgt.ID
+	tGen := tgt.Generation
+	endMS := nowMS + dur
+	t.stepWall(a, ownerID, tID, tGen, cast.generation, cast.power, mRef, endMS, hitWall, nowMS+min64(20, dur))
+}
+
+func (t *KiritoBehavior) stepWall(a *arena.Arena, ownerID, tID, tGen, srcGen int, power *apd.Decimal, mRef *arena.MotionState, endMS int64, hitWall bool, atMS int64) {
+	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		tgt, okT := ar.Actor(tID)
+		if !ok || !okT || !tgt.Alive || tgt.Generation != tGen {
+			return
+		}
+		if tgt.Motion != mRef {
+			tgt.RemoveBuffByTemplate(ar, 371221, dueMS)
+			return
+		}
+		if dueMS < endMS {
+			t.stepWall(ar, ownerID, tID, tGen, srcGen, power, mRef, endMS, hitWall, min64(dueMS+20, endMS))
+			return
+		}
+		tgt.RemoveBuffByTemplate(ar, 371221, dueMS)
+		if hitWall {
+			dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.45"), combatmath.SchoolPhysical, 371201, dueMS)
+			applyBuffIDs(ar, cur, tgt, dueMS, 371232)
+			if cur.Alive && cur.Generation == srcGen {
+				_, _ = cur.RestoreHP(ar, power, cur, dueMS)
+				t.empower(ar, cur, dueMS)
+			}
+		}
+	})
+}
+
+func (t *KiritoBehavior) stepDash(a *arena.Arena, ownerID int, cast *kiritoCast, atMS int64) {
+	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		if !ok || t.dash != cast || !cur.Alive {
+			return
+		}
+		start := cur.PositionAt(cast.previous.AtMS)
+		end := cur.PositionAt(dueMS)
+		if cur.Motion != nil && cur.Motion.Dest != cast.dest {
+			cast.dest = cur.Motion.Dest
+			cast.wall = true
+		}
+		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
+			if cast.hits[key] {
+				continue
+			}
+			if _, okC := arena.ActorContact(start, end, tgt, cast.previous.AtMS, dueMS, geometry.TankContactRadius); !okC {
+				continue
+			}
+			cast.hits[key] = true
+			t.hit(ar, cur, tgt, cast.power, combatmath.SchoolPhysical, dueMS)
+			if ar.Finished() {
+				break
+			}
+			t.carry(ar, cur, tgt, cast, dueMS)
+		}
+		if cur.Motion == nil || dueMS >= cur.Motion.End.AtMS || dueMS >= cast.end.AtMS {
+			t.dash = nil
+			removeBuffIDs(ar, cur, dueMS, 371201)
+		} else {
+			cast.previous.Set(dueMS)
+			t.stepDash(ar, ownerID, cast, min64(dueMS+20, cast.end.AtMS))
+		}
+	})
+}
+
+func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	slot := req.Slot
+	skillID, ok := kiritoSlots[slot]
+	if !ok || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) {
+		return false
+	}
+	start := ptFromInt(req.Start)
+	dest := ptFromInt(req.Dest)
+	if ((slot == 0 || slot == 1) && start == dest) || (slot == 10 && (!a.Map.Inside(dest) || geometry.Dist(start, dest) > 360)) {
+		return false
+	}
+	power := self.CombatStat(a, "iAttack", nowMS)
+	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
+	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	if slot == 0 {
+		enh := self.HasBuff(371121, nowMS)
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate: 371100,
+			School:        combatmath.SchoolPhysical,
+			Basic:         true,
+			Raw:           power,
+			Start:         &start,
+		}, nowMS)
+		if enh {
+			ang := math.Atan2(dest.Y-start.Y, dest.X-start.X)
+			for _, deg := range []float64{-144, -72, 72, 144} {
+				rad := ang + deg*math.Pi/180.0
+				aim := geometry.Point{X: float64(pycompat.Round(start.X + 480*math.Cos(rad))), Y: float64(pycompat.Round(start.Y + 480*math.Sin(rad)))}
+				self.Shoot(a, aim, arena.ShootOptions{
+					SkillTemplate: 371131,
+					School:        combatmath.SchoolPhysical,
+					Basic:         true,
+					Raw:           decMulStr(a.DecCtx, power, "0.75"),
+					Start:         &start,
+				}, nowMS)
+			}
+			self.RemoveBuffByTemplate(a, 371121, nowMS)
+		}
+		t.emitCD(a, self, 0, false, nowMS)
+		return true
+	}
+	ownerID := self.ID
+	if slot == 1 {
+		dDest := aimedPoint(start, dest, 336, true)
+		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		wHit := false
+		if frac, hw := a.Map.WallContact(body, dDest, 36, nil, false); hw {
+			dDest = geometry.PointAt(body, dDest, math.Max(0, frac-0.0001))
+			wHit = true
+		}
+		dur := self.SetMotion(a, body, dDest, 1200, 0, 3, nowMS)
+		self.ForcedUntil.Set(nowMS + dur)
+		fDest := dDest
+		if self.Motion != nil {
+			fDest = self.Motion.Dest
+		}
+		cast := &kiritoCast{
+			slot:       1,
+			dest:       fDest,
+			hits:       make(map[arena.ActorGenKey]bool),
+			power:      power,
+			wall:       wHit || geometry.Dist(dDest, fDest) > 0.1,
+			generation: self.Generation,
+		}
+		cast.previous.Set(nowMS)
+		cast.end.Set(nowMS + dur)
+		a.RegisterDeadline(&cast.previous, &cast.end)
+		t.dash = cast
+		t.stepDash(a, ownerID, cast, nowMS+min64(20, dur))
+		applyBuffDur(a, self, self, 371201, dur, nowMS)
+		emitMoveScene(a, self, intPoint(fDest), 1200, 3)
+		t.emitCD(a, self, 1, false, nowMS)
+		return true
+	}
+	if slot == 2 {
+		self.PrepareDisplacement(a, nowMS, false, false)
+		self.Position = intPoint(self.PositionAt(nowMS))
+		self.Motion = nil
+		cDest := dest
+		if dest == start || (dest.X == 0 && dest.Y == 0) {
+			cDest = geometry.Point{X: start.X + 224, Y: start.Y}
+		}
+		cast := &kiritoCast{slot: 2, start: start, dest: cDest, power: power}
+		t.vanish = cast
+		applyBuffIDs(a, self, self, nowMS, 371306)
+		applyBuffDur(a, self, self, 371302, 1500, nowMS)
+		id := a.AddObject(371301, self.Camp, self.ID, intPoint(start))
+		cast.objects = append(cast.objects, id)
+		for idx := 0; idx < 15; idx++ {
+			cIdx := idx
+			a.Queue(nowMS+int64(idx*100), func(ar *arena.Arena, dueMS int64) {
+				cur, ok := ar.Actor(ownerID)
+				if !ok || t.vanish != cast || !cur.Alive {
+					return
+				}
+				tgts := areaEnemyTargets(ar, cur, cast.start, 216, dueMS)
+				if len(tgts) > 0 {
+					raw := new(apd.Decimal)
+					_ = ar.DecCtx.Quo(raw, decMulStr(ar.DecCtx, cast.power, "0.4"), pycompat.DecimalFromInt(int64(len(tgts))))
+					for _, tgt := range tgts {
+						t.hit(ar, cur, tgt, raw, combatmath.SchoolPhysical, dueMS)
+						applyBuffIDs(ar, cur, tgt, dueMS, 371312, 371313, 371314)
+					}
+				}
+				if cIdx == 14 {
+					emitSkillReadyScene(ar, cur, 371321, cast.start, cast.dest, 0)
+				}
+			})
+		}
+		a.Queue(nowMS+1500, func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(ownerID)
+			if !ok || t.vanish != cast || !cur.Alive {
+				return
+			}
+			t.endVanish(ar, cur, dueMS)
+			emitSkillScene(ar, cur, 371321, cast.start, cast.dest, 0)
+			tgts := stripEnemyTargets(ar, cur, cast.start, cast.dest, 224, 300, dueMS)
+			if len(tgts) > 0 {
+				n := pycompat.DecimalFromInt(int64(len(tgts)))
+				for _, tgt := range tgts {
+					missing := decSub(ar.DecCtx, tgt.MaxHP, tgt.HP)
+					raw1 := new(apd.Decimal)
+					_ = ar.DecCtx.Quo(raw1, decMulStr(ar.DecCtx, cast.power, "1.75"), n)
+					raw2 := new(apd.Decimal)
+					_ = ar.DecCtx.Quo(raw2, decMulStr(ar.DecCtx, missing, "0.2"), n)
+					t.hit(ar, cur, tgt, raw1, combatmath.SchoolPhysical, dueMS)
+					t.hit(ar, cur, tgt, raw2, combatmath.SchoolTrue, dueMS)
+					applyBuffIDs(ar, cur, tgt, dueMS, 371305, 371307)
+				}
+			}
+			obj := ar.AddObject(371308, cur.Camp, cur.ID, intPoint(cast.start))
+			ar.Queue(dueMS+100, func(a2 *arena.Arena, _ int64) { a2.RemoveObject(obj, false) })
+		})
+		t.emitCD(a, self, 2, false, nowMS)
+		self.SyncSpeed(a, nowMS)
+		return true
+	}
+	self.PrepareDisplacement(a, nowMS, false, false)
+	self.Position = intPoint(self.PositionAt(nowMS))
+	self.Motion = nil
+	cast := &kiritoCast{slot: 10, skill: 371401, dest: dest, power: power}
+	vID := a.AddObject(371411, self.Camp, self.ID, intPoint(dest))
+	cast.visObj = vID
+	t.ready = cast
+	a.Queue(nowMS+450, func(ar *arena.Arena, _ int64) {
+		ar.RemoveObject(cast.visObj, t.vanish == cast)
+	})
+	a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		if !ok || t.ready != cast || !cur.Alive {
+			return
+		}
+		t.ready = nil
+		bStart := cur.PositionAt(dueMS)
+		bDest := cur.BlinkDestination(ar, bStart, cast.dest, dueMS)
+		cur.Position = bDest
+		cur.Motion = nil
+		cur.ForcedUntil.Set(dueMS)
+		cast.dest = ptFromInt(bDest)
+		t.vanish = cast
+		applyBuffIDs(ar, cur, cur, dueMS, 371401)
+		emitMoveScene(ar, cur, bDest, 0, 5)
+		id1 := ar.AddObject(371402, cur.Camp, cur.ID, intPoint(bStart))
+		ar.Queue(dueMS+700, func(a2 *arena.Arena, _ int64) { a2.RemoveObject(id1, false) })
+		id2 := ar.AddObject(371404, cur.Camp, cur.ID, bDest)
+		cast.objects = append(cast.objects, id2)
+		cur.SyncSpeed(ar, dueMS)
+		ar.Queue(dueMS+500, func(a2 *arena.Arena, lMS int64) {
+			c2, ok2 := a2.Actor(ownerID)
+			if !ok2 || t.vanish != cast || !c2.Alive {
+				return
+			}
+			t.endVanish(a2, c2, lMS)
+			for _, tgt := range areaEnemyTargets(a2, c2, cast.dest, 144, lMS) {
+				applyBuffIDs(a2, c2, tgt, lMS, 371405)
+				t.hit(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "1.27"), combatmath.SchoolPhysical, lMS)
+			}
+		})
+	})
+	emitSkillReadyScene(a, self, 371401, start, dest, 0)
+	t.emitCD(a, self, 10, false, nowMS)
+	self.SyncSpeed(a, nowMS)
+	return true
+}

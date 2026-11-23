@@ -1,0 +1,330 @@
+package tanks
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/cockroachdb/apd/v3"
+
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
+)
+
+var swordGodSlots = map[int]int{0: 355100, 1: 355201, 2: 355301, 10: 355401}
+
+type swordGodCast struct {
+	dest  geometry.Point
+	power *apd.Decimal
+	speed float64
+}
+
+// SwordGodBehavior implements tank 10000081 (Kiem Than).
+type SwordGodBehavior struct {
+	arena.BaseBehavior
+	eCount      int
+	eNextCharge arena.Deadline
+	ready       *swordGodCast
+	nearby      bool
+	walkPrev    arena.Deadline
+	walkEnd     arena.Deadline
+	walkNextAt  arena.Deadline
+	walkDist    float64
+}
+
+// NewSwordGodBehavior constructs a SwordGod tank behavior.
+func NewSwordGodBehavior() arena.TankBehavior {
+	return &SwordGodBehavior{
+		eCount: 3,
+	}
+}
+
+func (t *SwordGodBehavior) Init(a *arena.Arena, self *arena.TankActor) {
+	a.RegisterDeadline(&t.eNextCharge, &t.walkPrev, &t.walkEnd, &t.walkNextAt)
+}
+
+func (t *SwordGodBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	cnt := int8(-1)
+	var next int64
+	if slot == 1 {
+		cnt = int8(t.eCount)
+		next = t.eNextCharge.AtMS
+	}
+	emitCooldownSlot(a, self, swordGodSlots[slot], slot, cnt, self.CooldownEnd(slot), next, false)
+}
+
+func (t *SwordGodBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	if self.InStasis(nowMS) {
+		return
+	}
+	old := self.MP
+	next := old + delta
+	if next < 0 {
+		next = 0
+	} else if next > 100 {
+		next = 100
+	}
+	self.MP = next
+	if delta > 0 {
+		t.walkEnd.Set(nowMS + 2000)
+	}
+	if next != old {
+		a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(next)})
+	}
+}
+
+func (t *SwordGodBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	self.MP = 0
+	t.ready = nil
+	t.nearby = false
+	t.walkPrev.Set(nowMS)
+	t.walkEnd.Set(nowMS + 2000)
+	t.walkNextAt.Clear()
+	t.walkDist = 0
+	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: 0})
+	t.stepAura(a, self.ID, self.Generation, nowMS)
+}
+
+func (t *SwordGodBehavior) stepAura(a *arena.Arena, ownerID, gen int, atMS int64) {
+	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		if !ok || !cur.Alive || cur.Generation != gen {
+			return
+		}
+		t.nearby = len(areaEnemyTargets(ar, cur, cur.PositionAt(dueMS), 360, dueMS)) > 0
+		t.stepAura(ar, ownerID, gen, dueMS+1000)
+		cur.SyncSpeed(ar, dueMS)
+	})
+}
+
+func (t *SwordGodBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
+	_, ok36 := self.BuffTypes(a, nowMS)[36]
+	if t.nearby && !ok36 {
+		base := float64(rowInt(self.Stats, "iSpeed", 180))
+		return base + float64(pycompat.Round(base*0.25)), true
+	}
+	return 0, false
+}
+
+func (t *SwordGodBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	t.ready = nil
+}
+
+func (t *SwordGodBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
+		for t.eCount < 3 && nowMS >= t.eNextCharge.AtMS {
+			t.eCount++
+			if t.eCount < 3 {
+				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 6000))
+			} else {
+				t.eNextCharge.Clear()
+			}
+		}
+		t.emitCD(a, self, 1)
+	}
+	dist := 0.0
+	if self.Alive && self.Motion != nil && self.Motion.Kind == 0 {
+		start := max64(self.Motion.Begin.AtMS, t.walkPrev.AtMS)
+		finish := min64(nowMS, self.Motion.End.AtMS)
+		if finish > start && self.Motion.End.AtMS > self.Motion.Begin.AtMS {
+			dist = geometry.Dist(self.Motion.Start, self.Motion.Dest) * float64(finish-start) / float64(self.Motion.End.AtMS-self.Motion.Begin.AtMS)
+		}
+	}
+	if dist > 0 {
+		t.walkDist += dist
+		t.walkEnd.Set(nowMS + 2000)
+		if t.walkDist >= 120 && nowMS >= t.walkNextAt.AtMS {
+			t.walkDist -= 120
+			t.walkNextAt.Set(nowMS + 1000)
+			t.resource(a, self, 5, nowMS)
+		}
+	} else if self.Alive && nowMS >= t.walkEnd.AtMS {
+		t.walkDist = 0
+		t.resource(a, self, -100, nowMS)
+	}
+	t.walkPrev.Set(nowMS)
+}
+
+func (t *SwordGodBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
+	if proj.SkillTemplate != 355201 {
+		return false
+	}
+	piercingStep(a, self, proj, nowMS, false, geometry.TankContactRadius, func(target *arena.TankActor) {
+		cast, _ := proj.Context.(*swordGodCast)
+		dist := math.Min(840.0, geometry.Dist(proj.Start, target.PositionAt(nowMS)))
+		dDec := pycompat.MustDecimal(fmt.Sprintf("%v", dist))
+		step := new(apd.Decimal)
+		_ = a.DecCtx.Quo(step, dDec, pycompat.DecimalFromInt(840))
+		raw := decMul(a.DecCtx, cast.power, decAdd(a.DecCtx, pycompat.DecimalFromInt(1), step))
+		out, _ := self.Damage(a, target, raw, arena.DamageOptions{
+			School:      combatmath.SchoolPhysical,
+			SkillID:     355201,
+			IgnoreArmor: true,
+		}, nowMS)
+		if a.Finished() {
+			return
+		}
+		if !target.IsNPC {
+			applyBuffIDs(a, self, target, nowMS, 355202)
+		}
+		if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive && self.Generation == proj.SourceGeneration {
+			prevVer := self.BuffVersion(355204)
+			applyBuffIDs(a, self, self, nowMS, 355204)
+			ver := self.BuffVersion(355204)
+			if ver != prevVer && self.HasBuff(355204, nowMS) && self.BuffSource(355204) == self.ID {
+				t.stepRefund(a, self.ID, self.Generation, ver, 0, nowMS+300)
+			}
+		}
+	})
+	return true
+}
+
+func (t *SwordGodBehavior) stepRefund(a *arena.Arena, ownerID, gen, ver, idx int, atMS int64) {
+	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		if !ok || !cur.Alive || cur.Generation != gen || cur.BuffVersion(355204) != ver {
+			return
+		}
+		if idx < 4 {
+			t.stepRefund(ar, ownerID, gen, ver, idx+1, dueMS+300)
+		}
+		t.resource(ar, cur, 5, dueMS)
+	})
+}
+
+func (t *SwordGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	slot := req.Slot
+	skillID, ok := swordGodSlots[slot]
+	if !ok || !self.Alive || nowMS < self.CooldownEnd(slot) {
+		return false
+	}
+	if slot != 10 && (self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS)) {
+		return false
+	}
+	start := ptFromInt(req.Start)
+	dest := ptFromInt(req.Dest)
+	if ((slot == 0 || slot == 1) && start == dest) || (slot == 1 && (t.eCount == 0 || t.ready != nil)) {
+		return false
+	}
+	energy := self.MP
+	eDec := pycompat.DecimalFromInt(int64(energy))
+	step := new(apd.Decimal)
+	_ = a.DecCtx.Quo(step, decMulStr(a.DecCtx, eDec, "0.25"), pycompat.DecimalFromInt(100))
+	power := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), decAdd(a.DecCtx, pycompat.DecimalFromInt(1), step))
+	ownerID := self.ID
+	if slot == 0 {
+		self.SetCooldown(0, 355100, nowMS+self.FireIntervalMS(a, nowMS))
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate: 355100,
+			School:        combatmath.SchoolPhysical,
+			Basic:         true,
+			Raw:           power,
+			Start:         &start,
+		}, nowMS)
+		t.emitCD(a, self, 0)
+		return true
+	}
+	if slot == 1 {
+		t.eCount--
+		if !t.eNextCharge.Active {
+			t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+		}
+		self.SetCooldown(1, 355201, nowMS+skillCooldown(a, 2000))
+		step5 := new(apd.Decimal)
+		_ = a.DecCtx.Quo(step5, decMulStr(a.DecCtx, eDec, "0.5"), pycompat.DecimalFromInt(100))
+		cast := &swordGodCast{
+			dest:  dest,
+			power: decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), decAdd(a.DecCtx, pycompat.DecimalFromInt(1), step5)),
+			speed: 1.0 + 0.5*float64(energy)/100.0,
+		}
+		t.ready = cast
+		a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
+			cur, ok := ar.Actor(ownerID)
+			if !ok || t.ready != cast || !cur.Alive {
+				return
+			}
+			t.ready = nil
+			cStart := cur.PositionAt(dueMS)
+			cur.Shoot(ar, cast.dest, arena.ShootOptions{
+				SkillTemplate:   355201,
+				School:          combatmath.SchoolPhysical,
+				Raw:             zeroDecimal(),
+				Start:           &cStart,
+				ThroughWalls:    true,
+				SpeedMultiplier: cast.speed,
+				Context:         cast,
+			}, dueMS)
+		})
+		t.resource(a, self, -100, nowMS)
+		applyBuffIDs(a, self, self, nowMS, 355211)
+		t.emitCD(a, self, 1)
+		return true
+	}
+	baseCD := int64(10000)
+	if slot == 2 {
+		baseCD = 25000
+	}
+	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	t.emitCD(a, self, slot)
+	if slot == 2 {
+		for _, tgt := range areaEnemyTargets(a, self, start, 1200, nowMS) {
+			if tgt.IsNPC || tgt.HasBuff(355301, nowMS) {
+				continue
+			}
+			applyBuffIDs(a, self, tgt, nowMS, 355301)
+			if !tgt.HasBuff(355301, nowMS) || tgt.BuffSource(355301) != self.ID {
+				continue
+			}
+			tID := tgt.ID
+			tGen := tgt.Generation
+			ver := tgt.BuffVersion(355301)
+			a.Queue(nowMS+1500, func(ar *arena.Arena, dueMS int64) {
+				cur, ok := ar.Actor(ownerID)
+				tgt2, okT := ar.Actor(tID)
+				if !ok || !okT || !tgt2.Alive || tgt2.Generation != tGen || tgt2.BuffVersion(355301) != ver {
+					return
+				}
+				marked := tgt2.HasBuff(355202, dueMS) && tgt2.BuffSource(355202) == cur.ID
+				missing := decSub(ar.DecCtx, tgt2.MaxHP, tgt2.HP)
+				removeBuffIDs(ar, tgt2, dueMS, 355301)
+				if marked {
+					removeBuffIDs(ar, tgt2, dueMS, 355202)
+				}
+				mult := "1"
+				if marked {
+					mult = "3"
+				}
+				dealSchoolDamage(ar, cur, tgt2, decMulStr(ar.DecCtx, power, mult), combatmath.SchoolPhysical, 355301, dueMS)
+				dealSchoolDamage(ar, cur, tgt2, decMulStr(ar.DecCtx, missing, "0.15"), combatmath.SchoolTrue, 355301, dueMS)
+				applyBuffIDs(ar, cur, tgt2, dueMS, 355305)
+			})
+		}
+		return true
+	}
+	self.Cleanse(a, nowMS)
+	t.resource(a, self, 50, nowMS)
+	applyBuffIDs(a, self, self, nowMS, 355403)
+	emitSkillScene(a, self, 355401, start, start, 0)
+	for _, tgt := range areaEnemyTargets(a, self, start, 196, nowMS) {
+		dealSchoolDamage(a, self, tgt, power, combatmath.SchoolPhysical, 355401, nowMS)
+		if a.Finished() {
+			return true
+		}
+		applyBuffIDs(a, self, tgt, nowMS, 355406)
+		if tgt.Alive && !tgt.CCImmune(a, false, nowMS) {
+			origin := ptFromInt(tgt.PrepareDisplacement(a, nowMS, true, false))
+			aimTgt := origin
+			if origin == start {
+				aimTgt = geometry.Point{X: start.X + 1, Y: start.Y}
+			}
+			pDest := aimedPoint(start, aimTgt, geometry.Dist(start, origin)+240, true)
+			dur := tgt.SetMotion(a, origin, pDest, 720, 0, 1, nowMS)
+			tgt.ForcedUntil.Set(nowMS + dur)
+			if tgt.Motion != nil {
+				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 720, 1)
+			}
+		}
+	}
+	return true
+}

@@ -19,24 +19,186 @@ func NewBehavior(tankID int, cat *gamedata.Catalog) arena.TankBehavior {
 	switch tankID {
 	case 10000001:
 		return newIronManBehavior(cat)
+	case 10000002:
+		return NewGrootBehavior()
+	case 10000003:
+		return NewPandaBehavior(cat)
+	case 10000008:
+		return NewSpiderBehavior()
 	case 10000019:
 		return newGundamBehavior(cat)
+	case 10000029:
+		return NewChopperBehavior(cat)
+	case 10000030:
+		return NewDarkKnightBehavior()
+	case 10000031:
+		return NewCaptainBehavior()
+	case 10000032:
+		return newTeddyBehavior(cat)
+	case 10000033:
+		return newPeaBehavior(cat)
+	case 10000034:
+		return NewHulkBehavior()
+	case 10000035:
+		return NewPegasusBehavior()
+	case 10000036:
+		return NewWukongBehavior()
+	case 10000037:
+		return newHuluBehavior(cat)
+	case 10000038:
+		return NewGhostBehavior()
+	case 10000039:
+		return newThorBehavior(cat)
+	case 10000040:
+		return NewWolfBehavior()
+	case 10000041:
+		return NewLegolasBehavior()
+	case 10000042:
+		return NewSongokuBehavior()
+	case 10000043:
+		return NewGiongBehavior()
+	case 10000044:
+		return NewNarutoBehavior()
+	case 10000045:
+		return newSpongeBehavior(cat)
+	case 10000046:
+		return NewLuffyBehavior()
+	case 10000047:
+		return newPikachuBehavior(cat)
 	case 10000048:
 		return newAssassinBehavior(cat)
+	case 10000049:
+		return NewTransformerBehavior()
+	case 10000050:
+		return NewTimeHunterBehavior()
+	case 10000051:
+		return NewSonTinhBehavior()
 	case 10000052:
 		return newPumpkinBehavior(cat)
+	case 10000053:
+		return NewSupermanBehavior()
 	case 10000054:
 		return newNoelBehavior(cat)
 	case 10000055:
 		return newKakashiBehavior(cat)
 	case 10000056:
 		return newQuanVuBehavior(cat)
+	case 10000057:
+		return newDraculaBehavior(cat)
+	case 10000058:
+		return newMedusaBehavior(cat)
+	case 10000059:
+		return NewPhoenixBehavior()
+	case 10000060:
+		return NewMinionBehavior()
+	case 10000061:
+		return NewAngelBehavior()
+	case 10000062:
+		return NewOptimusBehavior()
+	case 10000063:
+		return NewThachSanhBehavior()
+	case 10000064:
+		return NewIchigoBehavior()
+	case 10000065:
+		return NewMermaidBehavior()
+	case 10000066:
+		return NewEdwinaBehavior()
+	case 10000067:
+		return NewZhaoYunBehavior()
+	case 10000069:
+		return newScorpionBehavior(cat)
+	case 10000070:
+		return NewDeadpoolBehavior()
+	case 10000071:
+		return newJokerBehavior(cat)
+	case 10000072:
+		return newApocalypseBehavior(cat)
+	case 10000073:
+		return NewBaymaxBehavior()
+	case 10000074:
+		return newDiaoChanBehavior(cat)
+	case 10000075:
+		return NewLuBuBehavior()
+	case 10000076:
+		return newKanekiBehavior(cat)
+	case 10000077:
+		return NewZoroBehavior()
+	case 10000078:
+		return NewMikasaBehavior()
 	case 10000079:
 		return newThuyTinhBehavior(cat)
+	case 10000080:
+		return NewDoraemonBehavior()
+	case 10000081:
+		return NewSwordGodBehavior()
+	case 10000082:
+		return NewNezhaBehavior()
+	case 10000083:
+		return NewStrangeBehavior()
+	case 10000084:
+		return newZhugeBehavior(cat)
+	case 10000085:
+		return NewAthenaBehavior()
+	case 10000086:
+		return newFoxBehavior(cat)
+	case 10000087:
+		return newErlangBehavior(cat)
+	case 10000088:
+		return NewGilgameshBehavior()
+	case 10000089:
+		return newStarLordBehavior(cat)
+	case 10000090:
+		return newNatsuBehavior(cat)
+	case 10000091:
+		return NewCaoCaoBehavior()
+	case 10000092:
+		return NewHadesBehavior()
+	case 10000093:
+		return NewSasukeBehavior()
+	case 10000094:
+		return NewLacLongQuanBehavior()
+	case 10000095:
+		return NewKurumiBehavior()
+	case 10000096:
+		return NewKiritoBehavior()
+	case 10000097:
+		return newMagnetoBehavior(cat)
+	case 10000098:
+		return newSimayiBehavior(cat)
+	case 10000099:
+		return NewMulanBehavior()
 	case 10000100:
 		return newPantherBehavior(cat)
+	case 10000101:
+		return newSniperBehavior(cat)
+	case 10000102:
+		return NewSaitamaBehavior()
+	case 10000103:
+		return NewOxBehavior()
+	case 10000104:
+		return newFalconBehavior(cat)
+	case 10000105:
+		return newFireGodBehavior(cat)
+	case 10000106:
+		return newElsaBehavior(cat)
+	case 10000107:
+		return newHikariBehavior(cat)
+	case 10000108:
+		return NewShadowbladeBehavior()
+	case 10000109:
+		return NewStoneGodBehavior()
 	case 10000110:
 		return newAquamanBehavior(cat)
+	case 10000111:
+		return newTsubasaBehavior(cat)
+	case 10000112:
+		return newChuDuBehavior(cat)
+	case 10000113:
+		return NewTimeGoddessBehavior()
+	case 10000114:
+		return NewNightWingBehavior()
+	case 10000115:
+		return NewDaredevilBehavior()
 	default:
 		return &arena.BaseBehavior{}
 	}

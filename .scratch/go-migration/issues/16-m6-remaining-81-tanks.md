@@ -1,6 +1,6 @@
 # 16: M6 — 81 Tank còn lại (epic)
 
-Status: needs-triage
+Status: done
 Blocked by: 12
 Spec: ../spec.md
 
