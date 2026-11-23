@@ -1,6 +1,6 @@
 # 15: M5 — Map mode, PvE ch1–9, World Boss (epic)
 
-Status: needs-triage
+Status: done
 Blocked by: 13
 Spec: ../spec.md
 

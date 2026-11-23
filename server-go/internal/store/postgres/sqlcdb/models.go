@@ -6,6 +6,8 @@ package sqlcdb
 
 import (
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type BoosterProfile struct {
@@ -149,6 +151,28 @@ type ProfileSetting struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
+type PveProgress struct {
+	ProfileID        int64     `json:"profile_id"`
+	Clears           int32     `json:"clears"`
+	BestGrade        int16     `json:"best_grade"`
+	SecondPetEarned  bool      `json:"second_pet_earned"`
+	SecondPetPending bool      `json:"second_pet_pending"`
+	PendingV3        int32     `json:"pending_v3"`
+	MapsJson         []byte    `json:"maps_json"`
+	HardMapsJson     []byte    `json:"hard_maps_json"`
+	LastRun          string    `json:"last_run"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type PveStamina struct {
+	ProfileID int64     `json:"profile_id"`
+	Thew      int32     `json:"thew"`
+	ThewBuy   int32     `json:"thew_buy"`
+	ThewVip   int32     `json:"thew_vip"`
+	Tickets   int32     `json:"tickets"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type RankEntry struct {
 	SeasonID  int32  `json:"season_id"`
 	EntryKey  string `json:"entry_key"`
@@ -193,4 +217,24 @@ type User struct {
 	Disabled     bool      `json:"disabled"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type WorldBossContribution struct {
+	RoundID         int64  `json:"round_id"`
+	ProfileID       int64  `json:"profile_id"`
+	Uuid            string `json:"uuid"`
+	Name            string `json:"name"`
+	Damage          int64  `json:"damage"`
+	AttainedMs      int64  `json:"attained_ms"`
+	RewardDelivered bool   `json:"reward_delivered"`
+}
+
+type WorldBossRound struct {
+	ID       int64       `json:"id"`
+	StartMs  int64       `json:"start_ms"`
+	EndMs    int64       `json:"end_ms"`
+	Hp       int64       `json:"hp"`
+	ClosedMs pgtype.Int8 `json:"closed_ms"`
+	NextMs   pgtype.Int8 `json:"next_ms"`
+	Revision int32       `json:"revision"`
 }
