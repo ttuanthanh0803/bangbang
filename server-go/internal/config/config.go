@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +20,12 @@ type Config struct {
 	HTTPPort          int
 	LogLevel          string
 	LaunchID          string
-	DataDir           string
-	WWWDir            string
-	DatabaseURL       string
+	DataDir            string
+	WWWDir             string
+	AssetR2URL         string
+	AssetFallbackURL   string
+	AssetCacheFallback bool
+	DatabaseURL        string
 	DBMaxConns        int32
 	DBMaxConnLifetime time.Duration
 	DBMaxConnIdleTime time.Duration
@@ -39,9 +43,10 @@ func Defaults() Config {
 		Bind:              "127.0.0.1",
 		HTTPPort:          19083,
 		LogLevel:          "info",
-		DataDir:           "../data",
-		WWWDir:            "../www",
-		DBMaxConns:        25,
+		DataDir:            "../data",
+		WWWDir:             "../www",
+		AssetCacheFallback: true,
+		DBMaxConns:         25,
 		DBMaxConnLifetime: 30 * time.Minute,
 		DBMaxConnIdleTime: 5 * time.Minute,
 		AdvertiseHost:     "127.0.0.1",
@@ -72,6 +77,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.LaunchID, "launch-id", cfg.LaunchID, "launcher instance identifier")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "path to data directory")
 	fs.StringVar(&cfg.WWWDir, "www-dir", cfg.WWWDir, "path to www directory")
+	fs.StringVar(&cfg.AssetR2URL, "asset-r2-url", cfg.AssetR2URL, "base URL of R2 public bucket for missing local assets")
+	fs.StringVar(&cfg.AssetFallbackURL, "asset-fallback-url", cfg.AssetFallbackURL, "optional upstream fallback URL when asset is missing locally and in R2")
+	fs.BoolVar(&cfg.AssetCacheFallback, "asset-cache-fallback", cfg.AssetCacheFallback, "cache fallback-downloaded assets into www-dir")
 	fs.StringVar(&cfg.DatabaseURL, "database-url", cfg.DatabaseURL, "PostgreSQL connection URL")
 	var maxConns int
 	fs.IntVar(&maxConns, "db-max-conns", int(cfg.DBMaxConns), "PostgreSQL pool max connections")
@@ -119,6 +127,19 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	}
 	if v := strings.TrimSpace(getenv("BB_WWW_DIR")); v != "" {
 		cfg.WWWDir = v
+	}
+	if v := strings.TrimSpace(getenv("BB_ASSET_R2_URL")); v != "" {
+		cfg.AssetR2URL = v
+	}
+	if v := strings.TrimSpace(getenv("BB_ASSET_FALLBACK_URL")); v != "" {
+		cfg.AssetFallbackURL = v
+	}
+	if v := strings.TrimSpace(getenv("BB_ASSET_CACHE_FALLBACK")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_ASSET_CACHE_FALLBACK %q: %w", v, err)
+		}
+		cfg.AssetCacheFallback = b
 	}
 	if v := strings.TrimSpace(getenv("BB_DATABASE_URL")); v != "" {
 		cfg.DatabaseURL = v
@@ -192,6 +213,26 @@ func (c Config) Validate() error {
 		if !isLoopbackHost(host) {
 			return fmt.Errorf("pprof-addr %q must bind to loopback (127.0.0.1, localhost, or ::1)", c.PprofAddr)
 		}
+	}
+	if err := validateOptionalHTTPURL("asset-r2-url", c.AssetR2URL); err != nil {
+		return err
+	}
+	if err := validateOptionalHTTPURL("asset-fallback-url", c.AssetFallbackURL); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateOptionalHTTPURL(flagName, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", flagName, raw, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid %s %q: must use http or https scheme with a non-empty host", flagName, raw)
 	}
 	return nil
 }

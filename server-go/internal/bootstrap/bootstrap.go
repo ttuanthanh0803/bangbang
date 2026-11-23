@@ -137,16 +137,19 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	handler := httpserver.NewMux(httpserver.Options{
-		Pool:            pool,
-		Catalog:         cat,
-		AuthSvc:         authSvc,
-		WSHandler:       wsHandler,
-		Clock:           clk,
-		Logger:          logger,
-		WWWDir:          cfg.WWWDir,
-		LaunchID:        cfg.LaunchID,
-		SecureCookies:   cfg.SecureCookies,
-		EnableAdminBuff: cfg.EnableAdminBuff,
+		Pool:               pool,
+		Catalog:            cat,
+		AuthSvc:            authSvc,
+		WSHandler:          wsHandler,
+		Clock:              clk,
+		Logger:             logger,
+		WWWDir:             cfg.WWWDir,
+		AssetR2URL:         cfg.AssetR2URL,
+		AssetFallbackURL:   cfg.AssetFallbackURL,
+		AssetCacheFallback: cfg.AssetCacheFallback,
+		LaunchID:           cfg.LaunchID,
+		SecureCookies:      cfg.SecureCookies,
+		EnableAdminBuff:    cfg.EnableAdminBuff,
 		StartedAt: func() int64 {
 			return clk.Since(startedAt).Milliseconds()
 		},

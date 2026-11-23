@@ -6,9 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,8 +27,12 @@ type Options struct {
 	WSHandler       *wsbridge.Handler
 	Clock           clock.Clock
 	Logger          *slog.Logger
-	WWWDir          string
-	LaunchID        string
+	WWWDir             string
+	AssetR2URL         string
+	AssetFallbackURL   string
+	AssetCacheFallback bool
+	AssetHTTPClient    *http.Client
+	LaunchID           string
 	SecureCookies   bool
 	EnableAdminBuff bool
 	StartedAt       func() int64
@@ -48,6 +50,14 @@ func NewMux(opts Options) http.Handler {
 		logger = slog.Default()
 	}
 	startedAt := clk.Now()
+	assets := newAssetServer(assetConfig{
+		WWWDir:        opts.WWWDir,
+		R2URL:         opts.AssetR2URL,
+		FallbackURL:   opts.AssetFallbackURL,
+		CacheFallback: opts.AssetCacheFallback,
+		HTTPClient:    opts.AssetHTTPClient,
+		Logger:        logger,
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -159,55 +169,10 @@ func NewMux(opts Options) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		serveStaticWWW(w, r, opts.WWWDir)
+		assets.ServeHTTP(w, r)
 	})
 
 	return mux
-}
-
-func serveStaticWWW(w http.ResponseWriter, r *http.Request, wwwDir string) {
-	if wwwDir == "" {
-		http.NotFound(w, r)
-		return
-	}
-	reqPath := r.URL.Path
-	if strings.Contains(reqPath, "..") {
-		http.Error(w, "Invalid path", http.StatusBadRequest)
-		return
-	}
-	cleaned := path.Clean("/" + reqPath)
-	if cleaned == "/" || cleaned == "/index.html" {
-		cleaned = "/index.html"
-	}
-	absRoot, err := filepath.Abs(wwwDir)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	target := filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(cleaned, "/")))
-	if !strings.HasPrefix(target, absRoot+string(filepath.Separator)) && target != absRoot {
-		http.Error(w, "Invalid path", http.StatusBadRequest)
-		return
-	}
-
-	if info, err := os.Stat(target); err != nil {
-		if strings.HasSuffix(strings.ToLower(cleaned), ".xml") {
-			writeRaw(w, http.StatusOK, "application/xml; charset=utf-8",
-				[]byte(`<?xml version="1.0" encoding="utf-8"?><config><localDatas></localDatas></config>`))
-			return
-		}
-		http.NotFound(w, r)
-		return
-	} else if info.IsDir() {
-		index := filepath.Join(target, "index.html")
-		if _, err := os.Stat(index); err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		target = index
-	}
-
-	http.ServeFile(w, r, target)
 }
 
 func isAdminPath(raw string) bool {

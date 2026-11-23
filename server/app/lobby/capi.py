@@ -27,7 +27,7 @@ def handle(path_qs: str) -> tuple[bytes, str] | None:
     parsed = urlparse(path_qs)
     path = parsed.path
     name = path.rsplit('/', 1)[-1].lower()
-    qs = parse_qs(parsed.query)
+    qs = {k: [v.split('?', 1)[0] for v in vals] for k, vals in parse_qs(parsed.query).items()}
 
     from server.app.lobby.character_info import http as character_http
 
@@ -41,19 +41,16 @@ def handle(path_qs: str) -> tuple[bytes, str] | None:
     if guild_response is not None:
         return guild_response
 
-    # The native ShopHttpManager uses queryUrl at the site root, not /capi.
-    # Expose only the two implemented cosmetic categories at that alias.
-    if not path.startswith('/capi') and not (
-        path == '/goodsshopquery.php' and qs.get('gt', [''])[0] in ('3', '9')
-    ):
+    # Allow Flash/HTML5 root/*.php endpoints as well as /capi/*.
+    if not path.startswith('/capi') and not name.endswith('.php'):
         return None
 
-    if name in ('goodsshopquery.php', 'cshopquery.php') and qs.get('gt', [''])[0] in ('3', '9'):
+    if name == 'goodsshopquery.php' or (name == 'cshopquery.php' and 'gt' in qs):
         from server.app.economy.cosmetic_shop import shop_query
 
         return shop_query(qs), 'application/xml; charset=utf-8'
 
-    if path == '/capi/normalshopquery.php':
+    if name == 'normalshopquery.php':
         from server.app.economy.normal_shop import public_catalog
 
         return _json(public_catalog())

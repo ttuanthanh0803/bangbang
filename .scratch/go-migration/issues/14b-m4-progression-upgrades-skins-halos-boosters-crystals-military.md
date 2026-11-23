@@ -1,6 +1,6 @@
 # 14b: M4 — Tank Upgrade, Skins, Halos, Boosters, Crystals & Military Rank
 
-Status: ready-for-agent
+Status: done
 Blocked by: 14a
 Parent: 14
 Spec: ../spec.md

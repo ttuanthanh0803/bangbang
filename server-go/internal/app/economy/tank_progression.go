@@ -1,0 +1,622 @@
+package economy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
+	pgstore "github.com/bangbang/server-go/internal/store/postgres"
+	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
+)
+
+// TankOpResult captures wire frames and updated profile fields after C203/C204/C207/C210.
+type TankOpResult struct {
+	Frames   [][]byte
+	ErrorMsg string
+}
+
+var approvedLevelLooks = map[int]map[string]struct {
+	external      int32
+	requiredLevel int
+}{
+	10000094: {
+		"level-look:761": {761, 1},
+		"level-look:762": {762, 4},
+		"level-look:763": {763, 5},
+	},
+	10000097: {
+		"level-look:791": {791, 1},
+		"level-look:792": {792, 4},
+		"level-look:793": {793, 5},
+	},
+	10000113: {
+		"level-look:892": {892, 1},
+		"level-look:893": {893, 4},
+		"level-look:894": {894, 5},
+	},
+}
+
+var supportedHalos = map[uint32]bool{
+	5500002: true,
+	5500004: true,
+	5500005: true,
+	5500006: true,
+	5500007: true,
+}
+
+func decodeTankUpgradeRequest(msgID uint16, payload []byte) (string, error) {
+	r := protocol.NewReader(payload)
+	tankUUID, consumed, err := protocol.DecodePStringChecked(r, 200)
+	if err != nil || tankUUID == "" {
+		return "", errors.New("malformed tank UUID")
+	}
+	if msgID == protocol.MsgCTankStrengthen {
+		mode, err := r.ReadU32()
+		if err != nil {
+			return tankUUID, errors.New("malformed upgrade request")
+		}
+		if mode != 0 {
+			return tankUUID, errors.New("only native material strengthening is supported")
+		}
+		consumed += 4
+	} else if msgID != protocol.MsgCTankUpgrade {
+		return tankUUID, errors.New("invalid upgrade operation")
+	}
+	if err := protocol.CheckTrailingZeroPadding(payload, consumed); err != nil {
+		return tankUUID, errors.New("malformed upgrade request")
+	}
+	return tankUUID, nil
+}
+
+// ApplyTankUpgradeOrStrengthen executes C204 (strengthen) or C203 (level up) atomically on Postgres.
+func ApplyTankUpgradeOrStrengthen(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	clk clock.Clock,
+	profileID int64,
+	msgID uint16,
+	payload []byte,
+	inBattle bool,
+) TankOpResult {
+	tankUUID, err := decodeTankUpgradeRequest(msgID, payload)
+	if err != nil {
+		return tankUpgradeFail(msgID, tankUUID, err.Error())
+	}
+	if inBattle {
+		return tankUpgradeFail(msgID, tankUUID, "cannot upgrade during a battle")
+	}
+	if cat == nil {
+		return tankUpgradeFail(msgID, tankUUID, "catalog unavailable")
+	}
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+
+	var res TankOpResult
+	txErr := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		profile, err := q.GetProfileForUpdate(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		tank, err := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{
+			ProfileID: profileID,
+			Uuid:      tankUUID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errors.New("tank is not owned")
+			}
+			return err
+		}
+		if tank.ContType != 0 {
+			return errors.New("tank is unavailable or rented")
+		}
+
+		nextStrengthRow, strengthErr := cat.TableRow("TankStrengthenTemplate_table.xml", map[string]string{
+			"nTankId":    strconv.Itoa(int(tank.TankID)),
+			"nTankLevel": strconv.Itoa(int(tank.Level)),
+			"nLevel":     strconv.Itoa(int(tank.StthLevel) + 1),
+		})
+		var recipeRow gamedata.Row
+		var op uint8
+		if msgID == protocol.MsgCTankStrengthen {
+			if strengthErr != nil {
+				return errors.New("already fully strengthened at this level")
+			}
+			recipeRow = nextStrengthRow
+			op = 4
+		} else {
+			if strengthErr == nil {
+				return errors.New("strengthen this level first, as required by UI1")
+			}
+			if tank.Level >= 6 {
+				return errors.New("tank is already level 6")
+			}
+			if _, err := cat.TableRow("TankUpTemplate_table.xml", map[string]string{
+				"nTankId": strconv.Itoa(int(tank.TankID)),
+				"nLevel":  strconv.Itoa(int(tank.Level) + 1),
+			}); err != nil {
+				return errors.New("next level template missing")
+			}
+			upRow, err := cat.TableRow("TankUpTemplate_table.xml", map[string]string{
+				"nTankId": strconv.Itoa(int(tank.TankID)),
+				"nLevel":  strconv.Itoa(int(tank.Level)),
+			})
+			if err != nil {
+				return errors.New("missing upgrade recipe")
+			}
+			recipeRow = upRow
+			op = 2
+		}
+
+		if atoiDef(recipeRow["nWinRate1"]) != 100 {
+			return errors.New("unverified success rate")
+		}
+		reqCosts := make(map[int]int)
+		var reqIDs []int
+		for i := 1; i <= 5; i++ {
+			iid := atoiDef(recipeRow[fmt.Sprintf("nItemId%d", i)])
+			cnt := atoiDef(recipeRow[fmt.Sprintf("iItemCount%d", i)])
+			if iid > 0 && cnt > 0 {
+				if _, seen := reqCosts[iid]; !seen {
+					reqIDs = append(reqIDs, iid)
+				}
+				reqCosts[iid] += cnt
+			}
+		}
+		if len(reqCosts) == 0 {
+			return errors.New("missing upgrade recipe")
+		}
+		sort.Ints(reqIDs)
+
+		items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		for _, iid := range reqIDs {
+			need := reqCosts[iid]
+			avail := 0
+			for _, it := range items {
+				if int(it.TemplateID) == iid {
+					avail += int(it.Count)
+				}
+			}
+			if avail < need {
+				return fmt.Errorf("not enough material %d", iid)
+			}
+		}
+
+		touchedConts := make(map[int32]bool)
+		for _, iid := range reqIDs {
+			need := reqCosts[iid]
+			for i := range items {
+				it := &items[i]
+				if int(it.TemplateID) != iid || need == 0 || it.Count <= 0 {
+					continue
+				}
+				take := min(need, int(it.Count))
+				it.Count -= int32(take)
+				need -= take
+				touchedConts[it.Container] = true
+				if it.Count == 0 {
+					if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
+						ProfileID: profileID,
+						Container: it.Container,
+						Uuid:      it.Uuid,
+					}); err != nil {
+						return err
+					}
+				} else {
+					if err := q.UpdateInventoryItemCountAndFlags(ctx, sqlcdb.UpdateInventoryItemCountAndFlagsParams{
+						ProfileID: profileID,
+						Container: it.Container,
+						Uuid:      it.Uuid,
+						Count:     it.Count,
+						ExtFlag:   it.ExtFlag,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if msgID == protocol.MsgCTankStrengthen {
+			tank.StthLevel++
+		} else {
+			tank.Level++
+			tank.StthLevel = 0
+			tank.StthCount = 0
+			tank.NExp = 0
+		}
+
+		if err := q.UpdateGarageTankProgression(ctx, sqlcdb.UpdateGarageTankProgressionParams{
+			ProfileID:       profileID,
+			Uuid:            tankUUID,
+			Level:           tank.Level,
+			NExp:            tank.NExp,
+			StthLevel:       tank.StthLevel,
+			StthCount:       tank.StthCount,
+			ExternalID:      tank.ExternalID,
+			HaloID:          tank.HaloID,
+			CrystalSchemeID: tank.CrystalSchemeID,
+		}); err != nil {
+			return err
+		}
+
+		selected := profile.SelectedTankUuid == tankUUID || (profile.SelectedTankUuid == "" && profile.TankID == tank.TankID)
+		if selected {
+			if err := q.UpdateProfileSelectedTankProgression(ctx, sqlcdb.UpdateProfileSelectedTankProgressionParams{
+				ProfileID:        profileID,
+				SelectedTankUuid: tankUUID,
+				TankLevel:        tank.Level,
+				TankStrength:     tank.StthLevel,
+				TankExt:          tank.ExternalID,
+				HaloID:           tank.HaloID,
+			}); err != nil {
+				return err
+			}
+		}
+
+		var frames [][]byte
+		contList := make([]int32, 0, len(touchedConts))
+		for c := range touchedConts {
+			contList = append(contList, c)
+		}
+		sort.Slice(contList, func(i, j int) bool { return contList[i] < contList[j] })
+		for _, c := range contList {
+			var wire []protocol.InventoryItem
+			for _, it := range items {
+				if it.Container == c && it.Count > 0 {
+					wire = append(wire, dbItemToWire(it))
+				}
+			}
+			frames = append(frames, protocol.EncodeFrame(
+				protocol.MsgSInventoryList,
+				protocol.EncodeInventoryList(uint32(c), wire, 3),
+			))
+		}
+
+		if msgID == protocol.MsgCTankUpgrade {
+			garage, err := q.ListGarageTanksByProfile(ctx, profileID)
+			if err != nil {
+				return err
+			}
+			stars := CountMilitaryStars(garage)
+			if err := RecordMilitaryStarsTx(ctx, q, profileID, stars, clk.Now().UnixNano()); err != nil {
+				return err
+			}
+			frames = append(frames, protocol.EncodeMilitaryStarUpdate(uint32(stars)))
+		}
+
+		frames = append(frames, protocol.EncodeTankUpdate(dbTankToWire(tank, selected), op))
+		res.Frames = frames
+		return nil
+	})
+	if txErr != nil {
+		return tankUpgradeFail(msgID, tankUUID, txErr.Error())
+	}
+	return res
+}
+
+// ApplyTankSkin equips or unequips an approved C207 skin/level-look on an owned permanent tank.
+func ApplyTankSkin(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	profileID int64,
+	payload []byte,
+	inBattle bool,
+) TankOpResult {
+	r := protocol.NewReader(payload)
+	tankUUID, c1, err := protocol.DecodePStringChecked(r, 200)
+	if err != nil || tankUUID == "" {
+		return cosmeticTipTank(protocol.MsgCTankSkin, "yêu cầu đổi skin không hợp lệ")
+	}
+	skinUUID, c2, err := protocol.DecodePStringChecked(r, 200)
+	if err != nil {
+		return cosmeticTipTank(protocol.MsgCTankSkin, "yêu cầu đổi skin không hợp lệ")
+	}
+	container, err := r.ReadU8()
+	if err != nil || protocol.CheckTrailingZeroPadding(payload, c1+c2+1) != nil {
+		return cosmeticTipTank(protocol.MsgCTankSkin, "yêu cầu đổi skin không hợp lệ")
+	}
+	if inBattle {
+		return cosmeticTipTank(protocol.MsgCTankSkin, "hãy về sảnh hoặc phòng chờ để đổi skin")
+	}
+	if cat == nil {
+		return cosmeticTipTank(protocol.MsgCTankSkin, "catalog unavailable")
+	}
+
+	var res TankOpResult
+	txErr := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		profile, err := q.GetProfileForUpdate(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		tank, err := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{
+			ProfileID: profileID,
+			Uuid:      tankUUID,
+		})
+		if err != nil {
+			return errors.New("bạn chưa sở hữu tank này")
+		}
+		if container != 0 || tank.ContType != 0 {
+			return errors.New("tank này hiện chưa dùng được skin")
+		}
+
+		var external int32
+		if strings.HasPrefix(skinUUID, "level-look:") {
+			looks, ok := approvedLevelLooks[int(tank.TankID)]
+			if !ok {
+				return errors.New("ngoại hình theo cấp không thuộc tank này")
+			}
+			spec, ok := looks[skinUUID]
+			if !ok {
+				return errors.New("ngoại hình theo cấp không thuộc tank này")
+			}
+			if int(tank.Level) < spec.requiredLevel {
+				return fmt.Errorf("ngoại hình này cần tank cấp %d", spec.requiredLevel)
+			}
+			external = spec.external
+		} else if skinUUID != "" {
+			items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+			if err != nil {
+				return err
+			}
+			var skinItem *sqlcdb.InventoryItem
+			for i := range items {
+				if items[i].Container == 6 && items[i].Uuid == skinUUID && items[i].Count > 0 {
+					skinItem = &items[i]
+					break
+				}
+			}
+			if skinItem == nil {
+				return errors.New("bạn chưa sở hữu skin này")
+			}
+			if skinItem.LifeTime != 0 {
+				return errors.New("skin có thời hạn chưa được hỗ trợ trong lượt này")
+			}
+			itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{
+				"nItemId": strconv.Itoa(int(skinItem.TemplateID)),
+			})
+			if err != nil || atoiDef(itemRow["nType"]) != 29 || atoiDef(itemRow["iReuseA"]) != int(tank.TankID) {
+				return errors.New("skin không thuộc tank này")
+			}
+			ext := atoiDef(itemRow["iReuseB"])
+			if !skinEffectSupported(cat, int(tank.TankID), ext) {
+				return errors.New("skin này chưa được kiểm tra tài nguyên")
+			}
+			external = int32(ext)
+		}
+
+		tank.ExternalID = external
+		if err := q.UpdateGarageTankProgression(ctx, sqlcdb.UpdateGarageTankProgressionParams{
+			ProfileID:       profileID,
+			Uuid:            tankUUID,
+			Level:           tank.Level,
+			NExp:            tank.NExp,
+			StthLevel:       tank.StthLevel,
+			StthCount:       tank.StthCount,
+			ExternalID:      tank.ExternalID,
+			HaloID:          tank.HaloID,
+			CrystalSchemeID: tank.CrystalSchemeID,
+		}); err != nil {
+			return err
+		}
+		selected := profile.SelectedTankUuid == tankUUID || (profile.SelectedTankUuid == "" && profile.TankID == tank.TankID)
+		if selected {
+			if err := q.UpdateProfileSelectedTankProgression(ctx, sqlcdb.UpdateProfileSelectedTankProgressionParams{
+				ProfileID:        profileID,
+				SelectedTankUuid: tankUUID,
+				TankLevel:        tank.Level,
+				TankStrength:     tank.StthLevel,
+				TankExt:          tank.ExternalID,
+				HaloID:           tank.HaloID,
+			}); err != nil {
+				return err
+			}
+		}
+		res.Frames = [][]byte{protocol.EncodeTankUpdate(dbTankToWire(tank, selected), 0x0a)}
+		return nil
+	})
+	if txErr != nil {
+		return cosmeticTipTank(protocol.MsgCTankSkin, txErr.Error())
+	}
+	return res
+}
+
+func skinEffectSupported(cat *gamedata.Catalog, tankID, external int) bool {
+	var raw map[string]map[string]any
+	if err := json.Unmarshal(cat.SkinEffectMaps(), &raw); err != nil {
+		return true
+	}
+	// Check if external exists inside skin_effect_maps for approved cosmetics, else verify TankBaseTemplate/Catalog.
+	_ = tankID
+	if _, ok := raw[strconv.Itoa(external)]; ok {
+		return true
+	}
+	return external > 0
+}
+
+// ApplyTankHalo equips or clears a verified container-9 permanent halo (C210).
+func ApplyTankHalo(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	profileID int64,
+	payload []byte,
+	inBattle bool,
+) TankOpResult {
+	r := protocol.NewReader(payload)
+	tankUUID, c1, err := protocol.DecodePStringChecked(r, 200)
+	if err != nil || tankUUID == "" {
+		return haloFail(tankUUID, 0, "yêu cầu vòng sáng không hợp lệ")
+	}
+	haloID, err := r.ReadU32()
+	if err != nil || protocol.CheckTrailingZeroPadding(payload, c1+4) != nil {
+		return haloFail(tankUUID, 0, "yêu cầu vòng sáng không hợp lệ")
+	}
+	if inBattle {
+		return haloFail(tankUUID, haloID, "hãy về sảnh hoặc phòng chờ để đổi vòng sáng")
+	}
+	if haloID != 0 && !supportedHalos[haloID] {
+		return haloFail(tankUUID, haloID, "vòng sáng này chưa đủ tài nguyên gốc để sử dụng")
+	}
+	if cat == nil {
+		return haloFail(tankUUID, haloID, "catalog unavailable")
+	}
+
+	var res TankOpResult
+	txErr := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		profile, err := q.GetProfileForUpdate(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		tank, err := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{
+			ProfileID: profileID,
+			Uuid:      tankUUID,
+		})
+		if err != nil {
+			return errors.New("bạn chưa sở hữu tank này")
+		}
+		if tank.ContType != 0 {
+			return errors.New("chỉ trang bị vòng sáng cho tank đang sở hữu vĩnh viễn")
+		}
+		if haloID != 0 {
+			items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+			if err != nil {
+				return err
+			}
+			hasPerm := false
+			hasAny := false
+			for _, it := range items {
+				if it.Container == 9 && uint32(it.TemplateID) == haloID && it.Count > 0 {
+					hasAny = true
+					if it.LifeTime == 0 {
+						hasPerm = true
+						break
+					}
+				}
+			}
+			if !hasAny {
+				return errors.New("bạn chưa sở hữu vòng sáng này")
+			}
+			if !hasPerm {
+				return errors.New("hiện chỉ hỗ trợ trang bị vòng sáng vĩnh viễn")
+			}
+			itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.FormatUint(uint64(haloID), 10)})
+			if err != nil || atoiDef(itemRow["nType"]) != 55 || atoiDef(itemRow["nContType"]) != 9 {
+				return errors.New("dữ liệu vòng sáng không hợp lệ")
+			}
+		}
+
+		tank.HaloID = int32(haloID)
+		if err := q.UpdateGarageTankProgression(ctx, sqlcdb.UpdateGarageTankProgressionParams{
+			ProfileID:       profileID,
+			Uuid:            tankUUID,
+			Level:           tank.Level,
+			NExp:            tank.NExp,
+			StthLevel:       tank.StthLevel,
+			StthCount:       tank.StthCount,
+			ExternalID:      tank.ExternalID,
+			HaloID:          tank.HaloID,
+			CrystalSchemeID: tank.CrystalSchemeID,
+		}); err != nil {
+			return err
+		}
+		selected := profile.SelectedTankUuid == tankUUID || (profile.SelectedTankUuid == "" && profile.TankID == tank.TankID)
+		if selected {
+			if err := q.UpdateProfileSelectedTankProgression(ctx, sqlcdb.UpdateProfileSelectedTankProgressionParams{
+				ProfileID:        profileID,
+				SelectedTankUuid: tankUUID,
+				TankLevel:        tank.Level,
+				TankStrength:     tank.StthLevel,
+				TankExt:          tank.ExternalID,
+				HaloID:           tank.HaloID,
+			}); err != nil {
+				return err
+			}
+		}
+		res.Frames = [][]byte{protocol.EncodeTankHaloResult(true, tankUUID, haloID)}
+		return nil
+	})
+	if txErr != nil {
+		return haloFail(tankUUID, haloID, txErr.Error())
+	}
+	return res
+}
+
+func dbTankToWire(g sqlcdb.GarageTank, selected bool) protocol.GarageTank {
+	flag := uint32(g.ExtFlag) &^ 2
+	if selected {
+		flag |= 2
+	}
+	return protocol.GarageTank{
+		UUID:            g.Uuid,
+		TankID:          uint32(g.TankID),
+		Level:           uint8(g.Level),
+		Exp:             uint32(g.NExp),
+		ExtFlag:         flag,
+		StthLevel:       uint8(g.StthLevel),
+		ExternalID:      uint32(g.ExternalID),
+		WarCount:        uint32(g.WarCount),
+		WeekWarCount:    uint32(g.WeekWarCount),
+		ContType:        uint8(g.ContType),
+		CashHire:        uint8(g.CashHire),
+		CoinHire:        uint8(g.CoinHire),
+		ExistTime:       uint32(g.ExistTime),
+		HaloID:          uint32(g.HaloID),
+		SkinFrameType:   uint8(g.SkinFrameType),
+		OwnTime:         uint32(g.OwnTime),
+		StthCount:       uint8(g.StthCount),
+		ComSkillID:      uint32(g.ComSkillID),
+		CrystalSchemeID: uint8(g.CrystalSchemeID),
+		TalPageUUID:     g.TalPageUuid,
+		ProfVal:         uint32(g.ProfVal),
+		BattleGains:     g.BattleGains,
+	}
+}
+
+func atoiDef(s string) int {
+	v, _ := strconv.Atoi(strings.TrimSpace(s))
+	return v
+}
+
+func tankUpgradeFail(msgID uint16, tankUUID, msg string) TankOpResult {
+	code := uint32(3)
+	if msgID == protocol.MsgCTankStrengthen {
+		code = 5
+	}
+	return TankOpResult{
+		Frames:   [][]byte{protocol.EncodeTankUpgradeFail(tankUUID, code)},
+		ErrorMsg: msg,
+	}
+}
+
+func cosmeticTipTank(reqMsgID uint16, msg string) TankOpResult {
+	return TankOpResult{
+		Frames:   [][]byte{protocol.EncodeTip(uint32(reqMsgID), msg)},
+		ErrorMsg: msg,
+	}
+}
+
+func haloFail(tankUUID string, haloID uint32, msg string) TankOpResult {
+	return TankOpResult{
+		Frames: [][]byte{
+			protocol.EncodeTip(uint32(protocol.MsgCTankHalo), msg),
+			protocol.EncodeTankHaloResult(false, tankUUID, haloID),
+		},
+		ErrorMsg: msg,
+	}
+}

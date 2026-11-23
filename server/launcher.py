@@ -73,6 +73,14 @@ def main():
     parser.add_argument('--database', type=Path, default=DEFAULT_CONFIG.database)
     parser.add_argument('--state-dir', type=Path, default=DEFAULT_CONFIG.state_dir)
     parser.add_argument('--admin-key', type=Path, default=DEFAULT_CONFIG.admin_key)
+    parser.add_argument('--www-dir', type=Path, default=None)
+    parser.add_argument('--asset-r2-url', default=os.environ.get('BB_ASSET_R2_URL', ''))
+    parser.add_argument(
+        '--asset-prefer-r2',
+        action='store_true',
+        default=os.environ.get('BB_ASSET_PREFER_R2', '').strip().lower() in ('1', 'true', 'yes'),
+    )
+    parser.add_argument('--asset-fallback-url', default=None)
     args = parser.parse_args()
     os.chdir(ROOT)
     if sys.version_info < (3, 11):
@@ -125,6 +133,11 @@ def main():
         print('Đang khởi động. Giữ cửa sổ này trong khi chơi.', flush=True)
         print('Game:', base + '/html5/', flush=True)
         print('Web buff:', base + '/admin/buff/', flush=True)
+        if args.asset_r2_url:
+            print(
+                f'Assets R2: {args.asset_r2_url} (prefer_r2={args.asset_prefer_r2})',
+                flush=True,
+            )
         print('Khóa mở web buff:', args.admin_key.resolve(), flush=True)
         print('Ghi log mặc định TẮT. Có thể bật/tắt trong web buff.', flush=True)
         print('Thoát game về sảnh rồi nhấn Ctrl+C tại đây để dừng.', flush=True)
@@ -170,6 +183,14 @@ def main():
             '--log-level',
             DEFAULT_CONFIG.log_level,
         ]
+        if args.www_dir is not None:
+            sys.argv.extend(['--www-dir', str(args.www_dir.resolve())])
+        if args.asset_r2_url:
+            sys.argv.extend(['--asset-r2-url', args.asset_r2_url])
+        if args.asset_prefer_r2:
+            sys.argv.append('--asset-prefer-r2')
+        if args.asset_fallback_url is not None:
+            sys.argv.extend(['--asset-fallback-url', args.asset_fallback_url])
         try:
             app.main()
         finally:

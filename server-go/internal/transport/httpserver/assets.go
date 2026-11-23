@@ -1,0 +1,370 @@
+package httpserver
+
+import (
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultMaxFallbackBytes = 20 << 20 // 20 MiB
+	defaultNegativeTTL      = 5 * time.Minute
+	maxNegativeEntries      = 4096
+)
+
+type assetConfig struct {
+	WWWDir           string
+	R2URL            string
+	FallbackURL      string
+	CacheFallback    bool
+	HTTPClient       *http.Client
+	MaxFallbackBytes int64
+	NegativeTTL      time.Duration
+	Logger           *slog.Logger
+}
+
+type assetServer struct {
+	wwwDir           string
+	r2URL            string
+	fallbackURL      string
+	cacheFallback    bool
+	client           *http.Client
+	maxFallbackBytes int64
+	negativeTTL      time.Duration
+	logger           *slog.Logger
+
+	mu       sync.Mutex
+	negative map[string]time.Time
+}
+
+func newAssetServer(cfg assetConfig) *assetServer {
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	maxBytes := cfg.MaxFallbackBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxFallbackBytes
+	}
+	negTTL := cfg.NegativeTTL
+	if negTTL <= 0 {
+		negTTL = defaultNegativeTTL
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &assetServer{
+		wwwDir:           cfg.WWWDir,
+		r2URL:            strings.TrimRight(cfg.R2URL, "/"),
+		fallbackURL:      strings.TrimRight(cfg.FallbackURL, "/"),
+		cacheFallback:    cfg.CacheFallback,
+		client:           client,
+		maxFallbackBytes: maxBytes,
+		negativeTTL:      negTTL,
+		logger:           logger,
+		negative:         make(map[string]time.Time),
+	}
+}
+
+func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqPath := r.URL.Path
+	if strings.Contains(reqPath, "..") {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+	cleaned := path.Clean("/" + reqPath)
+	if cleaned == "/" || cleaned == "/index.html" {
+		cleaned = "/index.html"
+	}
+
+	var absRoot string
+	var target string
+	if s.wwwDir != "" {
+		var err error
+		absRoot, err = filepath.Abs(s.wwwDir)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		target = filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(cleaned, "/")))
+		if !isWithinRoot(absRoot, target) && target != absRoot {
+			http.Error(w, "Invalid path", http.StatusBadRequest)
+			return
+		}
+
+		if info, err := os.Stat(target); err == nil {
+			if info.IsDir() {
+				index := filepath.Join(target, "index.html")
+				if _, err := os.Stat(index); err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				target = index
+			}
+			http.ServeFile(w, r, target)
+			return
+		}
+	}
+
+	if s.r2URL != "" && isR2AssetPath(cleaned) {
+		if s.serveFromR2(w, r, cleaned) {
+			return
+		}
+	}
+
+	if s.fallbackURL != "" && isFallbackAssetPath(cleaned) {
+		if s.serveFromFallback(w, r, cleaned, absRoot, target) {
+			return
+		}
+	}
+
+	if strings.HasSuffix(strings.ToLower(cleaned), ".xml") {
+		writeRaw(w, http.StatusOK, "application/xml; charset=utf-8",
+			[]byte(`<?xml version="1.0" encoding="utf-8"?><config><localDatas></localDatas></config>`))
+		return
+	}
+
+	if s.wwwDir == "" && s.r2URL == "" && s.fallbackURL == "" {
+		http.NotFound(w, r)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *assetServer) serveFromR2(w http.ResponseWriter, r *http.Request, cleaned string) bool {
+	method := r.Method
+	if method != http.MethodHead {
+		method = http.MethodGet
+	}
+	req, err := http.NewRequestWithContext(r.Context(), method, s.r2URL+cleaned, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		s.logger.Debug("r2 asset fetch failed", slog.String("path", cleaned), slog.Any("err", err))
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = mime.TypeByExtension(path.Ext(cleaned))
+	}
+	if ctype != "" {
+		w.Header().Set("Content-Type", ctype)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	} else if resp.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("X-Asset-Source", "r2")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, resp.Body)
+	}
+	return true
+}
+
+func (s *assetServer) serveFromFallback(w http.ResponseWriter, r *http.Request, cleaned, absRoot, target string) bool {
+	if s.isNegativelyCached(cleaned) {
+		return false
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.fallbackURL+cleaned, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 BB-asset-fallback")
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		s.logger.Debug("fallback asset fetch failed", slog.String("path", cleaned), slog.Any("err", err))
+		s.recordNegative(cleaned)
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		s.recordNegative(cleaned)
+		return false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, s.maxFallbackBytes+1))
+	if err != nil {
+		s.logger.Debug("fallback asset read failed", slog.String("path", cleaned), slog.Any("err", err))
+		s.recordNegative(cleaned)
+		return false
+	}
+	if int64(len(data)) > s.maxFallbackBytes {
+		s.logger.Warn("fallback asset exceeds size limit",
+			slog.String("path", cleaned),
+			slog.Int64("max_bytes", s.maxFallbackBytes),
+		)
+		s.recordNegative(cleaned)
+		return false
+	}
+
+	if s.cacheFallback && absRoot != "" && isWithinRoot(absRoot, target) {
+		if err := writeAtomicFile(target, data); err != nil {
+			s.logger.Warn("failed to cache fallback asset to disk",
+				slog.String("path", cleaned),
+				slog.String("target", target),
+				slog.Any("err", err),
+			)
+		}
+	}
+
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = mime.TypeByExtension(path.Ext(cleaned))
+	}
+	if ctype != "" {
+		w.Header().Set("Content-Type", ctype)
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Asset-Source", "fallback")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+	return true
+}
+
+func (s *assetServer) isNegativelyCached(cleaned string) bool {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.negative[cleaned]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(s.negative, cleaned)
+		return false
+	}
+	return true
+}
+
+func (s *assetServer) recordNegative(cleaned string) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.negative) >= maxNegativeEntries {
+		for k, exp := range s.negative {
+			if now.After(exp) {
+				delete(s.negative, k)
+			}
+		}
+		if len(s.negative) >= maxNegativeEntries {
+			s.negative = make(map[string]time.Time)
+		}
+	}
+	s.negative[cleaned] = now.Add(s.negativeTTL)
+}
+
+func writeAtomicFile(target string, data []byte) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".asset-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func isWithinRoot(absRoot, target string) bool {
+	return strings.HasPrefix(target, absRoot+string(filepath.Separator))
+}
+
+func isAdminOrAPIPath(cleaned string) bool {
+	return cleaned == "/admin" ||
+		strings.HasPrefix(cleaned, "/admin/") ||
+		cleaned == "/api" ||
+		strings.HasPrefix(cleaned, "/api/")
+}
+
+func isDynamicFlashCub(cleaned string) bool {
+	return cleaned == "/rez/server.cub" || cleaned == "/rez/serverList.cub"
+}
+
+func isR2AssetPath(cleaned string) bool {
+	if isAdminOrAPIPath(cleaned) || isDynamicFlashCub(cleaned) {
+		return false
+	}
+	if strings.HasPrefix(cleaned, "/rez/") ||
+		strings.HasPrefix(cleaned, "/assets/") ||
+		strings.HasPrefix(cleaned, "/html5/assets/") ||
+		strings.HasPrefix(cleaned, "/html5/assets_") ||
+		strings.HasPrefix(cleaned, "/html5/vendor_m82/") {
+		return true
+	}
+	if strings.HasPrefix(cleaned, "/html5/") {
+		rest := strings.TrimPrefix(cleaned, "/html5/")
+		return !strings.Contains(rest, "/") && strings.HasSuffix(rest, "_catalog.json")
+	}
+	if cleaned == "/mdlist.xml" {
+		return true
+	}
+	top := strings.TrimPrefix(cleaned, "/")
+	if strings.Contains(top, "/") {
+		return false
+	}
+	switch strings.ToLower(path.Ext(top)) {
+	case ".dat", ".swf", ".swz", ".cub":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFallbackAssetPath(cleaned string) bool {
+	if isAdminOrAPIPath(cleaned) || isDynamicFlashCub(cleaned) || cleaned == "/html5" || strings.HasPrefix(cleaned, "/html5/") {
+		return false
+	}
+	if strings.HasPrefix(cleaned, "/rez/") {
+		return true
+	}
+	switch strings.ToLower(path.Ext(cleaned)) {
+	case ".swf", ".png", ".jpg", ".dat", ".cub", ".xml":
+		return true
+	default:
+		return false
+	}
+}

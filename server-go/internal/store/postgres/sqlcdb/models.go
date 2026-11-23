@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+type BoosterProfile struct {
+	ProfileID       int64     `json:"profile_id"`
+	StarterReceived bool      `json:"starter_received"`
+	ActiveUuid      string    `json:"active_uuid"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type CrystalProfile struct {
+	ProfileID  int64     `json:"profile_id"`
+	BoardsJson []byte    `json:"boards_json"`
+	Rolls0     int32     `json:"rolls_0"`
+	Rolls1     int32     `json:"rolls_1"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
 type CustomBotSetup struct {
 	ProfileID int64     `json:"profile_id"`
 	Setup     []byte    `json:"setup"`
@@ -91,6 +106,12 @@ type MatchHistory struct {
 	EndedMs   int64  `json:"ended_ms"`
 	Ranked    bool   `json:"ranked"`
 	Summary   []byte `json:"summary"`
+}
+
+type MilitaryRankStamp struct {
+	ProfileID    int64 `json:"profile_id"`
+	Stars        int32 `json:"stars"`
+	AchievedAtNs int64 `json:"achieved_at_ns"`
 }
 
 type Profile struct {

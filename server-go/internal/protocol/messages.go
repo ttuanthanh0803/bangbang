@@ -43,6 +43,25 @@ const (
 	MsgCBuyCosmetic   uint16 = 250
 	MsgCShopV1Request uint16 = 60008
 
+	// Progression client-to-server IDs (14b).
+	MsgCExchangeCrystal   uint16 = 155
+	MsgCBoosterFeed       uint16 = 156
+	MsgCBoosterStrengthen uint16 = 157
+	MsgCBoosterRankUp     uint16 = 158
+	MsgCBoosterTransfer   uint16 = 159
+	MsgCBoosterEquip      uint16 = 166
+	MsgCTankUpgrade       uint16 = 203
+	MsgCTankStrengthen    uint16 = 204
+	MsgCTankSkin          uint16 = 207
+	MsgCTankHalo          uint16 = 210
+	MsgCCrystalList       uint16 = 423
+	MsgCCrystalSaveBoard  uint16 = 424
+	MsgCCrystalRenameBoard uint16 = 425
+	MsgCCrystalSell       uint16 = 426
+	MsgCCrystalEquipBoard uint16 = 427
+	MsgCCrystalCraft      uint16 = 430
+	MsgCCrystalQueryLimit uint16 = 560
+
 	// Battle client-to-server message IDs.
 	MsgCBattleMove   uint16 = 501
 	MsgCBattleSkill  uint16 = 503
@@ -64,11 +83,25 @@ const (
 	MsgSAvatarUpdate     uint16 = 1023
 	MsgSSettingFlags     uint16 = 1036
 	MsgSCurrencyUpdate   uint16 = 1039
+	MsgSCrystalLimit     uint16 = 1045
 	MsgSCharOptions      uint16 = 1047
+	MsgSBoosterActive    uint16 = 1056
 	MsgSInventoryList    uint16 = 1100
+	MsgSInventoryDelete  uint16 = 1103
+	MsgSSettleAward      uint16 = 1104
+	MsgSBoosterResult    uint16 = 1106
 	MsgSGarageList       uint16 = 1150
+	MsgSTankUpdate       uint16 = 1151
+	MsgSTankUpgradeFail  uint16 = 1153
+	MsgSTankHaloResult   uint16 = 1160
 	MsgSLegacyProgress   uint16 = 1303
-	MsgSTip              uint16 = 1501
+	MsgSCrystalBoardDetails uint16 = 1454
+	MsgSCrystalBoardNames   uint16 = 1455
+	MsgSCrystalSaveResult   uint16 = 1456
+	MsgSCrystalRenameResult uint16 = 1457
+	MsgSCrystalSellResult   uint16 = 1459
+	MsgSTip                 uint16 = 1501
+	MsgSCrystalExtraLimit   uint16 = 1524
 	MsgSReturnLobby      uint16 = 1017
 	MsgSEnterRoomOK      uint16 = 1700
 	MsgSRoomOp           uint16 = 1701
@@ -118,7 +151,7 @@ var m8Messages = map[uint16]struct{}{
 	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 166: {},
 	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 250: {}, 304: {}, 558: {},
 	320: {}, 321: {}, 322: {},
-	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {},
+	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {}, 560: {},
 	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},
 	660: {}, 662: {}, 663: {}, 665: {}, 666: {}, 668: {}, 669: {}, 670: {}, 672: {},
 	778: {},

@@ -26,6 +26,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ShutdownTimeout != 10*time.Second {
 		t.Fatalf("ShutdownTimeout = %v, want 10s", cfg.ShutdownTimeout)
 	}
+	if cfg.AssetR2URL != "" || cfg.AssetFallbackURL != "" {
+		t.Fatalf("expected asset URLs disabled by default, got r2=%q fallback=%q", cfg.AssetR2URL, cfg.AssetFallbackURL)
+	}
+	if !cfg.AssetCacheFallback {
+		t.Fatal("AssetCacheFallback = false, want true")
+	}
 }
 
 func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
@@ -34,11 +40,14 @@ func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
 		"BB_HTTP_PORT":        "18080",
 		"BB_LOG_LEVEL":        "warning",
 		"BB_LAUNCH_ID":        "env-launch",
-		"BB_PPROF_ADDR":       "127.0.0.1:6060",
-		"BB_SHUTDOWN_TIMEOUT": "15s",
-		"BB_SKIP_GAMEDATA":    "true",
+		"BB_PPROF_ADDR":           "127.0.0.1:6060",
+		"BB_SHUTDOWN_TIMEOUT":     "15s",
+		"BB_SKIP_GAMEDATA":        "true",
+		"BB_ASSET_R2_URL":         "https://pub-env.r2.dev",
+		"BB_ASSET_FALLBACK_URL":   "https://netzone.id.vn",
+		"BB_ASSET_CACHE_FALLBACK": "false",
 	})
-	args := []string{"--port", "19999", "--launch-id", "flag-launch"}
+	args := []string{"--port", "19999", "--launch-id", "flag-launch", "--asset-r2-url", "https://pub-flag.r2.dev"}
 	cfg, err := config.Load(args, env)
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
@@ -57,6 +66,15 @@ func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
 	}
 	if !cfg.SkipGamedata {
 		t.Fatal("SkipGamedata = false, want true")
+	}
+	if cfg.AssetR2URL != "https://pub-flag.r2.dev" {
+		t.Fatalf("AssetR2URL = %q, want https://pub-flag.r2.dev", cfg.AssetR2URL)
+	}
+	if cfg.AssetFallbackURL != "https://netzone.id.vn" {
+		t.Fatalf("AssetFallbackURL = %q, want https://netzone.id.vn", cfg.AssetFallbackURL)
+	}
+	if cfg.AssetCacheFallback {
+		t.Fatal("AssetCacheFallback = true, want false")
 	}
 	lvl, err := config.ParseLogLevel(cfg.LogLevel)
 	if err != nil || lvl != slog.LevelWarn {
@@ -77,6 +95,10 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "non-loopback pprof hostname", args: []string{"--pprof-addr", "example.com:6060"}},
 		{name: "bad env port", env: map[string]string{"BB_HTTP_PORT": "abc"}},
 		{name: "bad env duration", env: map[string]string{"BB_SHUTDOWN_TIMEOUT": "nope"}},
+		{name: "bad asset r2 scheme", args: []string{"--asset-r2-url", "ftp://pub.r2.dev"}},
+		{name: "bad asset r2 url", args: []string{"--asset-r2-url", "not-a-url"}},
+		{name: "bad asset fallback scheme", args: []string{"--asset-fallback-url", "file:///etc/passwd"}},
+		{name: "bad env cache fallback", env: map[string]string{"BB_ASSET_CACHE_FALLBACK": "maybe"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -283,6 +283,15 @@ func (h *Handler) untrackSession(cs *session.ClientSession, ip string) {
 	}
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	host := r.Host
@@ -296,6 +305,11 @@ func sameOrigin(r *http.Request) bool {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
+	} else if isLoopbackRemote(r.RemoteAddr) {
+		xfp := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
+		if xfp == "http" || xfp == "https" {
+			scheme = xfp
+		}
 	}
 	return parsed.Scheme == scheme &&
 		strings.EqualFold(parsed.Host, host) &&

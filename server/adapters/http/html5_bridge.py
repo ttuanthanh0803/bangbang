@@ -207,6 +207,18 @@ def _validate_close(payload):
             raise WebSocketError('Invalid close text', 1007) from exc
 
 
+def _request_scheme(handler) -> str:
+    if isinstance(handler.connection, ssl.SSLSocket):
+        return 'https'
+    client_addr = getattr(handler, 'client_address', None)
+    client_ip = client_addr[0] if isinstance(client_addr, tuple) and client_addr else ''
+    if client_ip in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+        xfp = handler.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
+        if xfp in ('http', 'https'):
+            return xfp
+    return 'http'
+
+
 def _same_origin(handler):
     origin = handler.headers.get('Origin')
     host = handler.headers.get('Host', '')
@@ -214,7 +226,7 @@ def _same_origin(handler):
         return False
     try:
         parsed = urlsplit(origin)
-        scheme = 'https' if isinstance(handler.connection, ssl.SSLSocket) else 'http'
+        scheme = _request_scheme(handler)
         return (
             parsed.scheme == scheme
             and parsed.netloc.lower() == host.lower()

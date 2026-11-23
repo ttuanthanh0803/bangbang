@@ -35,6 +35,14 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 	path := r.URL.Path
 	name := strings.ToLower(path[strings.LastIndex(path, "/")+1:])
 	qs := r.URL.Query()
+	for k, vals := range qs {
+		for i, v := range vals {
+			if idx := strings.IndexByte(v, '?'); idx >= 0 {
+				vals[i] = v[:idx]
+			}
+		}
+		qs[k] = vals
+	}
 
 	if _, isCharRoute := characterHTTPRoutes[name]; isCharRoute {
 		writeCharacterInfoResponse(w, r.Context(), pool, name, qs)
@@ -42,11 +50,11 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 	}
 
 	gt := qs.Get("gt")
-	if !strings.HasPrefix(path, "/capi") && (path != "/goodsshopquery.php" || (gt != "3" && gt != "9")) {
+	if !strings.HasPrefix(path, "/capi") && !strings.HasSuffix(name, ".php") {
 		return false
 	}
 
-	if (name == "goodsshopquery.php" || name == "cshopquery.php") && (gt == "3" || gt == "9") {
+	if name == "goodsshopquery.php" || (name == "cshopquery.php" && gt != "") {
 		rawXML := buildCosmeticShopXML(catalog, qs, clk.Now().Unix())
 		writeRaw(w, http.StatusOK, "application/xml; charset=utf-8", rawXML)
 		return true
@@ -150,6 +158,10 @@ func buildCosmeticShopXML(catalog *gamedata.Catalog, qs url.Values, nowSec int64
 	page := max(0, parseQueryInt(qs, "p", 0))
 	size := max(1, min(100, parseQueryInt(qs, "r", 3)))
 
+	if gt != 3 && gt != 9 {
+		return buildNormalShopXML(catalog, gt, st, page, size, nowSec)
+	}
+
 	var rows []cosmeticEntry
 	if catalog != nil && st == 1 {
 		var catMap map[string]cosmeticEntry
@@ -180,6 +192,75 @@ func buildCosmeticShopXML(catalog *gamedata.Catalog, qs url.Values, nowSec int64
 			&b,
 			`<row goods_id="%d" template_oid="%d" slot_no="0" first_label="%d" second_label="1" goods_type="%d" coin_type="2" price1="100" price2="0" price3="0" count_1="0" count_2="0" count_3="0" coin_type2="0" is_agio="0" is_new="0" is_hot="0" is_limit_time="0" is_limit_count="0" limit_level="0" vip_level="0" can_use_gift="0" />`,
 			cosmeticGoodsBase+row.ID, row.ID, gt, goodsType,
+		)
+	}
+	b.WriteString(`</query>`)
+	return []byte(b.String())
+}
+
+func buildNormalShopXML(catalog *gamedata.Catalog, gt, st, page, size int, nowSec int64) []byte {
+	var offers []economy.ShopOffer
+	if shopCat, err := economy.LoadNormalShopCatalog(catalog); err == nil {
+		for _, o := range shopCat.Offers {
+			if !o.Available || o.Tab != gt || len(o.Payments) == 0 {
+				continue
+			}
+			if st == 0 || st == 1 {
+				offers = append(offers, o)
+			} else if st == 3 {
+				hasGift := o.CanUseGift
+				for _, p := range o.Payments {
+					if p.CoinType == 3 {
+						hasGift = true
+						break
+					}
+				}
+				if hasGift {
+					offers = append(offers, o)
+				}
+			}
+		}
+	}
+	start := min(page*size, len(offers))
+	end := min((page+1)*size, len(offers))
+
+	var b strings.Builder
+	b.WriteString(xml.Header)
+	fmt.Fprintf(&b, `<query amount="%d" cur_time="%d">`, len(offers), nowSec)
+	secondLabel := st
+	if secondLabel == 0 {
+		secondLabel = 1
+	}
+	for idx, o := range offers[start:end] {
+		primary := o.Payments[0]
+		coinType2, price21 := 0, 0
+		if len(o.Payments) > 1 {
+			coinType2 = o.Payments[1].CoinType
+			price21 = o.Payments[1].Price
+		}
+		goodsType := 4
+		switch o.GrantKind {
+		case "tank":
+			goodsType = 2
+		case "skin":
+			goodsType = 6
+		}
+		count1 := 0
+		if primary.Quantity > 1 {
+			count1 = primary.Quantity
+		}
+		isNewHot := 0
+		if gt == 1 {
+			isNewHot = 1
+		}
+		canUseGift := 0
+		if o.CanUseGift {
+			canUseGift = 1
+		}
+		fmt.Fprintf(
+			&b,
+			`<row goods_uuid="offline-goods-%d" goods_id="%d" template_oid="%d" slot_no="%d" goods_sort="%d" first_label="%d" second_label="%d" goods_type="%d" coin_type="%d" token_itemid="0" price1="%d" price2="0" price3="0" count_1="%d" count_2="0" count_3="0" coin_type2="%d" price2_1="%d" price2_2="0" price2_3="0" is_agio="0" agio_price1="0" agio_price2="0" agio_price3="0" agio_price2_1="0" agio_price2_2="0" agio_price2_3="0" agio_time="0000-00-00 00:00:00" agio_time_out="0000-00-00 00:00:00" is_new="%d" is_hot="%d" is_limit_time="0" sale_time="0000-00-00 00:00:00" sale_time_out="0000-00-00 00:00:00" is_limit_count="0" limit_count="0" char_limit_count="0" char_limit_cyc="0" space_count="0" salesum="0" char_count="" limit_level="0" vip_level="0" can_use_gift="%d" />`,
+			o.GoodsID, o.GoodsID, o.ItemID, idx, idx, gt, secondLabel, goodsType, primary.CoinType, primary.Price, count1, coinType2, price21, isNewHot, isNewHot, canUseGift,
 		)
 	}
 	b.WriteString(`</query>`)

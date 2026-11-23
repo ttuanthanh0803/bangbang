@@ -16,11 +16,12 @@ const defaultQuickCastOptions = `{"skillSlot":[10,1,2,4],"keyBoardSet":[]}`
 
 // LobbySnapshot holds all player-owned lobby records required to patch Sixcube bootstrap batches.
 type LobbySnapshot struct {
-	Profile   sqlcdb.Profile
-	Tanks     []sqlcdb.GarageTank
-	Items     map[uint32][]protocol.InventoryItem
-	Settings  map[int32]string
-	GameToken uint32
+	Profile      sqlcdb.Profile
+	Tanks        []sqlcdb.GarageTank
+	Items        map[uint32][]protocol.InventoryItem
+	Settings     map[int32]string
+	GameToken    uint32
+	MilitaryStar uint32
 }
 
 // BuildC56Batch patches frames 3..11 (character data + preferences), skipping 1003 and 1303.
@@ -68,7 +69,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 			w.WriteU32(snap.GameToken)
 			out = append(out, protocol.Frame{MsgID: mid, Payload: w.Bytes()})
 		case protocol.MsgSCharacterData:
-			patched, err := patchCharacterData1016(body, snap.Profile)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar)
 			if err != nil {
 				return nil, err
 			}
@@ -127,7 +128,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 	return protocol.EncodeBatch(out)
 }
 
-func patchCharacterData1016(body []byte, p sqlcdb.Profile) ([]byte, error) {
+func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32) ([]byte, error) {
 	if len(body) < 126 {
 		return nil, fmt.Errorf("S1016 template body too short: %d", len(body))
 	}
@@ -156,6 +157,7 @@ func patchCharacterData1016(body []byte, p sqlcdb.Profile) ([]byte, error) {
 		bonusSlots = 0
 	}
 	binary.LittleEndian.PutUint16(head[118:120], uint16(bonusSlots))
+	binary.LittleEndian.PutUint32(head[122:126], militaryStar)
 
 	w := protocol.NewWriter(len(head) + 4 + len(p.Name) + len(p.CharUuid) + len(tail))
 	w.WriteBytes(head)

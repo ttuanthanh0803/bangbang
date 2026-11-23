@@ -594,7 +594,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 			}
 			seen[cur] = struct{}{}
 		}
-	case 79:
+	case 79, 560:
 		if _, err := r.ReadU32(); err != nil {
 			return err
 		}

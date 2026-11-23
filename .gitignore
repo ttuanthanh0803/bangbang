@@ -26,3 +26,4 @@ __pycache__/
 .pytest_cache/
 /server-go/bangbang-server
 /server-go/bin/
+.env.r2

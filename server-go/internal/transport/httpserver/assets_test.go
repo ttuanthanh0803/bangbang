@@ -1,0 +1,278 @@
+package httpserver
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestAssetServerLocalFirst(t *testing.T) {
+	www := t.TempDir()
+	localPath := filepath.Join(www, "rez", "local.png")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("local-png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var r2Calls, fbCalls atomic.Int32
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2Calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer r2.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fb.Close()
+
+	mux := NewMux(Options{
+		WWWDir:             www,
+		AssetR2URL:         r2.URL,
+		AssetFallbackURL:   fb.URL,
+		AssetCacheFallback: true,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/rez/local.png", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != "local-png" {
+		t.Fatalf("body = %q, want local-png", rec.Body.String())
+	}
+	if r2Calls.Load() != 0 || fbCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls, got r2=%d fb=%d", r2Calls.Load(), fbCalls.Load())
+	}
+}
+
+func TestAssetServerR2ProxyDoesNotWriteDisk(t *testing.T) {
+	www := t.TempDir()
+
+	var r2Calls, fbCalls atomic.Int32
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2Calls.Add(1)
+		if r.URL.Path == "/html5/assets_m6/tank.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("r2-png"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer r2.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fb.Close()
+
+	mux := NewMux(Options{
+		WWWDir:             www,
+		AssetR2URL:         r2.URL,
+		AssetFallbackURL:   fb.URL,
+		AssetCacheFallback: true,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/html5/assets_m6/tank.png", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("X-Asset-Source") != "r2" {
+		t.Fatalf("X-Asset-Source = %q, want r2", rec.Header().Get("X-Asset-Source"))
+	}
+	if rec.Body.String() != "r2-png" {
+		t.Fatalf("body = %q, want r2-png", rec.Body.String())
+	}
+	if r2Calls.Load() != 1 || fbCalls.Load() != 0 {
+		t.Fatalf("unexpected call counts: r2=%d fb=%d", r2Calls.Load(), fbCalls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(www, "html5", "assets_m6", "tank.png")); !os.IsNotExist(err) {
+		t.Fatalf("R2 response should not be cached to disk, stat err=%v", err)
+	}
+}
+
+func TestAssetServerFallbackCachesAtomically(t *testing.T) {
+	www := t.TempDir()
+
+	var r2Calls, fbCalls atomic.Int32
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2Calls.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer r2.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls.Add(1)
+		if r.URL.Path == "/rez/zh_CN/tank/hero.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("netzone-hero"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fb.Close()
+
+	mux := NewMux(Options{
+		WWWDir:             www,
+		AssetR2URL:         r2.URL,
+		AssetFallbackURL:   fb.URL,
+		AssetCacheFallback: true,
+	})
+
+	// First request hits R2 (404) -> fallback (200) -> cached to disk.
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/rez/zh_CN/tank/hero.png", nil))
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Asset-Source") != "fallback" || rec1.Body.String() != "netzone-hero" {
+		t.Fatalf("first resp = (%d, %q, %q)", rec1.Code, rec1.Header().Get("X-Asset-Source"), rec1.Body.String())
+	}
+
+	cached, err := os.ReadFile(filepath.Join(www, "rez", "zh_CN", "tank", "hero.png"))
+	if err != nil || string(cached) != "netzone-hero" {
+		t.Fatalf("cached file = (%q, %v), want netzone-hero", string(cached), err)
+	}
+
+	// Second request hits local disk without calling R2 or fallback again.
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/rez/zh_CN/tank/hero.png", nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Asset-Source") != "" || rec2.Body.String() != "netzone-hero" {
+		t.Fatalf("second resp = (%d, %q, %q)", rec2.Code, rec2.Header().Get("X-Asset-Source"), rec2.Body.String())
+	}
+	if r2Calls.Load() != 1 || fbCalls.Load() != 1 {
+		t.Fatalf("expected r2=1 fb=1 total, got r2=%d fb=%d", r2Calls.Load(), fbCalls.Load())
+	}
+}
+
+func TestAssetServerNegativeCacheAndXMLFallback(t *testing.T) {
+	www := t.TempDir()
+
+	var fbCalls atomic.Int32
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer r2.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer fb.Close()
+
+	srv := newAssetServer(assetConfig{
+		WWWDir:      www,
+		R2URL:       r2.URL,
+		FallbackURL: fb.URL,
+		NegativeTTL: time.Minute,
+	})
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rez/missing.xml", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d status = %d, want 200 empty XML", i+1, rec.Code)
+		}
+		if !bytes.Contains(rec.Body.Bytes(), []byte("<localDatas></localDatas>")) {
+			t.Fatalf("unexpected xml fallback body: %q", rec.Body.String())
+		}
+	}
+	if fbCalls.Load() != 1 {
+		t.Fatalf("expected negative cache to limit fallback calls to 1, got %d", fbCalls.Load())
+	}
+}
+
+func TestAssetServerNonWhitelistedPathsNeverProxied(t *testing.T) {
+	www := t.TempDir()
+
+	var r2Calls, fbCalls atomic.Int32
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2Calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer r2.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fb.Close()
+
+	mux := NewMux(Options{
+		WWWDir:           www,
+		AssetR2URL:       r2.URL,
+		AssetFallbackURL: fb.URL,
+	})
+
+	for _, tc := range []struct {
+		path     string
+		wantCode int
+	}{
+		{"/html5/app.js", http.StatusNotFound},
+		{"/admin/buff/", http.StatusForbidden},
+		{"/../etc/passwd", http.StatusTemporaryRedirect},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.wantCode {
+			t.Fatalf("path %q status = %d, want %d", tc.path, rec.Code, tc.wantCode)
+		}
+	}
+
+	direct := newAssetServer(assetConfig{
+		WWWDir:           www,
+		R2URL:            r2.URL,
+		FallbackURL:      fb.URL,
+		CacheFallback:    true,
+	})
+	recDirect := httptest.NewRecorder()
+	direct.ServeHTTP(recDirect, httptest.NewRequest(http.MethodGet, "/../etc/passwd", nil))
+	if recDirect.Code != http.StatusBadRequest {
+		t.Fatalf("direct traversal status = %d, want 400", recDirect.Code)
+	}
+	if r2Calls.Load() != 0 || fbCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for non-whitelisted paths, got r2=%d fb=%d", r2Calls.Load(), fbCalls.Load())
+	}
+}
+
+func TestAssetServerFallbackOversizedRejected(t *testing.T) {
+	www := t.TempDir()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "0123456789abcdef") // 16 bytes
+	}))
+	defer fb.Close()
+
+	srv := newAssetServer(assetConfig{
+		WWWDir:           www,
+		FallbackURL:      fb.URL,
+		CacheFallback:    true,
+		MaxFallbackBytes: 8,
+	})
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rez/huge.png", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("oversized fallback status = %d, want 404", rec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(www, "rez", "huge.png")); !os.IsNotExist(err) {
+		t.Fatalf("oversized fallback should not be cached to disk, stat err=%v", err)
+	}
+}
+
+func TestAssetServerDefaultEmptyURLsLocalOnly(t *testing.T) {
+	www := t.TempDir()
+	mux := NewMux(Options{WWWDir: www})
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rez/missing.png", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+}

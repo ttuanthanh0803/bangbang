@@ -88,8 +88,80 @@ def login_payload(mid, body, profile):
     return body
 
 
+def _normal_shop_xml(gt, st, page, size):
+    import server.app.economy.normal_shop as normal_shop
+
+    offers = [o for o in normal_shop.catalog()['offers'] if o.get('available') and o['tab'] == gt]
+    if st in (0, 1):
+        pass
+    elif st == 3:
+        offers = [
+            o
+            for o in offers
+            if o.get('canUseGift') or any(p['coinType'] == 3 for p in o['payments'])
+        ]
+    else:
+        offers = []
+
+    xml = ET.Element('query', amount=str(len(offers)), cur_time=str(int(time.time())))
+    for idx, offer in enumerate(offers[page * size : (page + 1) * size]):
+        primary = offer['payments'][0]
+        alt = offer['payments'][1] if len(offer['payments']) > 1 else None
+        grant_kind = offer['grantKind']
+        goods_type = 2 if grant_kind == 'tank' else 6 if grant_kind == 'skin' else 4
+        count_1 = primary['quantity'] if primary['quantity'] > 1 else 0
+        values = dict(
+            goods_uuid=f'offline-goods-{offer["goodsId"]}',
+            goods_id=offer['goodsId'],
+            template_oid=offer['itemId'],
+            slot_no=idx,
+            goods_sort=idx,
+            first_label=gt,
+            second_label=st or 1,
+            goods_type=goods_type,
+            coin_type=primary['coinType'],
+            token_itemid=0,
+            price1=primary['price'],
+            price2=0,
+            price3=0,
+            count_1=count_1,
+            count_2=0,
+            count_3=0,
+            coin_type2=alt['coinType'] if alt else 0,
+            price2_1=alt['price'] if alt else 0,
+            price2_2=0,
+            price2_3=0,
+            is_agio=0,
+            agio_price1=0,
+            agio_price2=0,
+            agio_price3=0,
+            agio_price2_1=0,
+            agio_price2_2=0,
+            agio_price2_3=0,
+            agio_time='0000-00-00 00:00:00',
+            agio_time_out='0000-00-00 00:00:00',
+            is_new=1 if gt == 1 else 0,
+            is_hot=1 if gt == 1 else 0,
+            is_limit_time=0,
+            sale_time='0000-00-00 00:00:00',
+            sale_time_out='0000-00-00 00:00:00',
+            is_limit_count=0,
+            limit_count=0,
+            char_limit_count=0,
+            char_limit_cyc=0,
+            space_count=0,
+            salesum=0,
+            char_count='',
+            limit_level=0,
+            vip_level=0,
+            can_use_gift=1 if offer.get('canUseGift') else 0,
+        )
+        ET.SubElement(xml, 'row', {k: str(v) for k, v in values.items()})
+    return ET.tostring(xml, encoding='utf-8', xml_declaration=True)
+
+
 def shop_query(qs):
-    """Zero-based paging, native first/second labels; only the two cosmetic tabs."""
+    """Zero-based paging, native first/second labels; cosmetic + normal shop tabs."""
     try:
         gt, st, page, size = (
             int(qs.get(k, [str(d)])[0]) for k, d in (('gt', 3), ('st', 1), ('p', 0), ('r', 3))
@@ -97,6 +169,8 @@ def shop_query(qs):
     except (ValueError, TypeError, IndexError):
         gt, st, page, size = 0, 0, 0, 3
     size, page = max(1, min(size, 100)), max(0, page)
+    if gt not in (3, 9):
+        return _normal_shop_xml(gt, st, page, size)
     with storage.connection() as db:
         catalog = _get(db, CATALOG, {})
         rows = [r for r in catalog.values() if r['label'] == gt and st == 1]
@@ -141,7 +215,7 @@ def _end(payload, end):
         raise ValueError('Yêu cầu shop không hợp lệ.')
 
 
-def _buy(payload):
+def _parse_buy_packet(payload):
     kind, goods, coin, price, count, n = struct.unpack_from('<iIIiiH', payload)
     if n > 6:
         raise ValueError('Yêu cầu mua không hợp lệ.')
@@ -152,6 +226,11 @@ def _buy(payload):
             raise ValueError('Yêu cầu thanh toán không hợp lệ.')
         coins[key] = val
     _end(payload, 22 + n * 8)
+    return kind, goods, coin, price, count, coins
+
+
+def _buy(payload):
+    kind, goods, coin, price, count, coins = _parse_buy_packet(payload)
     if (
         kind != 1
         or coin != SILVER
@@ -162,6 +241,47 @@ def _buy(payload):
     ):
         raise ValueError('Mỗi avatar/nền mua một lần, giá 100 bạc và sở hữu vĩnh viễn.')
     return goods - GOODS_BASE
+
+
+def _try_normal_shop_buy(state, mid, payload, db):
+    import server.app.economy.normal_shop as normal_shop
+    import server.app.lobby.mail_rewards as mail_rewards
+
+    kind, goods, coin, price, count, coins = _parse_buy_packet(payload)
+    offer = next(
+        (
+            o
+            for o in normal_shop.catalog()['offers']
+            if o.get('available') and o['goodsId'] == goods
+        ),
+        None,
+    )
+    if offer is None:
+        return None
+    payment = next((p for p in offer['payments'] if p['coinType'] == coin), None)
+    if payment is None or count < 1:
+        raise ValueError('Cách trả hoặc số lượng mua không hợp lệ.')
+    expected_total = payment['price'] * count
+    if (
+        price != payment['price']
+        or coins.get(coin) != expected_total
+        or any(v for k, v in coins.items() if k != coin)
+    ):
+        raise ValueError('Giá hoặc loại tiền thanh toán không khớp danh mục.')
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        planned = normal_shop.plan(
+            db,
+            {'kind': 'buy', 'goods_id': goods, 'payment': payment['key'], 'quantity': count},
+        )
+        normal_shop._preflight_values(planned['values'], state)
+        packets = mail_rewards.commit_plan(db, state, planned['values'][0]['value'])
+        packets.append(tip(mid, f'Đã mua {offer["name"]}.'))
+        db.commit()
+        return packets, None
+    except mail_rewards.RewardError as exc:
+        db.rollback()
+        raise ValueError(str(exc)) from exc
 
 
 def _use(payload, state):
@@ -187,6 +307,10 @@ def apply(state, mid, payload, db):
     try:
         if state.get('battle'):
             raise ValueError('Hãy về sảnh hoặc phòng chờ để mua/chọn avatar và nền.')
+        if mid == 250:
+            normal_result = _try_normal_shop_buy(state, mid, payload, db)
+            if normal_result is not None:
+                return normal_result
         request = _buy(payload) if mid == 250 else _use(payload, state)
         db.execute('BEGIN IMMEDIATE')
         profile, containers = snapshot(db), inventory.load(db)

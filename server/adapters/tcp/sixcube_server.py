@@ -10,6 +10,7 @@ Handles all 3 roles on port 49119:
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import select
 import socket
@@ -132,8 +133,29 @@ def _record_error(addr, role, exc, stage='error'):
     )
 
 
+def _detect_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('10.255.255.255', 1))
+            ip = probe.getsockname()[0]
+            if ip and not ip.startswith('127.'):
+                return ip
+    except OSError:
+        pass
+    return '127.0.0.1'
+
+
 def _advertise_host() -> str:
-    return storage.setting('advertise_host')
+    env_host = os.environ.get('BB_ADVERTISE_HOST', '').strip()
+    if env_host:
+        return env_host
+    try:
+        configured = str(storage.setting('advertise_host') or '').strip()
+    except Exception:
+        configured = ''
+    if configured and configured not in ('127.0.0.1', 'localhost'):
+        return configured
+    return _detect_lan_ip()
 
 
 # ==============================================================================
@@ -2024,7 +2046,7 @@ def start_sixcube(bind='0.0.0.0') -> None:
     initialize_acceleration()
     ready = threading.Event()
     threading.Thread(target=_serve, args=(bind, ready), daemon=True).start()
-    if bind == '127.0.0.1' and not ready.wait(60):
+    if not ready.wait(60):
         raise RuntimeError('Native local server did not become ready; see the error above')
 
 

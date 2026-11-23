@@ -430,6 +430,56 @@ func (s *Service) handleGATE(
 		res := economy.HandleShopV1(ctx, s.pool, s.catalog, s.clk, shopSess, boundProfile, s.isProfileRestrictedForShop(boundProfile), f.Payload)
 		return s.sendFrames(cs, res.Frames)
 
+	case protocol.MsgCTankUpgrade, protocol.MsgCTankStrengthen:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.ApplyTankUpgradeOrStrengthen(ctx, s.pool, s.catalog, s.clk, boundProfile, f.MsgID, f.Payload, inBattle)
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCTankSkin:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.ApplyTankSkin(ctx, s.pool, s.catalog, boundProfile, f.Payload, inBattle)
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCTankHalo:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.ApplyTankHalo(ctx, s.pool, s.catalog, boundProfile, f.Payload, inBattle)
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCBoosterFeed,
+		protocol.MsgCBoosterStrengthen,
+		protocol.MsgCBoosterRankUp,
+		protocol.MsgCBoosterTransfer,
+		protocol.MsgCBoosterEquip:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		res := economy.ApplyBoosterOp(ctx, s.pool, s.catalog, s.clk, boundProfile, f.MsgID, f.Payload, s.isProfileRestrictedForShop(boundProfile), nil)
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCExchangeCrystal,
+		protocol.MsgCCrystalList,
+		protocol.MsgCCrystalSaveBoard,
+		protocol.MsgCCrystalRenameBoard,
+		protocol.MsgCCrystalSell,
+		protocol.MsgCCrystalEquipBoard,
+		protocol.MsgCCrystalCraft,
+		protocol.MsgCCrystalQueryLimit:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.ApplyCrystalOp(ctx, s.pool, s.catalog, s.clk, boundProfile, f.MsgID, f.Payload, inBattle, nil)
+		return s.sendFrames(cs, res.Frames)
+
 	default:
 		return nil
 	}
@@ -566,10 +616,11 @@ func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnaps
 		settings[st.SettingKey] = st.Value
 	}
 	return LobbySnapshot{
-		Profile:  profile,
-		Tanks:    tanks,
-		Items:    items,
-		Settings: settings,
+		Profile:      profile,
+		Tanks:        tanks,
+		Items:        items,
+		Settings:     settings,
+		MilitaryStar: uint32(economy.CountMilitaryStars(tanks)),
 	}, nil
 }
 
