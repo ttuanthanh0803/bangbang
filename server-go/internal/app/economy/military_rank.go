@@ -127,7 +127,9 @@ func BuildMilitaryRank(cat *gamedata.Catalog, stars int) (MilitaryRankBuild, err
 				return MilitaryRankBuild{}, fmt.Errorf("missing military rank attribute group %d", gid)
 			}
 			for _, a := range attrs {
-				if !((a.valueType == 1 && len(militaryFlatFields[a.attrType]) > 0) || (a.valueType == 2 && a.attrType == 14)) {
+				validFlat := a.valueType == 1 && len(militaryFlatFields[a.attrType]) > 0
+				validCooldown := a.valueType == 2 && a.attrType == 14
+				if !validFlat && !validCooldown {
 					return MilitaryRankBuild{}, fmt.Errorf("unsupported military rank attribute (%d, %d)", a.attrType, a.valueType)
 				}
 				mt.attrs = append(mt.attrs, struct {

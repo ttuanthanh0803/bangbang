@@ -696,9 +696,10 @@ func hasControlChar(s string) bool {
 func crystalFail(msgID uint16, boardFrames [][]byte, msg string) TankOpResult {
 	frames := [][]byte{protocol.EncodeTip(uint32(msgID), msg)}
 	frames = append(frames, boardFrames...)
-	if msgID == protocol.MsgCCrystalSaveBoard {
+	switch msgID {
+	case protocol.MsgCCrystalSaveBoard:
 		frames = append(frames, protocol.EncodeStatusU32(protocol.MsgSCrystalSaveResult, 1))
-	} else if msgID == protocol.MsgCCrystalRenameBoard {
+	case protocol.MsgCCrystalRenameBoard:
 		frames = append(frames, protocol.EncodeStatusU32(protocol.MsgSCrystalRenameResult, 1))
 	}
 	return TankOpResult{

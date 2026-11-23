@@ -120,7 +120,7 @@ func TestProgressionGoldenParity(t *testing.T) {
 	if got := hex.EncodeToString(protocol.EncodeCrystalLimit(7, 14)[protocol.HeaderSize:]); got != vec.Packets.S1045Hex {
 		t.Fatalf("S1045=%s, want %s", got, vec.Packets.S1045Hex)
 	}
-	if got := hex.EncodeToString(protocol.EncodeSettleAward(19, []protocol.AwardEntry{{1010101, 1}, {1010102, 1}})[protocol.HeaderSize:]); got != vec.Packets.S1104Hex {
+	if got := hex.EncodeToString(protocol.EncodeSettleAward(19, []protocol.AwardEntry{{TemplateID: 1010101, Count: 1}, {TemplateID: 1010102, Count: 1}})[protocol.HeaderSize:]); got != vec.Packets.S1104Hex {
 		t.Fatalf("S1104=%s, want %s", got, vec.Packets.S1104Hex)
 	}
 	boards := []protocol.CrystalBoardView{{ID: 1, Name: "A"}, {ID: 2, Name: "B"}}

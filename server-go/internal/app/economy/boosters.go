@@ -71,9 +71,9 @@ func ComputeBoosterAttributes(cat *gamedata.Catalog, item sqlcdb.InventoryItem) 
 		var q, scaled apd.Decimal
 		_ = dc.Quo(&q, apd.New(int64(consumed), 0), apd.New(maxCost, 0))
 		_ = dc.Mul(&scaled, &q, apd.New(100, 0))
-		fracInt, _ := scaled.Int64()
+		fracInt, _ := decFloorInt(&scaled)
 		var out apd.Decimal
-		_ = dc.Add(&out, apd.New(int64(level), 0), apd.New(fracInt, -2))
+		_ = dc.Add(&out, apd.New(int64(level), 0), apd.New(int64(fracInt), -2))
 		return &out
 	}
 
@@ -115,7 +115,7 @@ func ComputeBoosterAttributes(cat *gamedata.Catalog, item sqlcdb.InventoryItem) 
 	hp := calcStat(4, "iHp")
 	atk := calcStat(1, "iAttack")
 	arm := calcStat(3, "iArmor")
-	pen := calcStat(2, "iCentesis")
+	pen := calcStat(2, "iCtsis")
 
 	// Score = int(1000 * lvlFactor * (1 + nAptitude * 4 / 50) * (1.025 + rankBonus + 0.0125 * up))
 	apt := apd.New(int64(atoiDef(petRow["nAptitude"])), 0)
