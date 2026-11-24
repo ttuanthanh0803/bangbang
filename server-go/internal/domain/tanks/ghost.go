@@ -39,8 +39,34 @@ func NewGhostBehavior() arena.TankBehavior {
 	return &GhostBehavior{}
 }
 
-func (t *GhostBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.passiveReadyAt)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *GhostBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Ghost Rider is channeling Judgment (312301).
+func (t *GhostBehavior) IsReady() bool { return t.channel != nil }
+
+func (t *GhostBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range ghostSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *GhostBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := ghostSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *GhostBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -48,6 +74,8 @@ func (t *GhostBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) 
 }
 
 func (t *GhostBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.passiveReadyAt)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 312101)
 }
 
@@ -105,8 +133,8 @@ func (t *GhostBehavior) clearForm(a *arena.Arena, self *arena.TankActor, nowMS i
 	a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
 }
 
-func (t *GhostBehavior) OnBeforeLethalCommit(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
-	if t.soul == nil && nowMS >= t.passiveReadyAt.AtMS {
+func (t *GhostBehavior) PreventLethalHit(a *arena.Arena, self *arena.TankActor, _ combatmath.HitResult, _ *arena.TankActor, _ arena.DamageOptions, nowMS int64) (*apd.Decimal, bool) {
+	if t.soul == nil && (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) {
 		self.PrepareDisplacement(a, nowMS, false, false)
 		t.Interrupt(a, self, "lethal", nowMS)
 		self.Position = intPoint(self.PositionAt(nowMS))
@@ -129,12 +157,10 @@ func (t *GhostBehavior) OnBeforeLethalCommit(a *arena.Arena, self *arena.TankAct
 			}
 		}
 		ceilHP, _ := a.DecCtx.CeilInt64(self.MaxHP)
-	a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
-		chp, _ := a.DecCtx.CeilInt64(self.HP)
-	a.QueueSceneUpdate().HP = append(a.QueueSceneUpdate().HP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(chp)})
+		a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
 		applyBuffIDs(a, self, self, nowMS, ghostFormBuffs...)
 		t.stepHellfire(a, self.ID, soul, nowMS+300)
-		return true
+		return self.MaxHP, true
 	}
 	if t.soul != nil {
 		pos := self.PositionAt(nowMS)
@@ -151,7 +177,7 @@ func (t *GhostBehavior) OnBeforeLethalCommit(a *arena.Arena, self *arena.TankAct
 			}
 		})
 	}
-	return false
+	return nil, false
 }
 
 func (t *GhostBehavior) stepHellfire(a *arena.Arena, ownerID int, soul *ghostSoul, atMS int64) {
@@ -161,7 +187,10 @@ func (t *GhostBehavior) stepHellfire(a *arena.Arena, ownerID int, soul *ghostSou
 			return
 		}
 		pos := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, pos, 168, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 168 {
+				continue
+			}
 			out, _ := cur.Damage(ar, tgt, decMulStr(ar.DecCtx, soul.power, "0.75"), arena.DamageOptions{
 				School:   combatmath.SchoolEnergy,
 				SkillID:  312111,
@@ -209,7 +238,10 @@ func (t *GhostBehavior) ember(a *arena.Arena, self *arena.TankActor, nowMS int64
 
 func (t *GhostBehavior) flame(a *arena.Arena, self *arena.TankActor, pos geometry.Point, power *apd.Decimal, death bool, nowMS int64) {
 	lostAny := false
-	for _, tgt := range areaEnemyTargets(a, self, pos, 192, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 192 {
+			continue
+		}
 		missing := decSub(a.DecCtx, tgt.MaxHP, tgt.HP)
 		factor := pycompat.DecimalFromInt(1)
 		if death && tgt.HasBuff(312124, nowMS) {
@@ -263,7 +295,7 @@ func (t *GhostBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -316,14 +348,16 @@ func (t *GhostBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	var target *arena.TankActor
 	if slot == 2 {
-		target = findTargetActor(a, self, req.TargetID, 264, nowMS)
-		if target == nil {
+		tgt, okT := a.Actor(req.TargetID)
+		if !okT || !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) ||
+			geometry.Dist(start, tgt.PositionAt(nowMS)) > 264 || !a.TeamVisible(self, tgt, nowMS) {
 			return false
 		}
+		target = tgt
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 6000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0, 1:
 		raw := power
@@ -350,15 +384,20 @@ func (t *GhostBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		a.RegisterDeadline(&ch.end)
 		t.channel = ch
 		self.PrepareDisplacement(a, nowMS, false, false)
+		self.Position = req.Start
+		self.Motion = nil
 		emitSkillScene(a, self, 312301, start, target.PositionAt(nowMS), target.ID)
-		applyBuffDur(a, self, self, 312331, 2500, nowMS)
-		applyBuffDur(a, self, self, 312341, 2500, nowMS)
+		emitMoveScene(a, self, req.Start, 0, 5)
 		applyBuffDur(a, self, target, 312311, 2500, nowMS)
 		applyBuffDur(a, self, target, 312321, 2500, nowMS)
+		applyBuffDur(a, self, self, 312331, 2500, nowMS)
+		applyBuffDur(a, self, self, 312341, 2500, nowMS)
 		t.stepJudgment(a, self.ID, ch, nowMS+500)
 		self.SyncSpeed(a, nowMS)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 

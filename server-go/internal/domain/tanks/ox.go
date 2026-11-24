@@ -43,11 +43,65 @@ func NewOxBehavior() arena.TankBehavior {
 	return &OxBehavior{rCount: 2, received: pycompat.DecimalFromInt(0)}
 }
 
+func (t *OxBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *OxBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
 func (t *OxBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.rNextCharge)
 }
 
+func (t *OxBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sk, ok := oxSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		next = t.rNextCharge.AtMS
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), uint64(max64(0, next)), uint32(self.ID))
+	return &pkt
+}
+
+func (t *OxBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range oxSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (t *OxBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	cnt := -1
 	var next int64
 	if slot == 10 {
@@ -58,10 +112,12 @@ func (t *OxBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 }
 
 func (t *OxBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge)
 	t.ready, t.dash = nil, nil
 	t.rCount = 2
 	t.rNextCharge.Clear()
 	t.received = pycompat.DecimalFromInt(0)
+	t.syncRCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 378111, 378112, 378113)
 	t.stepPeriodic(a, self.ID, self.Generation, nowMS+3000)
 }
@@ -103,7 +159,10 @@ func (t *OxBehavior) cry(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	power := self.CombatStat(a, "iAttack", nowMS)
 	emitSkillScene(a, self, 378501, center, center, self.ID)
 	applyBuffIDs(a, self, self, nowMS, 378131, 378502)
-	for _, tgt := range areaEnemyTargets(a, self, center, 240, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(center, tgt.PositionAt(nowMS)) > 240 {
+			continue
+		}
 		st := 0
 		if tgt.HasBuff(378503, nowMS) && tgt.BuffSource(378503) == self.ID {
 			for _, b := range tgt.Buffs.Values() {
@@ -177,7 +236,7 @@ func (t *OxBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, 
 		slot := t.ready.slot
 		t.ready = nil
 		if slot == 2 {
-			self.SetCooldown(slot, oxSlots[slot], nowMS+skillCooldown(a, 5000))
+			self.SetCooldown(slot, oxSlots[slot], nowMS+self.SkillCooldown(a, 5000, slot))
 			t.emitCD(a, self, slot)
 		}
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(oxSlots[slot])))
@@ -194,11 +253,12 @@ func (t *OxBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) 
 		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
 			t.rCount++
 			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 6000))
+				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.rNextCharge.Clear()
 			}
 		}
+		t.syncRCharge(self)
 		t.emitCD(a, self, 10)
 	}
 }
@@ -281,7 +341,7 @@ func (t *OxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastR
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 3000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 378100,
@@ -296,15 +356,21 @@ func (t *OxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastR
 	if slot == 10 {
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncRCharge(self)
 	}
 	t.cry(a, self, nowMS)
 	if !self.Alive || a.Finished() {
 		t.emitCD(a, self, slot)
 		return true
 	}
-	self.Position = self.PrepareDisplacement(a, nowMS, false, false)
+	hadMotion := self.Motion != nil
+	body := self.PrepareDisplacement(a, nowMS, false, false)
+	if !hadMotion || self.Motion != nil {
+		body = req.Start
+	}
+	self.Position = body
 	self.Motion = nil
 	cast := &oxCast{
 		slot:       slot,
@@ -357,6 +423,10 @@ func (t *OxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastR
 								give = rem
 							}
 							c2.Shields[idx].Remaining = decSub(a2.DecCtx, rem, give)
+							a2.QueueSceneUpdate().Shields = append(a2.QueueSceneUpdate().Shields, arena.ValueEvent{
+								Owner: uint32(c2.ID),
+								Value: c2.ActiveShieldCeil(cMS),
+							})
 							_, _ = c2.RestoreHP(a2, give, c2, cMS)
 							if c2.Shields[idx].Remaining.Sign() == 0 {
 								removeBuffIDs(a2, c2, cMS, 378202, 378203)
@@ -378,9 +448,30 @@ func (t *OxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastR
 		emitSkillScene(ar, cur, oxSlots[cast.slot], cStart, cast.dest, 0)
 		var tgts []*arena.TankActor
 		if cast.slot == 2 {
-			tgts = stripEnemyTargets(ar, cur, cStart, cast.dest, 720, 96, dueMS)
+			dist := math.Max(1, geometry.Dist(cStart, cast.dest))
+			dirX := (cast.dest.X - cStart.X) / dist
+			dirY := (cast.dest.Y - cStart.Y) / dist
+			maxR := math.Hypot(720, 132)
+			for _, cand := range ar.ActorsInOrder() {
+				if !cand.Alive || cand.Camp == cur.Camp || !cand.IsAreaTargetable(ar, dueMS) || geometry.Dist(cStart, cand.PositionAt(dueMS)) > maxR {
+					continue
+				}
+				pos := cand.PositionAt(dueMS)
+				dx := pos.X - cStart.X
+				dy := pos.Y - cStart.Y
+				along := dx*dirX + dy*dirY
+				side := math.Abs(dx*dirY - dy*dirX)
+				if along >= 0 && along <= 720 && side <= 96+36 {
+					tgts = append(tgts, cand)
+				}
+			}
 		} else {
-			tgts = areaEnemyTargets(ar, cur, cStart, 240, dueMS)
+			for _, cand := range ar.ActorsInOrder() {
+				if !cand.Alive || cand.Camp == cur.Camp || !cand.IsAreaTargetable(ar, dueMS) || geometry.Dist(cStart, cand.PositionAt(dueMS)) > 240 {
+					continue
+				}
+				tgts = append(tgts, cand)
+			}
 		}
 		mult := "1"
 		if cast.slot == 2 {

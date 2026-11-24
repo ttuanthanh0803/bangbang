@@ -1,6 +1,7 @@
 package tanks
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/cockroachdb/apd/v3"
@@ -39,6 +40,23 @@ func newFalconBehavior(_ *gamedata.Catalog) *FalconBehavior {
 	return &FalconBehavior{marks: make(map[int]*falconMark)}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (f *FalconBehavior) HandlesSlot0Cast() bool { return true }
+
+func (f *FalconBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range falconSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (f *FalconBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
 	skill := falconSlots[slot]
 	if slot == 0 && f.enhanced > 0 {
@@ -65,9 +83,12 @@ func (f *FalconBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	}
 	self.MP = self.MaxMP
 	f.reloading = false
+	f.reloadGen++
 	f.dashing = false
+	f.dashGen++
 	f.enhanced = 0
 	f.precisionCount = 0
+	f.syncCooldownSlots(self)
 	for t := 379101; t <= 379106; t++ {
 		applyBuffIDs(a, self, self, nowMS, t)
 	}
@@ -182,12 +203,19 @@ func (f *FalconBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 			if !ok {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, pos, 192, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp {
+					continue
+				}
 				dist := geometry.Dist(pos, tgt.PositionAt(dueMS))
-				mult1 := 0.75 + 0.25*float64(idx)
-				mult2 := 1.0 - 0.5*dist/192.0
-				m1, _, _ := apd.NewFromString(strconv.FormatFloat(mult1, 'f', -1, 64))
-				m2, _, _ := apd.NewFromString(strconv.FormatFloat(mult2, 'f', -1, 64))
+				if dist > 192 {
+					continue
+				}
+				distDec, _, _ := apd.NewFromString(strconv.FormatFloat(dist, 'f', -1, 64))
+				m1 := decAdd(ar.DecCtx, pycompat.MustDecimal("0.75"), decMul(ar.DecCtx, pycompat.MustDecimal("0.25"), pycompat.DecimalFromInt(int64(idx))))
+				var ratio apd.Decimal
+				_ = ar.DecCtx.Quo(&ratio, decMulStr(ar.DecCtx, distDec, "0.5"), pycompat.DecimalFromInt(192))
+				m2 := decSub(ar.DecCtx, pycompat.DecimalFromInt(1), &ratio)
 				raw := decMul(ar.DecCtx, decMul(ar.DecCtx, mark.power, m1), m2)
 				dealSchoolDamage(ar, cur, tgt, raw, combatmath.SchoolEnergy, 379301, dueMS)
 			}
@@ -208,8 +236,18 @@ func (f *FalconBehavior) OnTargetDeath(_ *arena.Arena, _ *arena.TankActor, victi
 }
 
 func (f *FalconBehavior) radarPulse(a *arena.Arena, self *arena.TankActor, pos geometry.Point, nowMS int64) {
-	for _, tgt := range areaEnemyTargets(a, self, pos, 192, nowMS) {
-		applyBuffIDs(a, self, tgt, nowMS, 379411, 379412)
+	for _, tgt := range a.ActorsInOrder() {
+		if tgt.Camp == self.Camp {
+			continue
+		}
+		if cht, ok := tgt.Behavior.(interface {
+			ClearHiddenTraps(*arena.Arena, geometry.Point, float64)
+		}); ok {
+			cht.ClearHiddenTraps(a, pos, 192)
+		}
+		if tgt.Alive && geometry.Dist(pos, tgt.PositionAt(nowMS)) <= 192 {
+			applyBuffIDs(a, self, tgt, nowMS, 379411, 379412)
+		}
 	}
 }
 
@@ -230,7 +268,7 @@ func (f *FalconBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		enh := f.enhanced > 0
@@ -253,6 +291,7 @@ func (f *FalconBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Raw:             power,
 			Start:           &start,
 			SpeedMultiplier: 1.5,
+			InverseArmor:    self.HasBuff(379113, nowMS),
 			Lifesteal:       steal,
 			Power:           power,
 		}, nowMS)
@@ -268,8 +307,20 @@ func (f *FalconBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		f.startReload(a, self, nowMS)
 	case 1:
-		dashDest := clampDistDest(start, dest, 336)
+		dashDest := geometry.PointAt(start, dest, math.Min(1.0, 336.0/geometry.Dist(start, dest)))
+		hasHandoff := false
+		if self.Motion != nil && (self.Motion.Kind != 0 || (self.ForcedUntil.Active && self.ForcedUntil.AtMS > nowMS)) && self.Motion.End.AtMS > nowMS {
+			curPos := self.PositionAt(nowMS)
+			stopped := self.StopPosition(a, nowMS, false)
+			curInt := geometry.IntPoint{X: int(pycompat.Round(curPos.X)), Y: int(pycompat.Round(curPos.Y))}
+			if stopped != curInt {
+				hasHandoff = true
+			}
+		}
 		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		if !hasHandoff {
+			body = start
+		}
 		dur := self.SetMotion(a, body, dashDest, 720, 0, 4, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		f.dashing = true
@@ -317,7 +368,9 @@ func (f *FalconBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		f.radarPulse(a, self, dest, nowMS)
 		f.queueRadar(a, self.ID, objID, dest, endMS, nowMS+250)
 	}
-	f.emitCD(a, self, slot, false)
+	if a.ActiveCaster != self {
+		f.emitCD(a, self, slot, false)
+	}
 	return true
 }
 

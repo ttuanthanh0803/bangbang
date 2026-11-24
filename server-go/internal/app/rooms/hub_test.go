@@ -1,7 +1,9 @@
 package rooms_test
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"sync/atomic"
 	"testing"
@@ -284,5 +286,387 @@ func TestRankedMatchmakingELOInvariantAndTimeouts(t *testing.T) {
 	g := hub.ClaimRankGroups()
 	if len(g) != 1 || !g[0].Solo {
 		t.Fatalf("expected solo fallback after 5s wait, got %+v", g)
+	}
+}
+
+func TestDetachIfDisconnectedAndModeKey(t *testing.T) {
+	clk := clock.NewFake(time.Date(2026, 11, 24, 5, 0, 0, 0, time.UTC))
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock:          clk,
+		ReconnectGrace: 120 * time.Second,
+	})
+
+	saved := bots.Setup{Mode: "death_city", Allies: []int{2, 2}, Enemies: []int{2, 2}}
+	cfg, specBots := rooms.BuildBotSpecs(bots.RoomScopeCustom, 1000, saved, nil, "DeathRoom")
+	if cfg.ModeKey != "death_city" || cfg.Mode != 1 {
+		t.Fatalf("expected ModeKey=death_city Mode=1, got %+v", cfg)
+	}
+
+	p1 := rooms.PeerProfile{ProfileID: 30000911, Name: "A", TankID: 10000001, TankLevel: 1}
+	p2 := rooms.PeerProfile{ProfileID: 30000912, Name: "B", TankID: 10000001, TankLevel: 1}
+	g1, _ := hub.Register(p1)
+	g2, _ := hub.Register(p2)
+	v, err := hub.Create(p1.ProfileID, g1, cfg, specBots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Join(p2.ProfileID, g2, v.Code, nil); err != nil {
+		t.Fatal(err)
+	}
+	ready := true
+	if _, err := hub.Command(p2.ProfileID, g2, rooms.RoomsV1Request{
+		V: 1, RequestID: "rdy2", Action: "ready", Ready: &ready,
+	}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.BeginSelection(p1.ProfileID, g1); err != nil {
+		t.Fatal(err)
+	}
+
+	// p2 drops and reconnects before SweepRooms calls DetachIfDisconnected -> must NOT detach reconnected p2!
+	hub.Unregister(p2.ProfileID, g2)
+	clk.Advance(121 * time.Second)
+	actions := hub.Sweep()
+	if len(actions) == 0 {
+		t.Fatal("expected peer_grace_expired sweep action")
+	}
+	if _, err := hub.Register(p2); err != nil {
+		t.Fatalf("reconnect p2: %v", err)
+	}
+	hub.DetachIfDisconnected(p2.ProfileID, "disconnected")
+	rd, ok := hub.RoomFor(p2.ProfileID)
+	if !ok {
+		t.Fatal("DetachIfDisconnected wrongly detached a reconnected peer")
+	}
+	if len(rd.Members) != 2 {
+		t.Fatalf("expected 2 members still in room, got %d", len(rd.Members))
+	}
+}
+
+func TestPrebattleOraclePacketBytesAndLifecycle(t *testing.T) {
+	// 1. Exact Python struct.pack golden byte checks for C215, S1721, S1727, S1728.
+	c215Valid, _ := hex.DecodeString("a1860100939698000000000002")
+	sceneID, tankID, cont, rt, err := rooms.ParsePrebattleSelect(c215Valid)
+	if err != nil || sceneID != 100001 || tankID != 10000019 || cont != 0 || rt != 2 {
+		t.Fatalf("ParsePrebattleSelect valid mismatch: scene=%d tank=%d cont=%d rt=%d err=%v", sceneID, tankID, cont, rt, err)
+	}
+	c215PadOK, _ := hex.DecodeString("a1860100939698000000000002000000")
+	if _, _, _, _, err := rooms.ParsePrebattleSelect(c215PadOK); err != nil {
+		t.Fatalf("ParsePrebattleSelect zero-padded failed: %v", err)
+	}
+	c215PadBad, _ := hex.DecodeString("a18601009396980000000000020001")
+	if _, _, _, _, err := rooms.ParsePrebattleSelect(c215PadBad); err == nil {
+		t.Fatal("ParsePrebattleSelect must reject trailing non-zero bytes")
+	}
+
+	s1721Frame := protocol.EncodePrebattlePair(100001, 19, 2, [][]byte{{0xaa, 0xbb}}, []uint32{30000801, 30000802}, 60)
+	wantS1721Body, _ := hex.DecodeString("a186010013000000020100aabb0200a1c6c901a2c6c9013c000000")
+	if !bytes.Equal(s1721Frame[protocol.HeaderSize:], wantS1721Body) {
+		t.Fatalf("S1721 body mismatch:\n got: %x\nwant: %x", s1721Frame[protocol.HeaderSize:], wantS1721Body)
+	}
+	s1727Frame := protocol.EncodePrebattleSelected(30000801, 10000019, 395, 2, 77001)
+	wantS1727Body, _ := hex.DecodeString("a1c6c90193969800000000008b01000002000000c92c0100")
+	if !bytes.Equal(s1727Frame[protocol.HeaderSize:], wantS1727Body) {
+		t.Fatalf("S1727 body mismatch:\n got: %x\nwant: %x", s1727Frame[protocol.HeaderSize:], wantS1727Body)
+	}
+	s1728Frame := protocol.EncodePrebattleLocked(30000801, 10000019)
+	wantS1728Body, _ := hex.DecodeString("a1c6c9019396980000000000")
+	if !bytes.Equal(s1728Frame[protocol.HeaderSize:], wantS1728Body) {
+		t.Fatalf("S1728 body mismatch:\n got: %x\nwant: %x", s1728Frame[protocol.HeaderSize:], wantS1728Body)
+	}
+
+	// 2. RefreshSelectingTank + UpdatePeer during PhaseSelecting preserves MatchTankUUID & updates seat,
+	// and loading barrier opens on Sweep when the last unready human disconnects.
+	clk := clock.NewFake(time.Unix(1700002000, 0))
+	var barrierCalls atomic.Int32
+	code := 300000
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock: clk,
+		CodeFactory: func() int {
+			code++
+			return code
+		},
+		OnBarrierOpen: func(_ uint32, _ rooms.BarrierResult) {
+			barrierCalls.Add(1)
+		},
+	})
+	p1 := rooms.PeerProfile{
+		ProfileID: 30000811, CharUUID: "u11", Name: "Alpha", Level: 36,
+		TankID: 10000001, TankLevel: 1, ExternalID: 101, SelectedTankUUID: "tank-1",
+	}
+	p2 := rooms.PeerProfile{
+		ProfileID: 30000812, CharUUID: "u12", Name: "Beta", Level: 36,
+		TankID: 10000001, TankLevel: 1, ExternalID: 101, SelectedTankUUID: "tank-2",
+	}
+	g1, _ := hub.Register(p1)
+	g2, _ := hub.Register(p2)
+	cfg, specBots := rooms.BuildBotSpecs(bots.RoomScopeCustom, 1000, bots.DefaultSetup(), nil, "Test")
+	v, err := hub.Create(p1.ProfileID, g1, cfg, specBots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Join(p2.ProfileID, g2, v.Code, nil); err != nil {
+		t.Fatal(err)
+	}
+	ready := true
+	_, _ = hub.Command(p2.ProfileID, g2, rooms.RoomsV1Request{V: 1, RequestID: "r2", Action: "ready", Ready: &ready}, nil, nil, nil)
+	rd, err := hub.BeginSelection(p1.ProfileID, g1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// p1 selects tank-1b (10000019) via C215, then upgrades it while in PhaseSelecting.
+	c215 := make([]byte, 13)
+	binary.LittleEndian.PutUint32(c215[0:4], rd.View.RoomID)
+	binary.LittleEndian.PutUint32(c215[4:8], 10000019)
+	c215[12] = uint8(rd.View.RoomType)
+	garage1 := []protocol.GarageTank{
+		{UUID: "tank-1", TankID: 10000001, Level: 1, ExternalID: 101},
+		{UUID: "tank-1b", TankID: 10000019, Level: 1, ExternalID: 391},
+	}
+	if _, _, err := hub.SelectTank(p1.ProfileID, g1, c215, garage1, map[int]bool{10000001: true, 10000019: true}, nil); err != nil {
+		t.Fatalf("SelectTank: %v", err)
+	}
+	// Simulate UpdatePeer from primary tank refresh + RefreshSelectingTank for upgraded tank-1b.
+	if err := hub.UpdatePeer(p1.ProfileID, g1, p1); err != nil {
+		t.Fatalf("UpdatePeer: %v", err)
+	}
+	garage1Upgraded := []protocol.GarageTank{
+		{UUID: "tank-1", TankID: 10000001, Level: 1, ExternalID: 101},
+		{UUID: "tank-1b", TankID: 10000019, Level: 5, ExternalID: 395, HaloID: 88, SkinFrameType: 2},
+	}
+	rd2, chosen, updated, err := hub.RefreshSelectingTank(p1.ProfileID, g1, garage1Upgraded, nil)
+	if err != nil || !updated || chosen.Level != 5 {
+		t.Fatalf("RefreshSelectingTank failed: updated=%v chosen=%+v err=%v", updated, chosen, err)
+	}
+	for _, m := range rd2.Members {
+		if m.ProfileID == p1.ProfileID {
+			if m.Profile.MatchTankUUID != "tank-1b" || m.Profile.SelectedTankUUID != "tank-1" || m.Profile.TankLevel != 5 || m.Profile.HaloID != 88 {
+				t.Fatalf("unexpected selecting member profile after refresh: %+v", m.Profile)
+			}
+		}
+	}
+
+	// Verify RestorePrimaryTank restores primary fields and clears MatchTankUUID.
+	restored := p1
+	restored.MatchTankUUID = "tank-1b"
+	restored.TankID = 10000019
+	rooms.RestorePrimaryTank(&restored, garage1Upgraded, nil)
+	if restored.MatchTankUUID != "" || restored.TankID != 10000001 {
+		t.Fatalf("RestorePrimaryTank failed: %+v", restored)
+	}
+
+	// Lock both -> p1 sends C552 -> p2 disconnects in PhaseLoading -> Sweep opens barrier immediately.
+	_, _, _ = hub.LockSelection(p1.ProfileID, g1, rd.View.RoomID)
+	rdLoad, started, err := hub.LockSelection(p2.ProfileID, g2, rd.View.RoomID)
+	if err != nil || !started {
+		t.Fatalf("LockSelection: started=%v err=%v", started, err)
+	}
+	if _, opened, err := hub.MarkSceneReady(p1.ProfileID, rdLoad.SceneID); err != nil || opened {
+		t.Fatalf("MarkSceneReady p1: opened=%v err=%v", opened, err)
+	}
+	hub.Unregister(p2.ProfileID, g2)
+	actions := hub.Sweep()
+	if barrierCalls.Load() != 1 || len(actions) == 0 || actions[0].Kind != "battle_started" {
+		t.Fatalf("expected barrier to open immediately after unready p2 disconnected: calls=%d actions=%+v", barrierCalls.Load(), actions)
+	}
+}
+
+func TestPrebattleReconnectPreservesMatchTankAndTimeoutAdvancesToLoading(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000500, 0))
+	hub := rooms.NewHub(rooms.HubConfig{Clock: clk})
+
+	p1 := rooms.PeerProfile{
+		ProfileID: 201, CharUUID: "u201", Name: "Alpha", Level: 36,
+		TankID: 10000001, TankLevel: 1, SelectedTankUUID: "tank-1",
+	}
+	p2 := rooms.PeerProfile{
+		ProfileID: 202, CharUUID: "u202", Name: "Beta", Level: 36,
+		TankID: 10000001, TankLevel: 1, SelectedTankUUID: "tank-2",
+	}
+	g1, err := hub.Register(p1)
+	if err != nil {
+		t.Fatalf("Register p1: %v", err)
+	}
+	g2, err := hub.Register(p2)
+	if err != nil {
+		t.Fatalf("Register p2: %v", err)
+	}
+	cfg, botSpecs := rooms.BuildBotSpecs(bots.RoomScopeCustom, 1000, bots.DefaultSetup(), nil, "ReconPrebattle")
+	reqCreate, _ := rooms.DecodeRoomsV1Request(wrapRoomsV1Payload(t, map[string]any{
+		"v": 1, "action": "create", "request_id": "rc-1",
+	}))
+	createRep, err := hub.Command(p1.ProfileID, g1, reqCreate, &cfg, botSpecs, nil)
+	if err != nil || !createRep.OK {
+		t.Fatalf("Command(create): %+v err=%v", createRep, err)
+	}
+	reqJoin, _ := rooms.DecodeRoomsV1Request(wrapRoomsV1Payload(t, map[string]any{
+		"v": 1, "action": "join", "request_id": "rj-1", "code": createRep.Room.Code, "camp": 2,
+	}))
+	if jRep, err := hub.Command(p2.ProfileID, g2, reqJoin, nil, nil, nil); err != nil || !jRep.OK {
+		t.Fatalf("Command(join): %+v err=%v", jRep, err)
+	}
+	reqReady, _ := rooms.DecodeRoomsV1Request(wrapRoomsV1Payload(t, map[string]any{
+		"v": 1, "action": "ready", "request_id": "rr-1", "ready": true,
+	}))
+	if rRep, err := hub.Command(p2.ProfileID, g2, reqReady, nil, nil, nil); err != nil || !rRep.OK {
+		t.Fatalf("Command(ready): %+v err=%v", rRep, err)
+	}
+	rd, err := hub.BeginSelection(p1.ProfileID, g1)
+	if err != nil {
+		t.Fatalf("BeginSelection: %v", err)
+	}
+
+	// p1 selects tank-1b (10000019) via C215.
+	c215 := make([]byte, 13)
+	binary.LittleEndian.PutUint32(c215[0:4], rd.View.RoomID)
+	binary.LittleEndian.PutUint32(c215[4:8], 10000019)
+	c215[12] = uint8(rd.View.RoomType)
+	garage1 := []protocol.GarageTank{
+		{UUID: "tank-1", TankID: 10000001, Level: 1},
+		{UUID: "tank-1b", TankID: 10000019, Level: 1},
+	}
+	if _, _, err := hub.SelectTank(p1.ProfileID, g1, c215, garage1, map[int]bool{10000001: true, 10000019: true}, nil); err != nil {
+		t.Fatalf("SelectTank: %v", err)
+	}
+
+	// p1 disconnects and reconnects during PhaseSelecting.
+	hub.Unregister(p1.ProfileID, g1)
+	g1b, err := hub.Register(p1)
+	if err != nil {
+		t.Fatalf("Register p1 reconnect: %v", err)
+	}
+	garage1Upgraded := []protocol.GarageTank{
+		{UUID: "tank-1", TankID: 10000001, Level: 1},
+		{UUID: "tank-1b", TankID: 10000019, Level: 5, StthLevel: 2},
+	}
+	rd2, chosen, updated, err := hub.RefreshSelectingTank(p1.ProfileID, g1b, garage1Upgraded, nil)
+	if err != nil || !updated || chosen.TankID != 10000019 || chosen.Level != 5 {
+		t.Fatalf("RefreshSelectingTank after reconnect failed: updated=%v chosen=%+v err=%v", updated, chosen, err)
+	}
+	if rd2.Members[0].Profile.MatchTankUUID != "tank-1b" {
+		t.Fatalf("expected MatchTankUUID=tank-1b after reconnect, got %q", rd2.Members[0].Profile.MatchTankUUID)
+	}
+
+	// Advancing 60s without locking transitions PhaseSelecting -> PhaseLoading.
+	clk.Advance(60 * time.Second)
+	actions := hub.Sweep()
+	if len(actions) == 0 || actions[0].Kind != "loading_started" {
+		t.Fatalf("expected loading_started after 60s timeout, got %+v", actions)
+	}
+	rdAfter, ok := hub.RoomData(rd.View.RoomID)
+	if !ok || rdAfter.View.Phase != rooms.PhaseLoading {
+		t.Fatalf("expected PhaseLoading after 60s timeout, got %+v", rdAfter.View.Phase)
+	}
+}
+
+func TestRoomKickPlayerAndBotWithoutSlotNilPointerSafety(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock: clk,
+		CodeFactory: func() int { return 100001 },
+	})
+
+	p1 := rooms.PeerProfile{
+		ProfileID: 30000801, CharUUID: "u1", Name: "Alpha", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "tank-u1-a",
+	}
+	p2 := rooms.PeerProfile{
+		ProfileID: 30000802, CharUUID: "u2", Name: "Beta", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "tank-u2-a",
+	}
+	g1, err := hub.Register(p1)
+	if err != nil {
+		t.Fatalf("Register p1: %v", err)
+	}
+	g2, err := hub.Register(p2)
+	if err != nil {
+		t.Fatalf("Register p2: %v", err)
+	}
+
+	cfg, botSpecs := rooms.BuildBotSpecs(bots.RoomScopeCustom, 1000, bots.DefaultSetup(), nil, "Custom")
+	reqCreate := rooms.RoomsV1Request{
+		V:         1,
+		RequestID: "create-1",
+		Action:    "create",
+	}
+	reply, err := hub.Command(p1.ProfileID, g1, reqCreate, &cfg, botSpecs, nil)
+	if err != nil || !reply.OK {
+		t.Fatalf("create failed: %+v err=%v", reply, err)
+	}
+	rd, _ := hub.RoomFor(p1.ProfileID)
+
+	// p2 joins.
+	reqJoin := rooms.RoomsV1Request{
+		V:         1,
+		RequestID: "join-2",
+		Action:    "join",
+		Code:      rd.View.Code,
+	}
+	jReply, err := hub.Command(p2.ProfileID, g2, reqJoin, nil, nil, nil)
+	if err != nil || !jReply.OK {
+		t.Fatalf("p2 join failed: %+v err=%v", jReply, err)
+	}
+
+	// 1. Kick human p2 WITHOUT specifying Slot (Slot is nil, ExpectedAccountID is set)
+	// Prior to fix, this panicked with SIGSEGV at hub.go:1611!
+	rdAfterJoin, _ := hub.RoomFor(p1.ProfileID)
+	rev := rdAfterJoin.View.Revision
+	reqKickHuman := rooms.RoomsV1Request{
+		V:                 1,
+		RequestID:         "kick-p2",
+		Action:            "kick",
+		Slot:              nil, // nil Slot
+		ExpectedAccountID: &p2.ProfileID,
+		Revision:          &rev,
+	}
+	kReply, err := hub.Command(p1.ProfileID, g1, reqKickHuman, nil, nil, nil)
+	if err != nil || !kReply.OK {
+		t.Fatalf("kick p2 failed: %+v err=%v", kReply, err)
+	}
+	if _, ok := hub.RoomFor(p2.ProfileID); ok {
+		t.Fatalf("expected p2 to be kicked out of room")
+	}
+
+	// 2. Kick a bot WITHOUT specifying Slot (Slot is nil)
+	rdAfterKick, _ := hub.RoomFor(p1.ProfileID)
+	var botAcct int64
+	for _, seat := range rdAfterKick.View.Seats {
+		if seat.Kind == rooms.SeatBot {
+			botAcct = seat.AccountID
+			break
+		}
+	}
+	if botAcct == 0 {
+		t.Fatalf("expected at least one bot in room")
+	}
+	rev2 := rdAfterKick.View.Revision
+	reqKickBot := rooms.RoomsV1Request{
+		V:                 1,
+		RequestID:         "kick-bot",
+		Action:            "kick",
+		Slot:              nil, // nil Slot
+		ExpectedAccountID: &botAcct,
+		Revision:          &rev2,
+	}
+	kbReply, err := hub.Command(p1.ProfileID, g1, reqKickBot, nil, nil, nil)
+	if err != nil || !kbReply.OK {
+		t.Fatalf("kick bot failed: %+v err=%v", kbReply, err)
+	}
+
+	// 3. Kick non-existent account -> must return occupant_changed without panicking
+	reqKickNone := rooms.RoomsV1Request{
+		V:                 1,
+		RequestID:         "kick-none",
+		Action:            "kick",
+		Slot:              nil,
+		ExpectedAccountID: &p2.ProfileID, // already left
+	}
+	knReply, err := hub.Command(p1.ProfileID, g1, reqKickNone, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected command error: %v", err)
+	}
+	if knReply.OK || knReply.Error == nil || knReply.Error.Code != "occupant_changed" {
+		t.Fatalf("expected occupant_changed error, got: %+v", knReply)
 	}
 }

@@ -47,6 +47,41 @@ func NewDeadpoolBehavior() arena.TankBehavior {
 	return &DeadpoolBehavior{}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *DeadpoolBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Deadpool is in Space/E follow-up ready or rebirth stasis.
+func (t *DeadpoolBehavior) IsReady() bool { return t.ready != nil || t.rebirth != nil }
+
+func (t *DeadpoolBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range deadpoolSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *DeadpoolBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := deadpoolSlots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 1 && t.mark != nil && self.HasBuff(344212, nowMS) {
+		sk = 344202
+		end = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, end)), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *DeadpoolBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	follow := slot == 1 && t.mark != nil && self.HasBuff(344212, nowMS)
 	sk := deadpoolSlots[slot]
@@ -62,6 +97,7 @@ func (t *DeadpoolBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS 
 	t.ready = nil
 	t.rebirth = nil
 	t.mark = nil
+	t.syncCooldownSlots(self)
 	t.emitCD(a, self, 1, true, nowMS)
 }
 
@@ -106,6 +142,10 @@ func (t *DeadpoolBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor,
 }
 
 func (t *DeadpoolBehavior) DamageImmune(a *arena.Arena, self, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) bool {
+	return t.rebirth != nil
+}
+
+func (t *DeadpoolBehavior) HealBlocked(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
 	return t.rebirth != nil
 }
 
@@ -276,7 +316,10 @@ func (t *DeadpoolBehavior) stepPush(a *arena.Arena, ownerID int, cast *deadpoolP
 			a *arena.TankActor
 		}
 		var contacts []contact
-		for _, other := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, other := range ar.ActorsInOrder() {
+			if !other.Alive || other.Camp == cur.Camp || other.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: other.ID, Generation: other.Generation}
 			if other.ID == tgt.ID || cast.hits[key] {
 				continue
@@ -347,6 +390,9 @@ func (t *DeadpoolBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		if tgt == nil || (req.TargetID != 0 && req.TargetID != tgt.ID) || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 600 {
 			return false
 		}
+		if !a.TeamVisible(self, tgt, nowMS) {
+			return false
+		}
 		ready := &deadpoolMark{
 			targetID:         t.mark.targetID,
 			targetGeneration: t.mark.targetGeneration,
@@ -371,8 +417,9 @@ func (t *DeadpoolBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			emitMoveScene(ar, cur, bDest, 0, 5)
 			emitSkillScene(ar, cur, 344202, cStart, ptFromInt(bDest), tgt2.ID)
 			dealSchoolDamage(ar, cur, tgt2, decMulStr(ar.DecCtx, decSub(ar.DecCtx, tgt2.MaxHP, tgt2.HP), "0.25"), combatmath.SchoolTrue, 344202, dueMS)
-			applyBuffIDs(ar, cur, cur, dueMS, 344204, 344206)
+			applyBuffIDs(ar, cur, cur, dueMS, 344204)
 			applyBuffIDs(ar, cur, tgt2, dueMS, 344205, 344207)
+			applyBuffIDs(ar, cur, cur, dueMS, 344206)
 		})
 		removeBuffIDs(a, self, nowMS, 344212)
 		emitSkillReadyScene(a, self, 344202, start, tgt.PositionAt(nowMS), tgt.ID)
@@ -383,15 +430,21 @@ func (t *DeadpoolBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	var target *arena.TankActor
 	if slot == 2 {
-		target = findTargetActor(a, self, req.TargetID, 168, nowMS)
-		if target == nil {
+		tgt, okT := a.Actor(req.TargetID)
+		if !okT || !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 168 {
 			return false
 		}
+		if !a.TeamVisible(self, tgt, nowMS) {
+			return false
+		}
+		target = tgt
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 15000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
-	t.emitCD(a, self, slot, false, nowMS)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	if slot == 0 || slot == 1 {
 		raw := power
 		if slot == 1 {

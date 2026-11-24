@@ -21,8 +21,9 @@ import (
 
 // TankOpResult captures wire frames and updated profile fields after C203/C204/C207/C210.
 type TankOpResult struct {
-	Frames   [][]byte
-	ErrorMsg string
+	Frames       [][]byte
+	ErrorMsg     string
+	BoosterScore int
 }
 
 var approvedLevelLooks = map[int]map[string]struct {
@@ -273,7 +274,7 @@ func ApplyTankUpgradeOrStrengthen(
 		for c := range touchedConts {
 			contList = append(contList, c)
 		}
-		sort.Slice(contList, func(i, j int) bool { return contList[i] < contList[j] })
+		sort.SliceStable(contList, func(i, j int) bool { return contList[i] < contList[j] })
 		for _, c := range contList {
 			var wire []protocol.InventoryItem
 			for _, it := range items {
@@ -387,17 +388,52 @@ func ApplyTankSkin(
 			if skinItem.LifeTime != 0 {
 				return errors.New("skin có thời hạn chưa được hỗ trợ trong lượt này")
 			}
-			itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{
-				"nItemId": strconv.Itoa(int(skinItem.TemplateID)),
-			})
-			if err != nil || atoiDef(itemRow["nType"]) != 29 || atoiDef(itemRow["iReuseA"]) != int(tank.TankID) {
+			tplType, tplTankID, ext, ok := resolveSkinItemTemplate(cat, int(skinItem.TemplateID))
+			if !ok || tplType != 29 || tplTankID != int(tank.TankID) {
 				return errors.New("skin không thuộc tank này")
 			}
-			ext := atoiDef(itemRow["iReuseB"])
-			if !skinEffectSupported(cat, int(tank.TankID), ext) {
+			if !skinEffectSupported(cat, int(skinItem.TemplateID), int(tank.TankID), ext) {
 				return errors.New("skin này chưa được kiểm tra tài nguyên")
 			}
 			external = int32(ext)
+		} else {
+			// Restore approved temporary visual fallback if defined in settings
+			settings, sErr := q.ListProfileSettingsByProfile(ctx, profileID)
+			if sErr == nil {
+				for _, row := range settings {
+					if row.Value != "" {
+						var parsed map[string]any
+						if err := json.Unmarshal([]byte(row.Value), &parsed); err == nil {
+							candidates := []map[string]any{parsed}
+							if origRows, ok := parsed["original_rows"].([]any); ok {
+								for _, r := range origRows {
+									if rm, ok := r.(map[string]any); ok {
+										candidates = append(candidates, rm)
+									}
+								}
+							}
+							if origGarage, ok := parsed["original_garage"].([]any); ok {
+								for _, r := range origGarage {
+									if rm, ok := r.(map[string]any); ok {
+										candidates = append(candidates, rm)
+									}
+								}
+							}
+							for _, c := range candidates {
+								if tid, ok := c["tank_id"].(float64); ok && int(tid) == int(tank.TankID) {
+									if text, ok := c["temporary_external"].(float64); ok && int(text) > 0 {
+										external = int32(text)
+										break
+									}
+								}
+							}
+							if external != 0 {
+								break
+							}
+						}
+					}
+				}
+			}
 		}
 
 		tank.ExternalID = external
@@ -436,17 +472,93 @@ func ApplyTankSkin(
 	return res
 }
 
-func skinEffectSupported(cat *gamedata.Catalog, tankID, external int) bool {
+type m35SkinItemSpec struct {
+	templateID int
+	tankID     int
+	external   int
+	name       string
+}
+
+var m35SkinItemSpecs = map[int]m35SkinItemSpec{
+	2903813: {2903813, 10000038, 10380, "Ghost Rider - Lục Hỏa U Linh"},
+	2904014: {2904014, 10000040, 10400, "Wolverine - Kim Lang"},
+	2906714: {2906714, 10000067, 10718, "Triệu Vân Lam Phong"},
+	2906715: {2906715, 10000067, 10719, "Triệu Vân Tử Ảnh"},
+	2904714: {2904714, 10000047, 10716, "Pikachu Tử Lôi"},
+	2904813: {2904813, 10000048, 10720, "Sát Thủ Ám Dạ"},
+	2907515: {2907515, 10000075, 10723, "Cơ Giáp Lữ Bố"},
+}
+
+func resolveSkinItemTemplate(cat *gamedata.Catalog, templateID int) (itemType, tankID, external int, ok bool) {
+	if spec, exists := m35SkinItemSpecs[templateID]; exists {
+		return 29, spec.tankID, spec.external, true
+	}
+	if cat == nil {
+		return 0, 0, 0, false
+	}
+	itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{
+		"nItemId": strconv.Itoa(templateID),
+	})
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	itemType = atoiDef(itemRow["nType"])
+	tankID = atoiDef(itemRow["iReuseA"])
+	external = atoiDef(itemRow["iReuseB"])
+	if templateID == 2907415 && tankID == 10000074 {
+		external = 3007415
+	}
+	return itemType, tankID, external, true
+}
+
+type tankSkinKey struct {
+	tankID   int
+	external int
+}
+
+var approvedOverrideSkinItems = map[tankSkinKey]map[int]bool{
+	{10000008, 10142}:   {2900802: true, 2910002: true},
+	{10000107, 865}:     {2970211: true},
+	{10000094, 10689}:   {2909413: true},
+	{10000079, 10651}:   {2907913: true},
+	{10000038, 10380}:   {2903813: true},
+	{10000040, 10400}:   {2904014: true},
+	{10000067, 10718}:   {2906714: true},
+	{10000067, 10719}:   {2906715: true},
+	{10000047, 10716}:   {2904714: true},
+	{10000048, 10720}:   {2904813: true},
+	{10000075, 10723}:   {2907515: true},
+	{10000051, 10636}:   {2905122: true},
+	{10000107, 866}:     {2970212: true},
+	{10000074, 3007415}: {2907415: true},
+}
+
+var blockedSkinExts = map[tankSkinKey]bool{
+	{10000052, 10701}: true,
+	{10000074, 10701}: true,
+	{10000078, 10648}: true,
+}
+
+func skinEffectSupported(cat *gamedata.Catalog, templateID, tankID, external int) bool {
+	if external <= 0 {
+		return false
+	}
+	key := tankSkinKey{tankID: tankID, external: external}
+	if blockedSkinExts[key] {
+		return false
+	}
+	if allowed, ok := approvedOverrideSkinItems[key]; ok {
+		return allowed[templateID]
+	}
 	var raw map[string]map[string]any
 	if err := json.Unmarshal(cat.SkinEffectMaps(), &raw); err != nil {
-		return true
+		return false
 	}
-	// Check if external exists inside skin_effect_maps for approved cosmetics, else verify TankBaseTemplate/Catalog.
-	_ = tankID
-	if _, ok := raw[strconv.Itoa(external)]; ok {
-		return true
+	if spec, ok := raw[strconv.Itoa(external)]; ok {
+		specTank, ok := spec["tank"].(float64)
+		return ok && int(specTank) == tankID
 	}
-	return external > 0
+	return false
 }
 
 // ApplyTankHalo equips or clears a verified container-9 permanent halo (C210).

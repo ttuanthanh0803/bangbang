@@ -28,7 +28,10 @@ type SharedHumanSpec struct {
 	TankID       int
 	TankLevel    int
 	TankStrength int
+	TankExt      int
 	Behavior     arena.TankBehavior
+	Loadout      *arena.LoadoutInfo
+	Guild        *arena.GuildBuild
 }
 
 // SharedBotSpec defines one AI participant starting in a shared Arena match.
@@ -41,7 +44,10 @@ type SharedBotSpec struct {
 	TankID         int
 	TankLevel      int
 	TankStrength   int
+	TankExt        int
 	Behavior       arena.TankBehavior
+	Loadout        *arena.LoadoutInfo
+	Guild          *arena.GuildBuild
 }
 
 // SharedBattleRequest configures starting one authoritative shared Arena for a multiplayer room.
@@ -85,10 +91,13 @@ type SharedMatchHandle struct {
 	Ranked    bool
 	Arena     *arena.Arena
 	PK        *modes.PKState
+	PKRuntime *modes.PKRuntime
+	modeCtrl  *modes.ModeController
 
-	req        SharedBattleRequest
-	stop       func()
-	commitDone chan struct{}
+	req          SharedBattleRequest
+	skinFighters map[int]arena.SkinFighter
+	stop         func()
+	commitDone   chan struct{}
 
 	mu             sync.Mutex
 	actors         map[int64]int
@@ -133,7 +142,9 @@ func (h *SharedMatchHandle) InitialSnapshotFor(profileID int64) [][]byte {
 			rr = h.commitOut.RankResults
 		}
 		h.commitMu.RUnlock()
-		pkts = modes.BuildEntrySnapshot(a, h.PK, viewer, a.Clock.NowMillis(), h.MatchUUID, h.Ranked, rr)
+		pkts = modes.BuildEntrySnapshotWithRuntime(a, h.PK, h.PKRuntime, viewer, a.Clock.NowMillis(), h.MatchUUID, h.Ranked, rr)
+		pkts = arena.ForViewer(pkts, viewer)
+		pkts = arena.PresentPackets(pkts, h.skinFighters, a, viewer)
 	})
 	if !ok {
 		return nil
@@ -147,6 +158,26 @@ func (m *Manager) ActiveMatchForProfile(profileID int64) (string, bool) {
 	defer m.mu.RUnlock()
 	id, ok := m.profileActive[profileID]
 	return id, ok && id != ""
+}
+
+// IsMatchFinishedForProfile returns true if the profile's active match has concluded its arena.
+func (m *Manager) IsMatchFinishedForProfile(profileID int64) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	matchID, ok := m.profileActive[profileID]
+	if !ok || matchID == "" {
+		return false
+	}
+	if solo, ok := m.matches[matchID]; ok && solo != nil && solo.handle != nil && solo.handle.Arena != nil {
+		return solo.handle.Arena.Finished()
+	}
+	if sh, ok := m.sharedMatches[matchID]; ok && sh != nil && sh.Arena != nil {
+		return sh.Arena.Finished()
+	}
+	return false
 }
 
 // StartSharedMatch atomically reserves every human profileID (enforcing max 1 active match/profile)
@@ -177,7 +208,7 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		sceneID = m.nextScene.Add(1)
 	}
 	killTarget := req.KillTarget
-	if killTarget <= 0 {
+	if killTarget <= 0 && modes.IsStandardPKMap(mapID) {
 		killTarget = modes.StandardPKTargetScore
 	}
 	maxDur := req.MaxDurationMS
@@ -186,7 +217,8 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 	}
 
 	type actorBuild struct {
-		cfg arena.TankActorConfig
+		cfg     arena.TankActorConfig
+		tankExt int
 	}
 	builds := make([]actorBuild, 0, len(req.Humans)+len(req.Bots))
 	campIdx := [3]int{}
@@ -207,25 +239,32 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		if c != 1 && c != 2 {
 			c = 1
 		}
-		pos := bmap.Spawn(c, campIdx[c], false)
+		spawnIdx := campIdx[c]
+		pos := bmap.Spawn(c, spawnIdx, false)
 		campIdx[c]++
 		beh := h.Behavior
 		if beh == nil {
 			beh = tanks.NewBehavior(tankID, m.catalog)
 		}
-		builds = append(builds, actorBuild{cfg: arena.TankActorConfig{
-			ID:           h.ActorID,
-			AcctID:       h.AcctID,
-			Name:         h.Name,
-			TankID:       tankID,
-			TankLevel:    lvl,
-			TankStrength: h.TankStrength,
-			Camp:         c,
-			Human:        true,
-			Position:     pos,
-			Stats:        stats,
-			Behavior:     beh,
-		}})
+		builds = append(builds, actorBuild{
+			cfg: arena.TankActorConfig{
+				ID:           h.ActorID,
+				AcctID:       h.AcctID,
+				Name:         h.Name,
+				TankID:       tankID,
+				TankLevel:    lvl,
+				TankStrength: h.TankStrength,
+				Camp:         c,
+				SpawnIndex:   spawnIdx,
+				Human:        true,
+				Position:     pos,
+				Stats:        stats,
+				Behavior:     beh,
+				Loadout:      h.Loadout,
+				Guild:        h.Guild,
+			},
+			tankExt: h.TankExt,
+		})
 	}
 	for _, b := range req.Bots {
 		tankID := b.TankID
@@ -244,25 +283,32 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		if c != 1 && c != 2 {
 			c = 2
 		}
-		pos := bmap.Spawn(c, campIdx[c], false)
+		spawnIdx := campIdx[c]
+		pos := bmap.Spawn(c, spawnIdx, false)
 		campIdx[c]++
 		beh := b.Behavior
 		if beh == nil {
 			beh = tanks.NewBehavior(tankID, m.catalog)
 		}
-		builds = append(builds, actorBuild{cfg: arena.TankActorConfig{
-			ID:           b.ActorID,
-			AcctID:       b.AcctID,
-			Name:         b.Name,
-			TankID:       tankID,
-			TankLevel:    lvl,
-			TankStrength: b.TankStrength,
-			Camp:         c,
-			Human:        false,
-			Position:     pos,
-			Stats:        stats,
-			Behavior:     beh,
-		}})
+		builds = append(builds, actorBuild{
+			cfg: arena.TankActorConfig{
+				ID:           b.ActorID,
+				AcctID:       b.AcctID,
+				Name:         b.Name,
+				TankID:       tankID,
+				TankLevel:    lvl,
+				TankStrength: b.TankStrength,
+				Camp:         c,
+				SpawnIndex:   spawnIdx,
+				Human:        false,
+				Position:     pos,
+				Stats:        stats,
+				Behavior:     beh,
+				Loadout:      b.Loadout,
+				Guild:        b.Guild,
+			},
+			tankExt: b.TankExt,
+		})
 	}
 
 	m.mu.Lock()
@@ -289,12 +335,16 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		RoomType:       req.RoomType,
 		Ranked:         req.Ranked,
 		req:            req,
+		skinFighters:   make(map[int]arena.SkinFighter, len(builds)),
 		commitDone:     make(chan struct{}),
 		actors:         make(map[int64]int, len(req.Humans)),
 		camps:          make(map[int64]int, len(req.Humans)),
 		connected:      make(map[int64]bool, len(req.Humans)),
 		left:           make(map[int64]bool, len(req.Humans)),
 		disconnectedAt: make(map[int64]time.Time),
+	}
+	for _, b := range builds {
+		sh.skinFighters[b.cfg.ID] = arena.SkinFighter{TankID: b.cfg.TankID, TankExt: b.tankExt}
 	}
 	for _, h := range req.Humans {
 		sh.actors[h.ProfileID] = h.ActorID
@@ -306,11 +356,13 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 	if mode == "" {
 		mode = "pk_robo"
 	}
-	ar, err := arena.NewArena(arena.ArenaConfig{
+	var ar *arena.Arena
+	ar, err = arena.NewArena(arena.ArenaConfig{
 		MatchID:       req.MatchUUID,
 		SceneID:       sceneID,
 		Mode:          mode,
 		MapID:         mapID,
+		IsPK:          true,
 		Map:           bmap,
 		Catalog:       m.catalog,
 		Clock:         m.clk,
@@ -321,10 +373,14 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 			if m.sink == nil || len(pkts) == 0 {
 				return
 			}
-			frames := EncodePackets(pkts)
 			targets := sh.connectedHumans()
 			for _, pid := range targets {
-				m.sink(pid, sid, frames)
+				viewer, _ := ar.Actor(sh.actors[pid])
+				viewerPkts := arena.ForViewer(pkts, viewer)
+				viewerPkts = arena.PresentPackets(viewerPkts, sh.skinFighters, ar, viewer)
+				if len(viewerPkts) > 0 {
+					m.sink(pid, sid, EncodePackets(viewerPkts))
+				}
 			}
 		},
 		OnFinish: func(res arena.MatchResult) {
@@ -341,23 +397,36 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		ar.AddActor(arena.NewTankActor(b.cfg), nowMS)
 	}
 	sh.Arena = ar
+	arena.InstallMapObjects(ar, nowMS)
 	sh.PK = modes.NewPKState(ar, nowMS)
+	sh.PKRuntime = modes.InstallPKRuntime(ar, sh.PK, nowMS)
+	sh.modeCtrl = modes.InstallModeActors(ar, sh.PK, sh.PKRuntime, nowMS)
 	ar.SetHPHook(func(a *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, src *arena.TankActor, ts int64) {
 		creditID, creditGen := target.ID, target.Generation
 		if src != nil {
 			creditID, creditGen = src.ID, src.Generation
 		}
 		sh.PK.RecordHP(a, target, beforeHP, creditID, creditGen, ts)
+		sh.PK.RecordStructureHP(a, target, beforeHP, creditID, creditGen)
 	})
 	ar.SetDeathHook(func(a *arena.Arena, victim, killer *arena.TankActor, ts int64) {
 		for _, p := range sh.PK.OnDeath(a, victim, killer, 0, false, ts) {
 			a.EmitPacket(p)
 		}
+		modes.OnModeActorDeath(a, sh.PK, sh.PKRuntime, victim, killer, ts)
 	})
-	if req.EnableBotAI && len(req.Bots) > 0 {
-		ctrl := bots.NewController(ar, bots.PolicyLegacy, req.BotAICamps)
-		ar.SetTickHook(ctrl.Tick)
+	var botCtrl *bots.Controller
+	if (req.EnableBotAI && len(req.Bots) > 0) || (bmap.Data != nil && len(bmap.Data.Robos) > 0) {
+		botCtrl = bots.NewController(ar, bots.PolicyLegacy, req.BotAICamps)
 	}
+	ar.SetTickHook(func(a *arena.Arena, ts int64) {
+		if sh.modeCtrl != nil {
+			sh.modeCtrl.Tick(a, ts)
+		}
+		if botCtrl != nil {
+			botCtrl.Tick(a, ts)
+		}
+	})
 
 	m.sharedMatches[req.MatchUUID] = sh
 	for _, h := range req.Humans {
@@ -378,7 +447,7 @@ func (h *SharedMatchHandle) connectedHumans() []int64 {
 			out = append(out, pid)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	sort.SliceStable(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
 
@@ -397,6 +466,22 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 		}
 	}
 	m.mu.Unlock()
+
+	endedMS := m.clk.NowMillis()
+	winnerCamp := res.WinnerCamp
+	if sh.PK != nil {
+		var escort *modes.EscortState
+		if sh.PKRuntime != nil && sh.PKRuntime.Escort != nil {
+			escort = sh.PKRuntime.Escort
+		} else {
+			escort = sh.PK.Escort
+		}
+		if winnerCamp == 0 {
+			winnerCamp = sh.PK.ResolveWinner(sh.Arena, escort, endedMS)
+		} else if sh.PK.Winner == 0 {
+			sh.PK.Winner = winnerCamp
+		}
+	}
 
 	var settled *SharedMatchOutcome
 	var settleErr error
@@ -422,7 +507,7 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 				Kills:     st.Kills,
 				Deaths:    st.Deaths,
 				Assists:   st.Assists,
-				Won:       res.WinnerCamp != 0 && h.Camp == res.WinnerCamp,
+				Won:       winnerCamp != 0 && h.Camp == winnerCamp,
 			})
 			participants = append(participants, SharedParticipant{
 				ProfileID:    h.ProfileID,
@@ -462,9 +547,9 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 			Ranked:       sh.Ranked,
 			Mode:         res.Mode,
 			MapID:        res.MapID,
-			WinnerCamp:   res.WinnerCamp,
+			WinnerCamp:   winnerCamp,
 			ElapsedSec:   elapsedSec,
-			EndedMS:      m.clk.NowMillis(),
+			EndedMS:      endedMS,
 			Participants: participants,
 		})
 		sh.commitMu.Lock()
@@ -484,8 +569,14 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 	}
 
 	if !res.Abandoned && m.sink != nil {
-		sh.PK.Winner = res.WinnerCamp
-		settlePkt := sh.PK.Finish(sh.Arena, sh.MatchUUID, sh.Ranked, rankResults, m.clk.NowMillis())
+		var escort *modes.EscortState
+		if sh.PKRuntime != nil && sh.PKRuntime.Escort != nil {
+			escort = sh.PKRuntime.Escort
+		} else if sh.PK != nil {
+			escort = sh.PK.Escort
+		}
+		sh.PK.Winner = winnerCamp
+		settlePkt := sh.PK.FinishWithEscort(sh.Arena, escort, sh.MatchUUID, sh.Ranked, rankResults, endedMS)
 		baseFrames := EncodePackets([]arena.Packet{settlePkt})
 		targets := sh.connectedHumans()
 		for _, pid := range targets {
@@ -513,7 +604,11 @@ func (m *Manager) SubmitPlayerInput(profileID int64, msgID uint16, payload []byt
 		return false
 	}
 	if solo := m.matches[matchID]; solo != nil {
+		allowed := solo.connected && !solo.left
 		m.mu.RUnlock()
+		if !allowed {
+			return false
+		}
 		return solo.handle.Arena.SubmitInput(arena.InputCommand{
 			ActorID: solo.actorID,
 			MsgID:   msgID,
@@ -639,6 +734,8 @@ func (m *Manager) ReconnectPlayer(profileID int64) (ReconnectSnapshot, bool) {
 		ok := ar.Do(func(a *arena.Arena) {
 			if viewer, exists := a.Actor(actorID); exists {
 				pkts := modes.BuildEntrySnapshot(a, pk, viewer, a.Clock.NowMillis(), matchID, false, nil)
+				pkts = arena.ForViewer(pkts, viewer)
+				pkts = arena.PresentPackets(pkts, solo.skinFighters, a, viewer)
 				frames = EncodePackets(pkts)
 			}
 		})
@@ -680,7 +777,9 @@ func (m *Manager) ReconnectPlayer(profileID int64) (ReconnectSnapshot, bool) {
 	var frames [][]byte
 	ok := sh.Arena.Do(func(a *arena.Arena) {
 		if viewer, exists := a.Actor(actorID); exists {
-			pkts := modes.BuildEntrySnapshot(a, sh.PK, viewer, a.Clock.NowMillis(), sh.MatchUUID, sh.Ranked, nil)
+			pkts := modes.BuildEntrySnapshotWithRuntime(a, sh.PK, sh.PKRuntime, viewer, a.Clock.NowMillis(), sh.MatchUUID, sh.Ranked, nil)
+			pkts = arena.ForViewer(pkts, viewer)
+			pkts = arena.PresentPackets(pkts, sh.skinFighters, a, viewer)
 			frames = EncodePackets(pkts)
 		}
 	})
@@ -834,20 +933,24 @@ func (m *Manager) SweepDisconnects(ctx context.Context) int {
 		if len(expired) == 0 {
 			continue
 		}
-		if allOfflineExpired {
-			m.mu.Lock()
-			for _, pid := range nonLeft {
-				if m.profileActive[pid] == sh.MatchUUID {
-					delete(m.profileActive, pid)
+		if !anyConnected {
+			// With nobody present, an earlier disconnect must not award another offline
+			// participant a win; wait until every remaining human's grace expires, then abandon.
+			if allOfflineExpired {
+				m.mu.Lock()
+				for _, pid := range nonLeft {
+					if m.profileActive[pid] == sh.MatchUUID {
+						delete(m.profileActive, pid)
+					}
 				}
+				m.mu.Unlock()
+				sh.Arena.ForceFinish(0, true)
+				<-sh.Done()
+				processed += len(expired)
 			}
-			m.mu.Unlock()
-			sh.Arena.ForceFinish(0, true)
-			<-sh.Done()
-			processed += len(expired)
 			continue
 		}
-		sort.Slice(expired, func(i, j int) bool { return expired[i] < expired[j] })
+		sort.SliceStable(expired, func(i, j int) bool { return expired[i] < expired[j] })
 		for _, pid := range expired {
 			if left, _ := m.LeaveMatch(pid, true); left {
 				processed++

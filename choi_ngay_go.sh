@@ -21,4 +21,4 @@ if [[ ! -x "$ROOT/server-go/bangbang-server" ]]; then
   go build -o bangbang-server ./cmd/bangbang-server
 fi
 
-exec ./bangbang-server "$@"
+exec ./bangbang-server "$@" --enable-admin-buff

@@ -26,6 +26,7 @@ type Config struct {
 	DataDir            string
 	WWWDir             string
 	AssetR2URL         string
+	AssetPreferR2      bool
 	AssetFallbackURL   string
 	AssetCacheFallback bool
 	DatabaseURL        string
@@ -35,6 +36,7 @@ type Config struct {
 	AdvertiseHost      string
 	SecureCookies      bool
 	EnableAdminBuff    bool
+	AdminKeyFile       string
 	PprofAddr          string
 	ShutdownTimeout    time.Duration
 	SkipGamedata       bool
@@ -110,6 +112,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "path to data directory")
 	fs.StringVar(&cfg.WWWDir, "www-dir", cfg.WWWDir, "path to www directory")
 	fs.StringVar(&cfg.AssetR2URL, "asset-r2-url", cfg.AssetR2URL, "base URL of R2 public bucket for missing local assets")
+	fs.BoolVar(&cfg.AssetPreferR2, "asset-prefer-r2", cfg.AssetPreferR2, "prefer R2 bucket before local www-dir assets")
 	fs.StringVar(&cfg.AssetFallbackURL, "asset-fallback-url", cfg.AssetFallbackURL, "optional upstream fallback URL when asset is missing locally and in R2")
 	fs.BoolVar(&cfg.AssetCacheFallback, "asset-cache-fallback", cfg.AssetCacheFallback, "cache fallback-downloaded assets into www-dir")
 	fs.StringVar(&cfg.DatabaseURL, "database-url", cfg.DatabaseURL, "PostgreSQL connection URL")
@@ -120,6 +123,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.AdvertiseHost, "advertise-host", cfg.AdvertiseHost, "Advertised host in S906 server list")
 	fs.BoolVar(&cfg.SecureCookies, "secure-cookies", cfg.SecureCookies, "Set Secure flag on auth cookies")
 	fs.BoolVar(&cfg.EnableAdminBuff, "enable-admin-buff", cfg.EnableAdminBuff, "Enable loopback-only /admin/buff endpoints")
+	fs.StringVar(&cfg.AdminKeyFile, "admin-key-file", cfg.AdminKeyFile, "Private key file outside www for local admin endpoints")
 	fs.StringVar(&cfg.PprofAddr, "pprof-addr", cfg.PprofAddr, "loopback pprof listen address")
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown timeout")
 	fs.BoolVar(&cfg.SkipGamedata, "skip-gamedata", cfg.SkipGamedata, "skip loading gamedata on startup")
@@ -131,6 +135,8 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("db-max-conns must be positive, got %d", maxConns)
 	}
 	cfg.DBMaxConns = int32(maxConns)
+	cfg.AssetR2URL = normalizeOptionalURL(cfg.AssetR2URL)
+	cfg.AssetFallbackURL = normalizeOptionalURL(cfg.AssetFallbackURL)
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -178,13 +184,20 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		cfg.WWWDir = v
 	}
 	if v := strings.TrimSpace(getenv("BB_ASSET_R2_URL")); v != "" {
-		cfg.AssetR2URL = v
+		cfg.AssetR2URL = normalizeOptionalURL(v)
+	}
+	if v := strings.TrimSpace(getenv("BB_ASSET_PREFER_R2")); v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_ASSET_PREFER_R2 %q: %w", v, err)
+		}
+		cfg.AssetPreferR2 = b
 	}
 	if v := strings.TrimSpace(getenv("BB_ASSET_FALLBACK_URL")); v != "" {
-		cfg.AssetFallbackURL = v
+		cfg.AssetFallbackURL = normalizeOptionalURL(v)
 	}
 	if v := strings.TrimSpace(getenv("BB_ASSET_CACHE_FALLBACK")); v != "" {
-		b, err := strconv.ParseBool(v)
+		b, err := parseBool(v)
 		if err != nil {
 			return fmt.Errorf("invalid BB_ASSET_CACHE_FALLBACK %q: %w", v, err)
 		}
@@ -204,18 +217,21 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		cfg.AdvertiseHost = v
 	}
 	if v := strings.TrimSpace(getenv("BB_SECURE_COOKIES")); v != "" {
-		b, err := strconv.ParseBool(v)
+		b, err := parseBool(v)
 		if err != nil {
 			return fmt.Errorf("invalid BB_SECURE_COOKIES %q: %w", v, err)
 		}
 		cfg.SecureCookies = b
 	}
 	if v := strings.TrimSpace(getenv("BB_ENABLE_ADMIN_BUFF")); v != "" {
-		b, err := strconv.ParseBool(v)
+		b, err := parseBool(v)
 		if err != nil {
 			return fmt.Errorf("invalid BB_ENABLE_ADMIN_BUFF %q: %w", v, err)
 		}
 		cfg.EnableAdminBuff = b
+	}
+	if v := strings.TrimSpace(getenv("BB_ADMIN_KEY_FILE")); v != "" {
+		cfg.AdminKeyFile = v
 	}
 	if v := strings.TrimSpace(getenv("BB_PPROF_ADDR")); v != "" {
 		cfg.PprofAddr = v
@@ -228,7 +244,7 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		cfg.ShutdownTimeout = d
 	}
 	if v := strings.TrimSpace(getenv("BB_SKIP_GAMEDATA")); v != "" {
-		b, err := strconv.ParseBool(v)
+		b, err := parseBool(v)
 		if err != nil {
 			return fmt.Errorf("invalid BB_SKIP_GAMEDATA %q: %w", v, err)
 		}
@@ -269,13 +285,37 @@ func (c Config) Validate() error {
 			return fmt.Errorf("pprof-addr %q must bind to loopback (127.0.0.1, localhost, or ::1)", c.PprofAddr)
 		}
 	}
-	if err := validateOptionalHTTPURL("asset-r2-url", c.AssetR2URL); err != nil {
+	if c.AdminKeyFile != "" && !c.EnableAdminBuff {
+		return errors.New("admin-key-file requires enable-admin-buff")
+	}
+	if err := validateOptionalHTTPURL("asset-r2-url", normalizeOptionalURL(c.AssetR2URL)); err != nil {
 		return err
 	}
-	if err := validateOptionalHTTPURL("asset-fallback-url", c.AssetFallbackURL); err != nil {
+	if err := validateOptionalHTTPURL("asset-fallback-url", normalizeOptionalURL(c.AssetFallbackURL)); err != nil {
 		return err
 	}
 	return nil
+}
+
+func normalizeOptionalURL(raw string) string {
+	val := strings.TrimRight(strings.TrimSpace(raw), "/")
+	switch strings.ToLower(val) {
+	case "", "off", "none", "disabled":
+		return ""
+	default:
+		return val
+	}
+}
+
+func parseBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	default:
+		return strconv.ParseBool(raw)
+	}
 }
 
 func validateOptionalHTTPURL(flagName, raw string) error {

@@ -108,11 +108,7 @@ func (c *Cache) MintGameToken(profileID int64, username, cookie string, expiresA
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	for k, v := range c.gameTokens {
-		if v.ExpiresAt.Before(now) {
-			delete(c.gameTokens, k)
-		}
-	}
+	c.pruneExpiredLocked(now)
 
 	var buf [4]byte
 	for {
@@ -135,6 +131,36 @@ func (c *Cache) MintGameToken(profileID int64, username, cookie string, expiresA
 		}
 		return tok, nil
 	}
+}
+
+// PruneExpired removes expired cookies, tokens, and game tokens from memory and returns the count removed.
+func (c *Cache) PruneExpired(now time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pruneExpiredLocked(now)
+}
+
+func (c *Cache) pruneExpiredLocked(now time.Time) int {
+	removed := 0
+	for k, v := range c.byCookie {
+		if v.ExpiresAt.Before(now) {
+			delete(c.byCookie, k)
+			removed++
+		}
+	}
+	for k, v := range c.byToken {
+		if v.ExpiresAt.Before(now) {
+			delete(c.byToken, k)
+			removed++
+		}
+	}
+	for k, v := range c.gameTokens {
+		if v.ExpiresAt.Before(now) {
+			delete(c.gameTokens, k)
+			removed++
+		}
+	}
+	return removed
 }
 
 // GetGameToken returns an unexpired native game token.

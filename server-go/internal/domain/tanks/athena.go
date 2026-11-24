@@ -8,6 +8,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var athenaSlots = map[int]int{0: 359100, 1: 359201, 2: 359301, 10: 359401}
@@ -26,6 +27,7 @@ type athenaCast struct {
 // AthenaBehavior implements tank 10000085 (Athena).
 type AthenaBehavior struct {
 	arena.BaseBehavior
+	borrowed    bool
 	rCount      int
 	rNextCharge arena.Deadline
 	ready       *athenaCast
@@ -36,25 +38,102 @@ func NewAthenaBehavior() arena.TankBehavior {
 	return &AthenaBehavior{rCount: 3}
 }
 
-func (t *AthenaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.rNextCharge)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *AthenaBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Athena is in the 50ms E windup (359201), blocking portal entry and bot casting.
+func (t *AthenaBehavior) IsReady() bool { return t.ready != nil }
+
+// SetBorrowedMode marks whether this behavior is running as a borrowed Kakashi E executor.
+func (t *AthenaBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+func (t *AthenaBehavior) syncRSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 10, SkillID: athenaSlots[10]}
+		self.Cooldowns.Set(10, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = athenaSlots[10]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *AthenaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	for slot, skillID := range athenaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: slot, SkillID: skillID}
+			self.Cooldowns.Set(slot, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncRSlot(self)
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including R charge state on slot 10.
+func (t *AthenaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if t.borrowed {
+		return nil
+	}
+	skillID, ok := athenaSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		if t.rNextCharge.Active {
+			next = uint64(t.rNextCharge.AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+	return &pkt
 }
 
 func (t *AthenaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if t.borrowed {
+		return
+	}
 	cnt := -1
 	var next int64
 	if slot == 10 {
 		cnt = t.rCount
-		next = t.rNextCharge.AtMS
+		if t.rNextCharge.Active {
+			next = t.rNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, athenaSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
+}
+
+func (t *AthenaBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
 }
 
 func (t *AthenaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
 	if self.InStasis(nowMS) {
 		return
 	}
-	maxMP := rowInt(self.Stats, "iMp", 100)
+	maxMP := rowInt(self.Stats, "iMp", 150)
 	next := self.MP + delta
 	if next < 0 {
 		next = 0
@@ -68,10 +147,15 @@ func (t *AthenaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *AthenaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	self.MP = rowInt(self.Stats, "iMp", 100)
-	t.rCount = 3
-	t.rNextCharge.Clear()
+	if t.borrowed {
+		return
+	}
+	a.RegisterDeadline(&t.rNextCharge)
 	t.ready = nil
+	maxMP := rowInt(self.Stats, "iMp", 150)
+	self.MaxMP = maxMP
+	self.MP = maxMP
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 359101)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	t.stepMP(a, self.ID, self.Generation, nowMS+3000)
@@ -92,28 +176,29 @@ func (t *AthenaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	if t.ready != nil && self.SkillSealed(a, 1, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
-	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
-		for t.rCount < 3 && nowMS >= t.rNextCharge.AtMS {
-			t.rCount++
+	if !t.borrowed {
+		for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+			t.rCount = min(3, t.rCount+1)
 			if t.rCount < 3 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 6000))
+				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.rNextCharge.Clear()
 			}
+			t.syncRSlot(self)
+			t.emitCD(a, self, 10)
 		}
-		t.emitCD(a, self, 10)
 	}
 }
 
-func (t *AthenaBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
+func (t *AthenaBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
 	if t.ready != nil {
-		return 0, true
+		return 0
 	}
-	return 0, false
+	return base
 }
 
 func (t *AthenaBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
-	return t.ready != nil || t.BaseBehavior.Blocked(a, self, action, nowMS)
+	return t.ready != nil || (action == "attack" && self.HasBuff(320311, nowMS)) || t.BaseBehavior.Blocked(a, self, action, nowMS)
 }
 
 func (t *AthenaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
@@ -125,12 +210,19 @@ func (t *AthenaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 	self.SyncSpeed(a, nowMS)
 }
 
+func isAthenaNonTank(a *arena.TankActor) bool {
+	return uint32(a.ID)>>26 != 0 || a.IsNPC || a.IsSummon || a.IsMapObject
+}
+
 func (t *AthenaBehavior) passive(a *arena.Arena, self *arena.TankActor, power *apd.Decimal, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	pos := self.PositionAt(nowMS)
 	var best *arena.TankActor
 	var bestRatio *apd.Decimal
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp != self.Camp || tgt.IsNPC || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 300 {
+		if !tgt.Alive || tgt.Camp != self.Camp || isAthenaNonTank(tgt) || tgt.MaxHP == nil || tgt.MaxHP.Sign() <= 0 || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 300 {
 			continue
 		}
 		r := new(apd.Decimal)
@@ -146,6 +238,9 @@ func (t *AthenaBehavior) passive(a *arena.Arena, self *arena.TankActor, power *a
 		_, _ = best.RestoreHP(a, decMulStr(a.DecCtx, power, "1.5"), self, nowMS)
 	}
 	applyBuffIDs(a, self, self, nowMS, 359113)
+	if !self.HasBuff(359113, nowMS) {
+		return
+	}
 	ver := self.BuffVersion(359113)
 	gen := self.Generation
 	ownerID := self.ID
@@ -180,7 +275,9 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Raw:           self.CombatStat(a, "iEgAtk", nowMS),
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0)
+		if !t.borrowed && a.ActiveCaster != self {
+			t.emitCD(a, self, 0)
+		}
 		return true
 	}
 	var target *arena.TankActor
@@ -191,11 +288,11 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		target = cand
 	} else {
-		if t.rCount == 0 || self.MP < 50 {
+		if t.rCount <= 0 || self.MP < 50 {
 			return false
 		}
 		bestD := math.Inf(1)
-		bestNPC := true
+		bestNonTank := true
 		for _, cand := range a.ActorsInOrder() {
 			if !cand.Alive || cand.Camp == self.Camp || cand.IsUntargetable(a, nowMS) {
 				continue
@@ -204,25 +301,29 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if d > 600 || !a.TeamVisible(self, cand, nowMS) {
 				continue
 			}
-			if target == nil || (!cand.IsNPC && bestNPC) || (cand.IsNPC == bestNPC && (d < bestD || (d == bestD && cand.ID < target.ID))) {
+			candNonTank := isAthenaNonTank(cand)
+			if target == nil || (!candNonTank && bestNonTank) || (candNonTank == bestNonTank && (d < bestD || (d == bestD && cand.ID < target.ID))) {
 				target = cand
 				bestD = d
-				bestNPC = cand.IsNPC
+				bestNonTank = candNonTank
 			}
 		}
 		if target == nil {
 			return false
 		}
 	}
-	power := self.CombatStat(a, "iEgAtk", nowMS)
+	power := pycompat.CloneDecimal(self.CombatStat(a, "iEgAtk", nowMS))
 	baseCD := map[int]int64{1: 8000, 2: 25000, 10: 2000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	if slot == 10 {
+		t.syncRSlot(self)
+	}
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	cast := &athenaCast{
 		slot:             slot,
 		targetID:         target.ID,
 		targetGeneration: target.Generation,
 		power:            power,
-		maxHP:            self.MaxHP,
+		maxHP:            pycompat.CloneDecimal(self.MaxHP),
 		generation:       self.Generation,
 		dest:             target.PositionAt(nowMS),
 	}
@@ -236,11 +337,13 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if !ok || t.ready != cast {
 				return
 			}
-			if !cur.Alive || cur.SkillSealed(ar, 1, dueMS) || t.BaseBehavior.Blocked(ar, cur, "attack", dueMS) {
+			t.ready = nil
+			baseBlocked := cur.Blocked(ar, "attack", dueMS) || cur.HasBuff(320311, dueMS)
+			if !cur.Alive || cur.SkillSealed(ar, 1, dueMS) || baseBlocked {
+				t.ready = cast
 				t.Interrupt(ar, cur, "blocked", dueMS)
 				return
 			}
-			t.ready = nil
 			cur.SyncSpeed(ar, dueMS)
 			tgt, okT := ar.Actor(cast.targetID)
 			if !okT || !tgt.Alive || tgt.Generation != cast.targetGeneration {
@@ -248,24 +351,35 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			}
 			emitSkillScene(ar, cur, 359201, cur.PositionAt(dueMS), tgt.PositionAt(dueMS), tgt.ID)
 			tgt.Cleanse(ar, dueMS)
+			prevVer := tgt.BuffVersion(359201)
 			tgt.AddBuffShield(ar, 359201, decMulStr(ar.DecCtx, cast.maxHP, "0.3"), cur, -1, false, dueMS)
+			if tgt.HasBuff(359201, dueMS) && tgt.BuffVersion(359201) > prevVer {
+				tgt.AthenaShield = &arena.AthenaShieldGrant{
+					OwnerID:    cur.ID,
+					Generation: cur.Generation,
+					Step:       decMulStr(ar.DecCtx, cast.maxHP, "0.03"),
+					Absorbed:   apd.New(0, 0),
+				}
+			}
 			t.passive(ar, cur, cast.power, dueMS)
 		})
 		emitSkillReadyScene(a, self, 359201, start, cast.dest, target.ID)
-		t.emitCD(a, self, 1)
+		if !t.borrowed && a.ActiveCaster != self {
+			t.emitCD(a, self, 1)
+		}
 		self.SyncSpeed(a, nowMS)
 		return true
 	}
 	emitSkillScene(a, self, skillID, start, cast.dest, target.ID)
 	if slot == 2 {
 		ver := target.BuffVersion(359302) + 1
-		healAmt := decMulStr(a.DecCtx, self.MaxHP, "0.3")
+		healAmt := decMulStr(a.DecCtx, cast.maxHP, "0.3")
 		tID := target.ID
 		tGen := target.Generation
 		a.Queue(nowMS+3000, func(ar *arena.Arena, dueMS int64) {
-			cur, ok := ar.Actor(ownerID)
+			cur, _ := ar.Actor(ownerID)
 			tgt, okT := ar.Actor(tID)
-			if ok && okT && tgt.Alive && tgt.Generation == tGen && tgt.BuffVersion(359302) == ver {
+			if okT && tgt.Alive && tgt.Generation == tGen && tgt.BuffVersion(359302) == ver {
 				_, _ = tgt.RestoreHP(ar, healAmt, cur, dueMS)
 			}
 		})
@@ -274,8 +388,9 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	} else {
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncRSlot(self)
 		t.resource(a, self, -50, nowMS)
 		applyBuffIDs(a, self, target, nowMS, 359401)
 		if target.HasBuff(359401, nowMS) {
@@ -291,7 +406,10 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				ar.Queue(dueMS+500, func(a2 *arena.Arena, _ int64) {
 					a2.RemoveObject(objID, false)
 				})
-				for _, enemy := range areaEnemyTargets(ar, cur, pos, 96, dueMS) {
+				for _, enemy := range ar.ActorsInOrder() {
+					if !enemy.Alive || enemy.Camp == cur.Camp || geometry.Dist(pos, enemy.PositionAt(dueMS)) > 96 {
+						continue
+					}
 					missing := decSub(ar.DecCtx, enemy.MaxHP, enemy.HP)
 					dealSchoolDamage(ar, cur, enemy, decMulStr(ar.DecCtx, cast.power, "1.76"), combatmath.SchoolEnergy, 359401, dueMS)
 					dealSchoolDamage(ar, cur, enemy, decMulStr(ar.DecCtx, missing, "0.15"), combatmath.SchoolTrue, 359401, dueMS)
@@ -299,7 +417,9 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			})
 		}
 	}
-	t.emitCD(a, self, slot)
+	if !t.borrowed && a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	t.passive(a, self, power, nowMS)
 	return true
 }

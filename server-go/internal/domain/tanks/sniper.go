@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"slices"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var (
@@ -33,6 +35,14 @@ type sniperTrap struct {
 	end       arena.Deadline
 }
 
+type sniperWallCast struct {
+	targetID  int
+	targetGen int
+	end       arena.Deadline
+	motion    *arena.MotionState
+	wall      bool
+}
+
 // SniperBehavior ports server/domain/actions/sniper_actions.py (10000101).
 type SniperBehavior struct {
 	arena.BaseBehavior
@@ -40,6 +50,7 @@ type SniperBehavior struct {
 	ready        *sniperReady
 	hasSpecial   bool
 	specialIdx   int
+	specialGen   int
 	traps        map[uint32]*sniperTrap
 	aimBegin     arena.Deadline
 	aimNextStack arena.Deadline
@@ -56,7 +67,18 @@ func newSniperBehavior(cat *gamedata.Catalog) *SniperBehavior {
 	}
 }
 
+func (s *SniperBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (s *SniperBehavior) IsReady() bool {
+	return s.ready != nil
+}
+
 func (s *SniperBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := sniperSlots[slot]
 	if slot == 0 {
 		if s.hasSpecial {
@@ -118,9 +140,20 @@ func (s *SniperBehavior) activity(a *arena.Arena, self *arena.TankActor, nowMS i
 
 func (s *SniperBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&s.aimBegin, &s.aimNextStack, &s.combatEnd)
+	if self.Cooldowns != nil {
+		for sl, sk := range sniperSlots {
+			cs, ok := self.Cooldowns.Get(sl)
+			if !ok {
+				self.Cooldowns.Set(sl, &arena.CooldownSlot{Slot: sl, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	s.ready = nil
 	s.hasSpecial = false
 	s.specialIdx = 0
+	s.specialGen++
 	s.aimBegin.Set(nowMS)
 	s.aimNextStack.Set(nowMS + 2000)
 	s.aimPos = self.PositionAt(nowMS)
@@ -216,7 +249,8 @@ func (s *SniperBehavior) endSpecial(a *arena.Arena, self *arena.TankActor, nowMS
 		return
 	}
 	s.hasSpecial = false
-	self.SetCooldown(2, 376301, nowMS+skillCooldown(a, 15000))
+	s.specialGen++
+	self.SetCooldown(2, 376301, nowMS+self.SkillCooldown(a, 15000, 2))
 	removeBuffIDs(a, self, nowMS, 376301, 376302, 376303, 376304, 376305, 376306)
 	s.emitCD(a, self, 0, true, nowMS)
 	s.emitCD(a, self, 2, false, nowMS)
@@ -267,7 +301,7 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 				applyBuffIDs(a, self, target, nowMS, 376321)
 				if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && current {
 					rem := max64(0, self.CooldownEnd(2)-nowMS)
-					self.SetCooldown(2, 376301, nowMS+int64(math.Round(float64(rem)*0.85)))
+					self.SetCooldown(2, 376301, nowMS+pycompat.Round(float64(rem)*0.85))
 					s.emitCD(a, self, 2, false, nowMS)
 				}
 			}
@@ -275,24 +309,33 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 		if tmpl == 376201 {
 			if target.Alive && !target.CCImmune(a, false, nowMS) {
-				start := ptFromInt(target.PrepareDisplacement(a, nowMS, false, false))
+				start := ptFromInt(target.PrepareDisplacement(a, nowMS, true, false))
 				dx, dy := proj.End.X-proj.Start.X, proj.End.Y-proj.Start.Y
 				dest := aimedPoint(start, geometry.Point{X: start.X + dx, Y: start.Y + dy}, 240, true)
+				hitWall := false
 				if wf, hit := a.Map.WallContact(start, dest, 36, nil, false); hit {
 					dest = geometry.PointAt(start, dest, math.Max(0, wf-0.0001))
+					hitWall = true
 				}
+				requested := dest
 				dur := target.SetMotion(a, start, dest, 720, 0, 1, nowMS)
 				target.ForcedUntil.Set(nowMS + dur)
+				if !hitWall && target.Motion != nil && geometry.Dist(requested, target.Motion.Dest) > 0.1 {
+					hitWall = true
+				}
 				applyBuffIDs(a, self, target, nowMS, 376202)
 				if target.Motion != nil {
 					emitMoveScene(a, target, intPoint(target.Motion.Dest), 720, 1)
 				}
-				tgtID, tgtGen := target.ID, target.Generation
-				a.Queue(nowMS+dur, func(ar *arena.Arena, dueMS int64) {
-					if t2, ok := ar.Actor(tgtID); ok && t2.Alive && t2.Generation == tgtGen {
-						t2.RemoveBuffByTemplate(ar, 376202, dueMS)
-					}
-				})
+				wallCast := &sniperWallCast{
+					targetID:  target.ID,
+					targetGen: target.Generation,
+					motion:    target.Motion,
+					wall:      hitWall,
+				}
+				wallCast.end.Set(nowMS + dur)
+				a.RegisterDeadline(&wallCast.end)
+				s.stepWall(a, self.ID, wallCast, nowMS+min64(20, dur))
 			}
 			out := s.markHit(a, self, target, proj.Raw, proj.Power, nowMS)
 			if aimedCast, ok := proj.Context.(bool); ok && !aimedCast && out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && current {
@@ -304,7 +347,12 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		if tmpl == 376310 {
 			targets = []*arena.TankActor{target}
 		} else {
-			targets = areaEnemyTargets(a, self, target.PositionAt(nowMS), 120, nowMS)
+			tPos := target.PositionAt(nowMS)
+			for _, cand := range a.ActorsInOrder() {
+				if cand.Alive && cand.Camp != self.Camp && !cand.IsUntargetable(a, nowMS) && geometry.Dist(tPos, cand.PositionAt(nowMS)) <= 120 {
+					targets = append(targets, cand)
+				}
+			}
 		}
 		for _, v := range targets {
 			s.markHit(a, self, v, proj.Raw, proj.Power, nowMS)
@@ -358,9 +406,15 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 					}
 				}
 				emitSkillScene(ar, cur, cast.skill, curStart, end, 0)
-				for _, tgt := range stripEnemyTargets(ar, cur, curStart, end, geometry.Dist(curStart, end), 48, dueMS) {
-					s.markHit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "3.5"), cast.power, dueMS)
-					applyBuffIDs(ar, cur, tgt, dueMS, 376312, 376421)
+				stripLen := geometry.Dist(curStart, end)
+				for _, tgt := range ar.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+						continue
+					}
+					if geometry.InStrip(tgt.PositionAt(dueMS), curStart, end, stripLen, 48) {
+						s.markHit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "3.5"), cast.power, dueMS)
+						applyBuffIDs(ar, cur, tgt, dueMS, 376312, 376421)
+					}
 				}
 			} else {
 				mult := "3"
@@ -386,8 +440,9 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			s.specialIdx++
 			applyBuffIDs(a, self, self, nowMS, 376302+idx)
 			if idx == 1 {
+				gen := s.specialGen
 				a.Queue(nowMS+3000, func(ar *arena.Arena, dueMS int64) {
-					if cur, ok := ar.Actor(ownerID); ok && s.hasSpecial {
+					if cur, ok := ar.Actor(ownerID); ok && s.hasSpecial && s.specialGen == gen {
 						s.endSpecial(ar, cur, dueMS)
 					}
 				})
@@ -417,7 +472,7 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			s.emitCD(a, self, 0, true, nowMS)
 		}
 	} else if slot == 1 {
-		self.SetCooldown(1, 376201, nowMS+skillCooldown(a, 6000))
+		self.SetCooldown(1, 376201, nowMS+self.SkillCooldown(a, 6000, 1))
 		aimedFlag := self.HasBuff(376142, nowMS) || s.hasSpecial
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 376201,
@@ -434,11 +489,12 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		s.hasSpecial = true
 		s.specialIdx = 0
+		s.specialGen++
 		self.RemoveBuffByTemplate(a, 376142, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 376301, 376304, 376305, 376306)
 		s.emitCD(a, self, 0, true, nowMS)
 	} else {
-		self.SetCooldown(10, 376401, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(10, 376401, nowMS+self.SkillCooldown(a, 8000, 10))
 		self.Position = intPoint(start)
 		self.Motion = nil
 		cast := &sniperReady{slot: 10, skill: 376401, start: start, dest: start, power: power}
@@ -496,8 +552,10 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 			tr.triggered = true
 			tr.end.Set(dueMS + 1000)
 			s.traps[id2] = tr
-			for _, tgt := range areaEnemyTargets(ar, cur, tr.pos, 120, dueMS) {
-				applyBuffIDs(ar, cur, tgt, dueMS, 376404)
+			for _, tgt := range ar.ActorsInOrder() {
+				if tgt.Alive && tgt.Camp != cur.Camp && !tgt.IsUntargetable(ar, dueMS) && geometry.Dist(tr.pos, tgt.PositionAt(dueMS)) <= 120 {
+					applyBuffIDs(ar, cur, tgt, dueMS, 376404)
+				}
 			}
 			ar.Queue(dueMS+1000, func(ar2 *arena.Arena, blastMS int64) {
 				if s.traps[id2] != tr {
@@ -506,8 +564,10 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 				delete(s.traps, id2)
 				ar2.RemoveObject(id2, true)
 				if cur2, ok := ar2.Actor(ownerID); ok {
-					for _, tgt := range areaEnemyTargets(ar2, cur2, tr.pos, 120, blastMS) {
-						s.markHit(ar2, cur2, tgt, decMulStr(ar2.DecCtx, tr.power, "2.05"), tr.power, blastMS)
+					for _, tgt := range ar2.ActorsInOrder() {
+						if tgt.Alive && tgt.Camp != cur2.Camp && !tgt.IsUntargetable(ar2, blastMS) && geometry.Dist(tr.pos, tgt.PositionAt(blastMS)) <= 120 {
+							s.markHit(ar2, cur2, tgt, decMulStr(ar2.DecCtx, tr.power, "2.05"), tr.power, blastMS)
+						}
 					}
 				}
 			})
@@ -516,6 +576,48 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 		tr.previous.Set(dueMS)
 		s.checkTrap(ar, ownerID, tr, min64(dueMS+20, tr.end.AtMS))
 	})
+}
+
+func (s *SniperBehavior) stepWall(a *arena.Arena, ownerID int, cast *sniperWallCast, atMS int64) {
+	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		tgt, ok := ar.Actor(cast.targetID)
+		if !ok || !tgt.Alive || tgt.Generation != cast.targetGen {
+			return
+		}
+		if tgt.Motion != cast.motion {
+			tgt.RemoveBuffByTemplate(ar, 376202, dueMS)
+			return
+		}
+		if dueMS < cast.end.AtMS {
+			s.stepWall(ar, ownerID, cast, min64(dueMS+20, cast.end.AtMS))
+			return
+		}
+		tgt.RemoveBuffByTemplate(ar, 376202, dueMS)
+		if cast.wall {
+			if cur, ok := ar.Actor(ownerID); ok {
+				applyBuffIDs(ar, cur, tgt, dueMS, 376210)
+			}
+		}
+	})
+}
+
+// ClearHiddenTraps destroys armed enemy traps within radius without triggering damage (Falcon radar).
+func (s *SniperBehavior) ClearHiddenTraps(a *arena.Arena, center geometry.Point, radius float64) {
+	ids := make([]uint32, 0, len(s.traps))
+	for id := range s.traps {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		tr := s.traps[id]
+		if tr == nil || tr.triggered {
+			continue
+		}
+		if geometry.Dist(center, tr.pos) <= radius {
+			delete(s.traps, id)
+			a.RemoveObject(id, false)
+		}
+	}
 }
 
 var _ = skillIDOrZero

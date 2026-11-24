@@ -42,8 +42,36 @@ func NewCaoCaoBehavior() arena.TankBehavior {
 	return &CaoCaoBehavior{passiveDamage: pycompat.DecimalFromInt(0)}
 }
 
-func (t *CaoCaoBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.passiveReadyAt)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *CaoCaoBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether CaoCao is winding up, dashing, or holding a hostage.
+func (t *CaoCaoBehavior) IsReady() bool {
+	return t.ready != nil || t.dash != nil || t.hostage != nil
+}
+
+func (t *CaoCaoBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range caoCaoSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *CaoCaoBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := caoCaoSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *CaoCaoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -51,9 +79,11 @@ func (t *CaoCaoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int)
 }
 
 func (t *CaoCaoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.passiveReadyAt)
 	t.ready, t.dash, t.aura, t.hostage = nil, nil, nil, nil
 	t.passiveDamage = pycompat.DecimalFromInt(0)
 	t.passiveReadyAt.Clear()
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 366101, 366102)
 }
 
@@ -95,9 +125,13 @@ func (t *CaoCaoBehavior) stepAura(a *arena.Arena, ownerID int, aura *caoAura, at
 			return
 		}
 		power := cur.CombatStat(ar, "iAttack", dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, cur.PositionAt(dueMS), 240, dueMS) {
+		curPos := cur.PositionAt(dueMS)
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(curPos, tgt.PositionAt(dueMS)) > 240 {
+				continue
+			}
 			out := dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.5"), combatmath.SchoolPhysical, 366401, dueMS)
-			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && !tgt.IsNPC {
+			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && tgt.NPCTemplateID == 0 && !tgt.IsNPC && !tgt.IsSummon && !tgt.IsMapObject {
 				_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, cur.MaxHP, "0.02"), cur, dueMS)
 			}
 		}
@@ -142,12 +176,38 @@ func (t *CaoCaoBehavior) release(a *arena.Arena, self *arena.TankActor, nowMS in
 	}
 	self.SyncSpeed(a, nowMS)
 	if tgt, ok := a.Actor(cast.targetID); ok {
+		if tgt.CaoCaoHostageOwnerID == self.ID && tgt.CaoCaoHostageGen == cast.generation {
+			tgt.CaoCaoHostageOwnerID = 0
+			tgt.CaoCaoHostageGen = 0
+			tgt.CaoCaoHostageEnd.Clear()
+		}
 		removeBuffIDs(a, tgt, nowMS, 366301, 366601, 366801, 366802, 366803, 366804, 366805)
 		if tgt.Alive {
 			applyBuffIDs(a, self, tgt, nowMS, 366901)
 		}
 		tgt.SyncSpeed(a, nowMS)
 	}
+}
+
+func (t *CaoCaoBehavior) RedirectDamage(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, school combatmath.School, nowMS int64) *apd.Decimal {
+	cast := t.hostage
+	if cast == nil {
+		return amount
+	}
+	tgt, ok := a.Actor(cast.targetID)
+	if !ok || !tgt.Alive || cast.end.AtMS <= nowMS || tgt.Generation != cast.targetGeneration {
+		t.release(a, self, nowMS)
+		return amount
+	}
+	var half, rem apd.Decimal
+	_ = a.DecCtx.Quo(&half, amount, pycompat.DecimalFromInt(2))
+	_ = a.DecCtx.Sub(&rem, amount, &half)
+	_, _ = self.Damage(a, tgt, &half, arena.DamageOptions{
+		School:         school,
+		Reflected:      true,
+		ResolvedDamage: &half,
+	}, nowMS)
+	return &rem
 }
 
 func (t *CaoCaoBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
@@ -157,7 +217,8 @@ func (t *CaoCaoBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankA
 	if t.dash != nil && t.dash.targetID == target.ID {
 		t.Interrupt(a, self, "death", nowMS)
 	}
-	if self.Alive && target.Camp != self.Camp && !target.IsNPC {
+	if self.Alive && target.Camp != self.Camp && !target.IsNPC &&
+		target.HasDamageCredit && target.DamageCreditID == self.ID && target.DamageCreditGen == self.Generation {
 		t.startAura(a, self, nowMS)
 	}
 }
@@ -213,7 +274,10 @@ func (t *CaoCaoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	a.UnregisterProjectile(proj.ID)
 	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 	pos := proj.End
-	for _, tgt := range areaEnemyTargets(a, self, pos, 144, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 144 {
+			continue
+		}
 		_, _ = self.Damage(a, tgt, proj.Raw, arena.DamageOptions{
 			School:           combatmath.SchoolPhysical,
 			SkillID:          366201,
@@ -270,8 +334,9 @@ func (t *CaoCaoBehavior) hold(a *arena.Arena, self *arena.TankActor, cast *caoCa
 		self.SyncSpeed(a, nowMS)
 		return
 	}
+	// Only remove self-owned CC-immunity buffs (nEffectType == 54).
 	for _, b := range tgt.Buffs.Values() {
-		if rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0) == 54 {
+		if b.SourceID == tgt.ID && rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0) == 54 {
 			tgt.RemoveBuff(a, b.InstID, nowMS)
 		}
 	}
@@ -285,6 +350,9 @@ func (t *CaoCaoBehavior) hold(a *arena.Arena, self *arena.TankActor, cast *caoCa
 	applyBuffIDs(a, self, self, nowMS, 366806, 366807, 366808, 366809, 366810, 366811)
 	cast.end.Set(nowMS + 3000)
 	t.hostage = cast
+	tgt.CaoCaoHostageOwnerID = self.ID
+	tgt.CaoCaoHostageGen = cast.generation
+	tgt.CaoCaoHostageEnd.Set(nowMS + 3000)
 	emitMoveScene(a, self, self.Position, 0, 5)
 	emitMoveScene(a, tgt, tgt.Position, 0, 5)
 	self.SyncSpeed(a, nowMS)
@@ -329,7 +397,10 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	var enemy *arena.TankActor
 	if slot == 2 {
 		cand, okC := a.Actor(req.TargetID)
-		if !okC || !cand.Alive || cand.Camp == self.Camp || cand.IsNPC || cand.IsUntargetable(a, nowMS) || cand.HasBuff(366806, nowMS) || geometry.Dist(start, cand.PositionAt(nowMS)) > 264 || !a.TeamVisible(self, cand, nowMS) {
+		if !okC || !cand.Alive || cand.Camp == self.Camp || cand.NPCTemplateID != 0 || cand.IsNPC || cand.IsSummon || cand.IsMapObject || cand.IsUntargetable(a, nowMS) ||
+			cand.HasBuff(366806, nowMS) || cand.HasBuff(366801, nowMS) ||
+			(cand.CaoCaoHostageOwnerID != 0 && cand.CaoCaoHostageEnd.Active && cand.CaoCaoHostageEnd.AtMS > nowMS) ||
+			geometry.Dist(start, cand.PositionAt(nowMS)) > 264 || !a.TeamVisible(self, cand, nowMS) {
 			return false
 		}
 		enemy = cand
@@ -345,12 +416,13 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Raw:           self.CombatStat(a, "iAttack", nowMS),
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0)
+		}
 		return true
 	}
 	baseCD := map[int]int64{1: 6000, 2: 30000, 10: 10000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
-	t.emitCD(a, self, slot)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 1 {
 		self.Shoot(a, aimedPoint(start, dest, 480, false), arena.ShootOptions{
 			SkillTemplate: 366201,
@@ -360,11 +432,17 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			ThroughWalls:  true,
 			FixedDest:     true,
 		}, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 1)
+		}
 		return true
 	}
 	if slot == 10 {
 		t.startAura(a, self, nowMS)
 		emitSkillScene(a, self, 366401, start, start, 0)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 10)
+		}
 		return true
 	}
 	cast := &caoCast{
@@ -405,6 +483,9 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	})
 	applyBuffIDs(a, self, enemy, nowMS, 366301)
 	emitSkillReadyScene(a, self, 366301, start, cast.dest, enemy.ID)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, 2)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

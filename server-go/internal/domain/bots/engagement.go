@@ -5,6 +5,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 // SpacingRange returns PRO tactical spacing matching bot_engagement.spacing_range:
@@ -24,7 +25,9 @@ func SpacingRange(
 	if order.Task != "skirmish" && order.Task != "clear_path" && order.Task != "survive" {
 		return desired
 	}
-	if target.Objective || target.Robo || actor.InStasis(nowMS) || nowMS < actor.ForcedUntil.AtMS {
+	if target.Objective || target.Robo || actor.InStasis(nowMS) || actor.DashID != 0 || actor.NoelBoxID != 0 ||
+		actor.UntargetableFlag || actor.CaoCaoHostageOwnerID != 0 || actor.DraculaRitualActive || actor.DoraTravel != 0 ||
+		actor.Blocked(a, "attack", nowMS) || nowMS < actor.ForcedUntil.AtMS {
 		return desired
 	}
 	if actor.Motion != nil && actor.Motion.Kind != 0 && actor.Motion.End.AtMS > nowMS {
@@ -34,7 +37,15 @@ func SpacingRange(
 		if actor.SkillSealed(a, slot, nowMS) {
 			continue
 		}
-		if actor.CooldownEnd(slot) <= nowMS+350 {
+		endMS := nowMS + 1000
+		if cs, ok := actor.Cooldowns.Get(slot); ok {
+			if cs.End.Active {
+				endMS = cs.End.AtMS
+			} else {
+				endMS = 0
+			}
+		}
+		if endMS <= nowMS+350 {
 			return desired
 		}
 		if IsRecastSlot(a, actor, slot, nowMS) {
@@ -67,43 +78,85 @@ func PrepareEngagement(
 		return retreat
 	}
 	brain.IsolatedContact = false
-	if retreat || recovering || !actor.Alive || actor.Blocked(a, "move", nowMS) || nowMS < actor.ForcedUntil.AtMS {
+	if retreat || recovering || !actor.Alive || actor.Blocked(a, "move", nowMS) ||
+		actor.InStasis(nowMS) || actor.DashID != 0 || actor.NoelBoxID != 0 ||
+		actor.UntargetableFlag || actor.CaoCaoHostageOwnerID != 0 || actor.DraculaRitualActive || actor.DoraTravel != 0 ||
+		nowMS < actor.ForcedUntil.AtMS ||
+		(actor.Motion != nil && actor.Motion.Kind != 0 && actor.Motion.End.AtMS > nowMS) {
+		return retreat
+	}
+	if botAI10Soul(actor, nowMS) {
 		return retreat
 	}
 	pos := actor.PositionAt(nowMS)
-	if DesiredRange(a, actor, nowMS) > 260 {
-		return retreat
-	}
-	// Count mature enemy tank sightings near target vs allied presence.
-	hostiles := 0
+	var contacts []ContactSample
+	threats := 0
 	for _, s := range MatureContacts(seen, nowMS) {
 		if s.Objective || s.Robo || s.Barrier {
 			continue
 		}
-		if geometry.Dist(s.Pos, target.Pos) <= 420 {
-			hostiles++
+		contacts = append(contacts, s)
+		if geometry.Dist(pos, s.Pos) <= 600 {
+			threats++
 		}
 	}
-	allies := 0
+	if threats < 2 {
+		return retreat
+	}
+	var allies []*arena.TankActor
 	for _, other := range a.ActorsInOrder() {
 		if other.ID == actor.ID || !other.Alive || other.Camp != actor.Camp || other.IsNPC || other.IsSummon {
 			continue
 		}
-		if ob, ok := brainMapGet(brain.controller, other.ID); ok && ob.HasRepairGoal {
+		allies = append(allies, other)
+	}
+	if ActorHPRatio(actor) < 0.4 {
+		withSelf := make([]*arena.TankActor, 0, len(allies)+1)
+		withSelf = append(withSelf, actor)
+		withSelf = append(withSelf, allies...)
+		if usefulLastStand(a, actor, withSelf, contacts, nowMS) {
+			return retreat
+		}
+	}
+	readyAllies := make([]*arena.TankActor, 0, len(allies))
+	for _, friend := range allies {
+		if ActorHPRatio(friend) < 0.35 || friend.Blocked(a, "attack", nowMS) {
 			continue
 		}
-		if geometry.Dist(other.PositionAt(nowMS), target.Pos) <= 520 {
-			allies++
+		if ob, ok := brainMapGet(brain.controller, friend.ID); ok && ob.HasRepairGoal {
+			continue
+		}
+		readyAllies = append(readyAllies, friend)
+		fpos := friend.PositionAt(nowMS)
+		if geometry.Dist(pos, fpos) <= 420 || geometry.Dist(target.Pos, fpos) <= 480 {
+			return retreat
 		}
 	}
-	if hostiles > allies+1 && geometry.Dist(pos, target.Pos) > 160 && ActorHPRatio(actor) < 0.72 {
-		brain.IsolatedContact = true
-		retreatPt := RetreatGoal(a, actor, pos, seen, nowMS)
-		brain.SetGoal(retreatPt)
-		brain.EliteRetreatUntil.Set(nowMS + 450)
-		return true
+	if target.HP <= 0.18 && geometry.Dist(pos, target.Pos) <= 220 {
+		return retreat
 	}
-	return retreat
+	fallbackGoal := pos
+	if brain.HasGoal {
+		fallbackGoal = brain.Goal
+	}
+	retreatPt := eliteRetreatGoal(a, actor, readyAllies, contacts, &TeamOrder{Task: "regroup", Goal: fallbackGoal}, nowMS)
+	rounded := geometry.Point{
+		X: float64(pycompat.Round(retreatPt.X)),
+		Y: float64(pycompat.Round(retreatPt.Y)),
+	}
+	if !brain.HasGoal || geometry.Dist(brain.Goal, rounded) > 96 {
+		brain.RepathAt.Set(0)
+	}
+	brain.SetGoal(rounded)
+	brain.IsolatedContact = true
+	return true
+}
+
+func botAI10Soul(actor *arena.TankActor, nowMS int64) bool {
+	if actor == nil || actor.TankID != 10000038 {
+		return false
+	}
+	return actor.HasBuff(312161, nowMS) || actor.HasBuff(312112, nowMS)
 }
 
 func brainMapGet(ctrl *Controller, actorID int) (*Brain, bool) {

@@ -1,7 +1,9 @@
 ---
-status: accepted
+status: superseded by ADR-0009
 ---
 # Chỉ hỗ trợ HTML5 (WebSocket), bỏ Flash TCP
+
+> **Superseded:** Quyết định này đã được thay thế bởi [ADR-0009](./0009-flash-first-transport.md) (tập trung Flash client qua Sixcube TCP + Policy + HTTP CAPI, ngừng dùng HTML5 client).
 
 Flash Player đã bị khai tử; player public chỉ vào qua HTML5. Server Go chỉ phục vụ HTTP + WebSocket (wss/TLS) nối thẳng vào session, payload vẫn là giao thức Sixcube. Bỏ TCP 49119 và policy server :843.
 

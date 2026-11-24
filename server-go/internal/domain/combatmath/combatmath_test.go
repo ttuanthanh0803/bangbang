@@ -386,6 +386,249 @@ func TestChargesStateMachine(t *testing.T) {
 	}
 }
 
+func TestHealConversion(t *testing.T) {
+	calc := combatmath.NewCalculator(nil)
+
+	// Normal 25% vamp
+	h1, err := calc.HealConversion(pycompat.MustDecimal("400"), pycompat.MustDecimal("0.25"))
+	if err != nil {
+		t.Fatalf("HealConversion 400 * 0.25 failed: %v", err)
+	}
+	assertDecEqual(t, "HealConversion1", h1, "100.00")
+
+	// Over-100% vamp (Dracula 125%)
+	h2, err := calc.HealConversion(pycompat.MustDecimal("500"), pycompat.MustDecimal("1.25"))
+	if err != nil {
+		t.Fatalf("HealConversion 500 * 1.25 failed: %v", err)
+	}
+	assertDecEqual(t, "HealConversion2", h2, "625.00")
+
+	// 100% vamp (Panda)
+	h3, err := calc.HealConversion(pycompat.MustDecimal("350.5"), pycompat.MustDecimal("1"))
+	if err != nil {
+		t.Fatalf("HealConversion 350.5 * 1 failed: %v", err)
+	}
+	assertDecEqual(t, "HealConversion3", h3, "350.5")
+
+	// Negative inputs should fail
+	if _, err := calc.HealConversion(pycompat.MustDecimal("-100"), pycompat.MustDecimal("0.5")); err == nil {
+		t.Fatal("expected error on negative HP loss")
+	}
+	if _, err := calc.HealConversion(pycompat.MustDecimal("100"), pycompat.MustDecimal("-0.5")); err == nil {
+		t.Fatal("expected error on negative ratio")
+	}
+}
+
+func TestTickOffsets(t *testing.T) {
+	// Periodic non-immediate
+	t1, err := combatmath.TickOffsets(1000, 250, false)
+	if err != nil || !reflect.DeepEqual(t1, []int64{250, 500, 750, 1000}) {
+		t.Fatalf("TickOffsets(1000, 250, false) = (%v, %v), want [250 500 750 1000]", t1, err)
+	}
+
+	// Periodic immediate
+	t2, err := combatmath.TickOffsets(1000, 250, true)
+	if err != nil || !reflect.DeepEqual(t2, []int64{0, 250, 500, 750, 1000}) {
+		t.Fatalf("TickOffsets(1000, 250, true) = (%v, %v), want [0 250 500 750 1000]", t2, err)
+	}
+
+	// Duration 0
+	t3, err := combatmath.TickOffsets(0, 100, false)
+	if err != nil || len(t3) != 0 {
+		t.Fatalf("TickOffsets(0, 100, false) = (%v, %v), want empty", t3, err)
+	}
+	t4, err := combatmath.TickOffsets(0, 100, true)
+	if err != nil || !reflect.DeepEqual(t4, []int64{0}) {
+		t.Fatalf("TickOffsets(0, 100, true) = (%v, %v), want [0]", t4, err)
+	}
+
+	// Duration < interval
+	t5, err := combatmath.TickOffsets(100, 200, false)
+	if err != nil || len(t5) != 0 {
+		t.Fatalf("TickOffsets(100, 200, false) = (%v, %v), want empty", t5, err)
+	}
+	t6, err := combatmath.TickOffsets(100, 200, true)
+	if err != nil || !reflect.DeepEqual(t6, []int64{0}) {
+		t.Fatalf("TickOffsets(100, 200, true) = (%v, %v), want [0]", t6, err)
+	}
+
+	// Validation errors
+	if _, err := combatmath.TickOffsets(-1, 100, false); err == nil {
+		t.Fatal("expected error on negative duration")
+	}
+	if _, err := combatmath.TickOffsets(100, 0, false); err == nil {
+		t.Fatal("expected error on zero interval")
+	}
+	if _, err := combatmath.TickOffsets(100, -1, false); err == nil {
+		t.Fatal("expected error on negative interval")
+	}
+	if _, err := combatmath.TickOffsets(100000000, 1, false); err == nil {
+		t.Fatal("expected error on unreasonable tick count")
+	}
+}
+
+func TestReduceCooldownFlat(t *testing.T) {
+	r1, err := combatmath.ReduceCooldownFlat(5000, 2000)
+	if err != nil || r1 != 3000 {
+		t.Fatalf("ReduceCooldownFlat(5000, 2000) = (%d, %v), want 3000", r1, err)
+	}
+
+	r2, err := combatmath.ReduceCooldownFlat(2000, 5000)
+	if err != nil || r2 != 0 {
+		t.Fatalf("ReduceCooldownFlat(2000, 5000) = (%d, %v), want 0", r2, err)
+	}
+
+	r3, err := combatmath.ReduceCooldownFlat(2000, 2000)
+	if err != nil || r3 != 0 {
+		t.Fatalf("ReduceCooldownFlat(2000, 2000) = (%d, %v), want 0", r3, err)
+	}
+
+	if _, err := combatmath.ReduceCooldownFlat(-1, 1000); err == nil {
+		t.Fatal("expected error on negative remaining")
+	}
+	if _, err := combatmath.ReduceCooldownFlat(1000, -1); err == nil {
+		t.Fatal("expected error on negative amount")
+	}
+}
+
+func TestEffectiveArmorAndMultiplierStandalone(t *testing.T) {
+	calc := combatmath.NewCalculator(nil)
+
+	// Positive armor with reductions and penetrations
+	ea1, err := calc.EffectiveArmor(
+		pycompat.MustDecimal("100"),
+		pycompat.MustDecimal("0.5"),
+		pycompat.MustDecimal("20"),
+		pycompat.MustDecimal("0.2"),
+		pycompat.MustDecimal("10"),
+	)
+	if err != nil {
+		t.Fatalf("EffectiveArmor failed: %v", err)
+	}
+	assertDecEqual(t, "EA1", ea1, "14.00")
+
+	// Negative armor debuff: penetration cannot strengthen negative armor
+	ea2, err := calc.EffectiveArmor(
+		pycompat.MustDecimal("100"),
+		pycompat.MustDecimal("0.5"),
+		pycompat.MustDecimal("100"),
+		pycompat.MustDecimal("0.2"),
+		pycompat.MustDecimal("10"),
+	)
+	if err != nil {
+		t.Fatalf("EffectiveArmor negative debuff failed: %v", err)
+	}
+	assertDecEqual(t, "EA2", ea2, "-50.0")
+
+	// Armor multipliers
+	am0, err := calc.ArmorMultiplier(pycompat.MustDecimal("0"), nil)
+	if err != nil {
+		t.Fatalf("ArmorMultiplier(0) failed: %v", err)
+	}
+	if am0.Cmp(pycompat.MustDecimal("1")) != 0 {
+		t.Fatalf("ArmorMultiplier(0) = %s, want 1", pycompat.FormatString(am0))
+	}
+
+	am300, err := calc.ArmorMultiplier(pycompat.MustDecimal("300"), nil)
+	if err != nil {
+		t.Fatalf("ArmorMultiplier(300) failed: %v", err)
+	}
+	if am300.Cmp(pycompat.MustDecimal("0.5")) != 0 {
+		t.Fatalf("ArmorMultiplier(300) = %s, want 0.5", pycompat.FormatString(am300))
+	}
+
+	amNeg, err := calc.ArmorMultiplier(pycompat.MustDecimal("-150"), nil)
+	if err != nil {
+		t.Fatalf("ArmorMultiplier(-150) failed: %v", err)
+	}
+	assertDecEqual(t, "AMNeg", amNeg, "1.33333333333333333333333333333333333333333333333333333333333")
+
+	amCustomK, err := calc.ArmorMultiplier(pycompat.MustDecimal("500"), pycompat.MustDecimal("1200"))
+	if err != nil {
+		t.Fatalf("ArmorMultiplier(500, K=1200) failed: %v", err)
+	}
+	assertDecEqual(t, "AMCustomK", amCustomK, "0.705882352941176470588235294117647058823529411764705882352941")
+
+	// Invalid K <= 0 should fail
+	if _, err := calc.ArmorMultiplier(pycompat.MustDecimal("100"), pycompat.MustDecimal("0")); err == nil {
+		t.Fatal("expected error on K=0")
+	}
+	if _, err := calc.ArmorMultiplier(pycompat.MustDecimal("100"), pycompat.MustDecimal("-100")); err == nil {
+		t.Fatal("expected error on K<0")
+	}
+}
+
+func TestDamageAmountEdgeCasesAndValidation(t *testing.T) {
+	calc := combatmath.NewCalculator(nil)
+
+	// Invalid damage school
+	_, err := calc.DamageAmount(combatmath.DamageInput{
+		Raw:    pycompat.MustDecimal("100"),
+		School: combatmath.School("invalid"),
+	})
+	if err == nil {
+		t.Fatal("expected error on invalid damage school")
+	}
+
+	// Critical multiplier < 1
+	_, err = calc.DamageAmount(combatmath.DamageInput{
+		Raw:                pycompat.MustDecimal("100"),
+		School:             combatmath.SchoolPhysical,
+		CriticalMultiplier: pycompat.MustDecimal("0.5"),
+	})
+	if err == nil {
+		t.Fatal("expected error on critical multiplier < 1")
+	}
+
+	// Critical on true damage
+	_, err = calc.DamageAmount(combatmath.DamageInput{
+		Raw:         pycompat.MustDecimal("100"),
+		School:      combatmath.SchoolTrue,
+		Critical:    true,
+		CanCritical: true,
+	})
+	if err == nil {
+		t.Fatal("expected error on critical with true damage")
+	}
+
+	// Critical without can_critical
+	_, err = calc.DamageAmount(combatmath.DamageInput{
+		Raw:         pycompat.MustDecimal("100"),
+		School:      combatmath.SchoolPhysical,
+		Critical:    true,
+		CanCritical: false,
+	})
+	if err == nil {
+		t.Fatal("expected error on critical without can_critical")
+	}
+
+	// Negative reduction fraction
+	_, err = calc.DamageAmount(combatmath.DamageInput{
+		Raw:          pycompat.MustDecimal("100"),
+		School:       combatmath.SchoolPhysical,
+		ReductionPct: pycompat.MustDecimal("-0.1"),
+	})
+	if err == nil {
+		t.Fatal("expected error on negative reduction_pct")
+	}
+
+	// Reduction fraction > 1
+	_, err = calc.DamageAmount(combatmath.DamageInput{
+		Raw:          pycompat.MustDecimal("100"),
+		School:       combatmath.SchoolPhysical,
+		ReductionPct: pycompat.MustDecimal("1.5"),
+	})
+	if err == nil {
+		t.Fatal("expected error on reduction_pct > 1")
+	}
+
+	// Constants check
+	if combatmath.RulesetSource != "balance_v1_provisional" {
+		t.Fatalf("RulesetSource = %q, want balance_v1_provisional", combatmath.RulesetSource)
+	}
+	assertDecEqual(t, "DefaultArmorConstant", combatmath.DefaultArmorConstant, "300")
+}
+
 func BenchmarkDamageAmount(b *testing.B) {
 	calc := combatmath.NewCalculator(nil)
 	in := combatmath.DamageInput{

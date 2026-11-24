@@ -326,7 +326,14 @@ func skillCooldown(a *arena.Arena, baseMS int64) int64 {
 	if a == nil || a.Calc == nil {
 		return baseMS
 	}
-	v, err := a.Calc.CooldownMS(baseMS, nil)
+	if a.ActiveCaster != nil {
+		slot := -1
+		if a.CurrentSlot == 0 {
+			slot = 0
+		}
+		return a.ActiveCaster.SkillCooldown(a, baseMS, slot)
+	}
+	v, err := a.Calc.CooldownMS(baseMS, []*apd.Decimal{})
 	if err != nil {
 		return baseMS
 	}
@@ -334,32 +341,18 @@ func skillCooldown(a *arena.Arena, baseMS int64) int64 {
 }
 
 func emitCooldownSlot(a *arena.Arena, actor *arena.TankActor, skillID, slot int, count int8, endMS, nextChargeMS int64, changed bool) {
-	msgID := uint16(1572)
 	if changed && actor.ID == 1 {
-		// Mirror Python props emission; client cooldown state uses endMS on slot.
-		pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), count, uint64(endMS), uint64(nextChargeMS), uint32(actor.ID))
-		pkt.MsgID = 1579
-		pkt.Payload = pkt.Payload[:22]
+		// Mirror Python props emission: S1579 ownerless local slot cooldown update.
+		pkt := arena.EncodeCooldownChg(uint32(skillID), uint8(slot), count, uint64(endMS), uint64(nextChargeMS))
 		a.EmitPacket(pkt)
 		return
 	}
 	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), count, uint64(endMS), uint64(nextChargeMS), uint32(actor.ID))
-	pkt.MsgID = msgID
 	a.EmitPacket(pkt)
 }
 
 func stripHitCircleDistance(pos, start, dest geometry.Point, maxLen, halfWidth float64) float64 {
-	dx, dy := dest.X-start.X, dest.Y-start.Y
-	length := math.Hypot(dx, dy)
-	if length == 0 {
-		return math.Inf(1)
-	}
-	ax, ay := pos.X-start.X, pos.Y-start.Y
-	along := (ax*dx + ay*dy) / length
-	side := (-ax*dy + ay*dx) / length
-	outX := math.Max(0, math.Max(-along, along-maxLen))
-	outY := math.Max(0, math.Abs(side)-halfWidth)
-	return math.Hypot(outX, outY)
+	return geometry.StripHitCircleDistance(pos, start, dest, maxLen, halfWidth)
 }
 
 func max64(a, b int64) int64 {
@@ -389,12 +382,7 @@ func aimedPoint(start, dest geometry.Point, distance float64, fixed bool) geomet
 }
 
 func inCone(pos, start, dest geometry.Point, radius, degrees float64) bool {
-	if geometry.Dist(start, pos) > radius {
-		return false
-	}
-	angle := math.Atan2(pos.Y-start.Y, pos.X-start.X) - math.Atan2(dest.Y-start.Y, dest.X-start.X)
-	diff := math.Atan2(math.Sin(angle), math.Cos(angle))
-	return math.Abs(diff) <= degrees*(math.Pi/180.0)/2.0
+	return geometry.InCone(pos, start, dest, radius, degrees)
 }
 
 func piercingStep(
@@ -454,6 +442,11 @@ func piercingStep(
 		if hasGenKey(proj.HitsGen, target.ID, target.Generation) {
 			continue
 		}
+		if proj.SharedHits != nil {
+			if _, ok := proj.SharedHits[arena.ActorGenKey{ID: target.ID, Generation: target.Generation}]; ok {
+				continue
+			}
+		}
 		if hit, ok := arena.ActorContact(start, end, target, prevMS, nowMS, contactRadius); ok && (!hasWall || hit < wallFrac) {
 			contacts = append(contacts, hitEntry{frac: hit, target: target})
 		}
@@ -466,7 +459,16 @@ func piercingStep(
 		}
 	}
 	for _, c := range contacts {
-		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation})
+		if proj.Kind == "bullet" && self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return
+		}
+		key := arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation}
+		proj.HitsGen = append(proj.HitsGen, key)
+		if proj.SharedHits != nil {
+			proj.SharedHits[key] = struct{}{}
+		}
 		if onHit != nil {
 			onHit(c.target)
 		}

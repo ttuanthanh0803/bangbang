@@ -13,6 +13,10 @@ import (
 
 // EncodeTankInfo packs a TankActor snapshot matching battle_entry.py::_tank_info (<IIhhiiBBH + name + <H buffs + <hIBBiii).
 func EncodeTankInfo(actor *arena.TankActor, nowMS int64) []byte {
+	return EncodeTankInfoWithLives(actor, nowMS, -1)
+}
+
+func EncodeTankInfoWithLives(actor *arena.TankActor, nowMS int64, lives int16) []byte {
 	nameBytes := []byte(actor.Name)
 	pos := actor.PositionAt(nowMS)
 	x := int16(pycompat.Round(pos.X))
@@ -26,7 +30,7 @@ func EncodeTankInfo(actor *arena.TankActor, nowMS int64) []byte {
 
 	var permanentBuffID uint32
 	if actor.TankLevel == 6 {
-		permanentBuffID = uint32((7<<26)-1-actor.ID)
+		permanentBuffID = uint32((7 << 26) - 1 - actor.ID)
 	}
 	buffCount := uint16(0)
 	if permanentBuffID != 0 {
@@ -60,10 +64,19 @@ func EncodeTankInfo(actor *arena.TankActor, nowMS int64) []byte {
 	}
 
 	var tail [20]byte
-	lives := int16(-1)
-	binary.LittleEndian.PutUint16(tail[0:2], uint16(lives)) // lives = -1 (PvP)
-	binary.LittleEndian.PutUint32(tail[2:6], 0)                  // battle_exp
-	tail[6] = 1                                                  // battle_level
+	battleExp := uint32(0)
+	battleLevel := uint8(1)
+	if actor.BattleLevel != nil {
+		if actor.BattleLevel.Exp > 0 {
+			battleExp = uint32(actor.BattleLevel.Exp)
+		}
+		if actor.BattleLevel.Level > 0 {
+			battleLevel = uint8(actor.BattleLevel.Level)
+		}
+	}
+	binary.LittleEndian.PutUint16(tail[0:2], uint16(lives)) // lives (-1 in PvP, remaining in PvE)
+	binary.LittleEndian.PutUint32(tail[2:6], battleExp)     // battle_exp
+	tail[6] = battleLevel                                   // battle_level
 	tail[7] = uint8(max64(1, int64(actor.TankLevel)))
 	binary.LittleEndian.PutUint32(tail[8:12], uint32(actor.MP))
 	binary.LittleEndian.PutUint32(tail[12:16], uint32(actor.MaxMP))
@@ -84,6 +97,21 @@ func BuildEntrySnapshot(
 	ranked bool,
 	rankResults map[uint32]RankDeltaInfo,
 ) []arena.Packet {
+	return BuildEntrySnapshotWithRuntime(a, pk, nil, viewer, nowMS, matchUUID, ranked, rankResults)
+}
+
+// BuildEntrySnapshotWithRuntime produces the complete battle-entry / reconnect packet sequence
+// including static map objects (S1556), portals (S1589), occupy flags (S1565), and intro locks (S1558).
+func BuildEntrySnapshotWithRuntime(
+	a *arena.Arena,
+	pk *PKState,
+	rt *PKRuntime,
+	viewer *arena.TankActor,
+	nowMS int64,
+	matchUUID string,
+	ranked bool,
+	rankResults map[uint32]RankDeltaInfo,
+) []arena.Packet {
 	if a == nil || viewer == nil {
 		return nil
 	}
@@ -93,7 +121,9 @@ func BuildEntrySnapshot(
 
 	var packets []arena.Packet
 	elapsedSec := int64(0)
-	if pk != nil && pk.Begin.Active && nowMS > pk.Begin.AtMS {
+	if a.MapID == 40002 && pk != nil && pk.End.Active {
+		elapsedSec = 1800 - max64(0, (pk.End.AtMS-nowMS)/1000)
+	} else if pk != nil && pk.Begin.Active && nowMS > pk.Begin.AtMS {
 		elapsedSec = (nowMS - pk.Begin.AtMS) / 1000
 	} else if nowMS > a.StartMS() {
 		elapsedSec = (nowMS - a.StartMS()) / 1000
@@ -133,7 +163,10 @@ func BuildEntrySnapshot(
 			if !b.End.Active || b.End.AtMS <= nowMS {
 				continue
 			}
-			remMS := uint32(b.End.AtMS - nowMS)
+			remMS := uint32(0xFFFFFFFF)
+			if b.End.AtMS != math.MaxInt64 {
+				remMS = uint32(b.End.AtMS - nowMS)
+			}
 			packets = append(packets, arena.EncodeBuffAdd(
 				uint32(actor.ID),
 				uint32(b.TemplateID),
@@ -148,14 +181,20 @@ func BuildEntrySnapshot(
 	// Active cooldowns for viewer sorted by slot.
 	if viewer.Cooldowns != nil {
 		slots := viewer.Cooldowns.Values()
-		sort.Slice(slots, func(i, j int) bool { return slots[i].Slot < slots[j].Slot })
+		sort.SliceStable(slots, func(i, j int) bool { return slots[i].Slot < slots[j].Slot })
 		for _, cd := range slots {
 			if (!cd.End.Active || cd.End.AtMS <= nowMS) && (!cd.NextCharge.Active || cd.NextCharge.AtMS <= nowMS) {
 				continue
 			}
-			count := int8(1)
+			count := int8(-1)
 			if cd.Charges != nil {
 				count = int8(cd.Charges.Available)
+			} else if a.Catalog != nil && cd.SkillID > 0 {
+				if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(cd.SkillID)}); err == nil {
+					if c, convErr := strconv.Atoi(row["iStackCount"]); convErr == nil {
+						count = int8(c)
+					}
+				}
 			}
 			var endMS, nextChargeMS uint64
 			if cd.End.Active && cd.End.AtMS > nowMS {
@@ -175,16 +214,57 @@ func BuildEntrySnapshot(
 		}
 	}
 
+	if rt != nil {
+		packets = append(packets, StaticModePackets(a, rt, nowMS)...)
+	}
+
+	var flags []arena.Packet
+	if rt != nil && rt.Occupy != nil {
+		cmd, body := OccupySnapshotPacket(rt.Occupy, nowMS)
+		flags = append(flags, arena.Packet{MsgID: cmd, Payload: body})
+	}
+	if rt != nil && rt.Portals != nil {
+		cmd, body := PortalsSnapshotPacket(rt.Portals)
+		flags = append(flags, arena.Packet{MsgID: cmd, Payload: body})
+	}
+	if rt != nil && rt.Death != nil && rt.Death.RoundPhase == "playing" && rt.IntroUntil.Active && nowMS < rt.IntroUntil.AtMS {
+		flags = append(flags, encodeDeathRoundPacket(rt.Death, a.SceneID))
+	}
+
 	if pk != nil {
-		packets = append(packets, pk.ScorePackets(a)...)
+		if IsDeathModeMap(a.MapID) {
+			packets = append(packets, pk.ScorePackets(a)...)
+			packets = append(packets, flags...)
+		} else {
+			packets = append(packets, flags...)
+			scores := pk.ScorePackets(a)
+			if ChapterForMap(a.MapID) != 0 || a.MapID == 40002 {
+				var filtered []arena.Packet
+				for _, p := range scores {
+					if p.MsgID == 1561 {
+						filtered = append(filtered, p)
+					}
+				}
+				scores = filtered
+			}
+			packets = append(packets, scores...)
+		}
 	} else {
+		packets = append(packets, flags...)
 		packets = append(packets, arena.EncodeSceneUpdate(arena.SceneUpdate{}))
+	}
+	if rt != nil {
+		packets = append(packets, encodeIntroLocks(rt, nowMS)...)
 	}
 	return packets
 }
 
 func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, nowMS int64) ([]byte, int32, bool) {
-	playerInfo := EncodeTankInfo(viewer, nowMS)
+	lives := int16(-1)
+	if pk != nil && pk.PvE != nil {
+		lives = int16(pk.PvE.Lives)
+	}
+	playerInfo := EncodeTankInfoWithLives(viewer, nowMS, lives)
 
 	type skillEntry struct {
 		skillID uint32
@@ -204,9 +284,19 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 		{"nSkill4", 10},
 	}
 
+	var baseRow map[string]string
+	if a.Catalog != nil && viewer.TankID > 0 {
+		if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(viewer.TankID)}); err == nil {
+			baseRow = row
+		}
+	}
+
 	var skills []skillEntry
 	for _, sd := range slotDefs {
 		sid := statInt(viewer.Stats, sd.field)
+		if sid <= 0 {
+			sid = statInt(baseRow, sd.field)
+		}
 		if sid <= 0 {
 			continue
 		}
@@ -224,6 +314,9 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 		var cdEnd, nextChg uint64
 		if viewer.Cooldowns != nil {
 			if cd, ok := viewer.Cooldowns.Get(int(sd.slot)); ok {
+				if cd.Charges != nil {
+					count = int8(cd.Charges.Available)
+				}
 				if cd.End.Active && cd.End.AtMS > nowMS {
 					cdEnd = uint64(cd.End.AtMS)
 				}
@@ -240,6 +333,21 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 			nextChg: nextChg,
 		})
 	}
+	if viewer.Guild != nil {
+		if gSkillID, gEndMS, ok := arena.GuildSlotInfo(viewer.Guild, viewer, nowMS); ok && gSkillID > 0 {
+			var gCdEnd uint64
+			if gEndMS > nowMS {
+				gCdEnd = uint64(gEndMS)
+			}
+			skills = append(skills, skillEntry{
+				skillID: uint32(gSkillID),
+				slot:    4,
+				count:   -1,
+				cdEnd:   gCdEnd,
+				nextChg: 0,
+			})
+		}
+	}
 
 	fireInterval := int32(viewer.FireIntervalMS(a, nowMS))
 	if fireInterval <= 0 {
@@ -250,11 +358,6 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 	needsSync := fireInterval < -32768 || fireInterval > 32767
 	clampedFire := int16(max64(-32768, min64(32767, int64(fireInterval))))
 	speed := int16(pycompat.Round(viewer.Speed(a, nowMS)))
-	if speed <= 0 {
-		if v := statInt(viewer.Stats, "iSpeed"); v > 0 {
-			speed = int16(v)
-		}
-	}
 
 	buf := make([]byte, 0, len(playerInfo)+16+len(skills)*22)
 	buf = append(buf, playerInfo...)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib" // Register "pgx" database/sql driver for goose.
 	"github.com/pressly/goose/v3"
@@ -110,7 +111,15 @@ func newGooseProvider(databaseURL string) (*sql.DB, *goose.Provider, error) {
 
 // WithTx executes fn inside a single PostgreSQL transaction, binding sqlcdb.Queries to the tx.
 func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, *sqlcdb.Queries) error) error {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	return WithTxOptions(ctx, pool, pgx.TxOptions{}, fn)
+}
+
+// WithTxOptions executes fn inside a single PostgreSQL transaction with explicit pgx.TxOptions.
+func WithTxOptions(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, fn func(context.Context, *sqlcdb.Queries) error) error {
+	if pool == nil {
+		return errors.New("postgres pool is required")
+	}
+	tx, err := pool.BeginTx(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -130,4 +139,33 @@ func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, *s
 	}
 	committed = true
 	return nil
+}
+
+// IsRetryableTxError reports whether err is a transient PostgreSQL serialization
+// failure (SQLSTATE 40001) or deadlock detected (SQLSTATE 40P01).
+func IsRetryableTxError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "40001" || pgErr.Code == "40P01"
+}
+
+// WithTxRetry executes fn inside a transaction, retrying on transient serialization
+// or deadlock errors up to maxAttempts times (minimum 1 attempt).
+func WithTxRetry(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, maxAttempts int, fn func(context.Context, *sqlcdb.Queries) error) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		err = WithTxOptions(ctx, pool, opts, fn)
+		if err == nil || !IsRetryableTxError(err) || attempt+1 >= maxAttempts {
+			return err
+		}
+	}
+	return err
 }

@@ -33,6 +33,8 @@ type stoneCast struct {
 	count            int
 	targetID         int
 	targetGeneration int
+	attachedTarget   *arena.TankActor
+	wasImmune        bool
 }
 
 // StoneGodBehavior implements tank 10000109 (StoneGod).
@@ -48,6 +50,32 @@ type StoneGodBehavior struct {
 // NewStoneGodBehavior constructs a StoneGod tank behavior.
 func NewStoneGodBehavior() arena.TankBehavior {
 	return &StoneGodBehavior{}
+}
+
+func (t *StoneGodBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *StoneGodBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *StoneGodBehavior) PositionOverride(nowMS int64) (geometry.Point, bool) {
+	if t.attach != nil && t.attach.attachedTarget != nil && t.attach.attachedTarget.Alive && t.attach.attachedTarget.Generation == t.attach.targetGeneration {
+		return t.attach.attachedTarget.PositionAt(nowMS), true
+	}
+	return geometry.Point{}, false
+}
+
+func (t *StoneGodBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := stoneSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 1 && t.burrow != nil && nowMS < t.burrow.phaseEnd.AtMS {
+		sk = 384211
+	}
+	if slot == 10 && t.storm != nil && t.storm.count == 5 {
+		sk = 384421
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *StoneGodBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -100,6 +128,15 @@ func (t *StoneGodBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor,
 	return t.attach != nil || (self.HasBuff(384208, nowMS) && !ok32)
 }
 
+// AreaTargetableWhileUntargetable keeps burrowed StoneGod targetable by AoE skills even while untargetable via 384208 stealth.
+func (t *StoneGodBehavior) AreaTargetableWhileUntargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
+	return t.attach == nil && t.burrow != nil
+}
+
+func (t *StoneGodBehavior) IsAreaTargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
+	return t.attach == nil && (t.burrow != nil || t.BaseBehavior.IsAreaTargetable(a, self, nowMS))
+}
+
 func (t *StoneGodBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow bool, nowMS int64) bool {
 	return t.attach != nil
 }
@@ -117,7 +154,7 @@ func (t *StoneGodBehavior) endStorm(a *arena.Arena, self *arena.TankActor, nowMS
 		return
 	}
 	t.storm = nil
-	self.SetCooldown(10, 384401, nowMS+skillCooldown(a, 6000))
+	self.SetCooldown(10, 384401, nowMS+self.SkillCooldown(a, 6000, 10))
 	removeBuffIDs(a, self, nowMS, stoneStorm...)
 	t.emitCD(a, self, 10, true, nowMS)
 	t.emitCD(a, self, 10, false, nowMS)
@@ -128,7 +165,7 @@ func (t *StoneGodBehavior) endBurrow(a *arena.Arena, self *arena.TankActor, nowM
 		return
 	}
 	t.burrow = nil
-	self.SetCooldown(1, 384201, nowMS+skillCooldown(a, 8000))
+	self.SetCooldown(1, 384201, nowMS+self.SkillCooldown(a, 8000, 1))
 	removeBuffIDs(a, self, nowMS, stoneBurrow...)
 	t.emitCD(a, self, 1, true, nowMS)
 	t.emitCD(a, self, 1, false, nowMS)
@@ -149,7 +186,7 @@ func (t *StoneGodBehavior) endAttach(a *arena.Arena, self *arena.TankActor, burs
 		}
 	}
 	t.attach = nil
-	self.DamageImmuneFlag = false
+	self.DamageImmuneFlag = cast.wasImmune
 	self.Position = self.BlinkDestination(a, cast.origin, pos, nowMS)
 	self.Motion = nil
 	removeBuffIDs(a, self, nowMS, 384311, 384312, 384333)
@@ -343,7 +380,9 @@ func (t *StoneGodBehavior) stepDash(a *arena.Arena, ownerID int, cast *stoneCast
 			cast.targetID = best.ID
 			cast.targetGeneration = best.Generation
 			cast.end.Set(dueMS + 5000)
+			cast.wasImmune = cur.DamageImmuneFlag
 			cast.maxHP = cur.MaxHP
+			cast.attachedTarget = best
 			t.attach = cast
 			cur.DamageImmuneFlag = true
 			removeBuffIDs(ar, cur, dueMS, 384302)
@@ -376,7 +415,8 @@ func (t *StoneGodBehavior) stepAttach(a *arena.Arena, ownerID int, cast *stoneCa
 			t.endAttach(ar, cur, true, dueMS)
 			return
 		}
-		emitSkillScene(ar, cur, 384331, cur.PositionAt(dueMS), tgt.PositionAt(dueMS), tgt.ID)
+		tgtPos := tgt.PositionAt(dueMS)
+		emitSkillScene(ar, cur, 384331, tgtPos, tgtPos, tgt.ID)
 		applyBuffDur(ar, cur, cur, 384333, min64(600, max64(1, cast.end.AtMS-dueMS)), dueMS)
 		if tgt.Camp == cur.Camp {
 			tgt.AddBuffShield(ar, 384334, decMulStr(ar.DecCtx, cast.maxHP, "0.1"), cur, -1, false, dueMS)
@@ -506,7 +546,7 @@ func (t *StoneGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	t.endStorm(a, self, nowMS)
 	if slot == 2 {
-		self.SetCooldown(2, 384301, nowMS+skillCooldown(a, 30000))
+		self.SetCooldown(2, 384301, nowMS+self.SkillCooldown(a, 30000, 2))
 	}
 	sk := 384301
 	var delay int64 = 300

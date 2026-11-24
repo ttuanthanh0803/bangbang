@@ -31,6 +31,50 @@ func newHikariBehavior(_ *gamedata.Catalog) *HikariBehavior {
 	return &HikariBehavior{eCount: 2}
 }
 
+func (h *HikariBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (h *HikariBehavior) IsReady() bool {
+	return h.ready != nil
+}
+
+func (h *HikariBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: hikariSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = h.eCount
+	if h.eNextCharge.Active {
+		cs.NextCharge.Set(h.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (h *HikariBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range hikariSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	h.syncECharge(self)
+}
+
 func (h *HikariBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	end := self.CooldownEnd(slot)
 	if slot == 2 && h.temple != nil {
@@ -70,14 +114,15 @@ func (h *HikariBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, s
 
 func (h *HikariBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&h.eNextCharge)
+	h.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 382101, 382102)
 }
 
-func (h *HikariBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+func (h *HikariBehavior) SpeedOverride(_ *arena.Arena, _ *arena.TankActor, _ int64) (float64, bool) {
 	if h.ready != nil {
-		return 0
+		return 0, true
 	}
-	return base
+	return 0, false
 }
 
 func (h *HikariBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _ int64) bool {
@@ -109,7 +154,7 @@ func (h *HikariBehavior) impact(a *arena.Arena, self, target *arena.TankActor, p
 func (h *HikariBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if h.ready != nil {
 		h.ready = nil
-		self.SetCooldown(2, 382301, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(2, 382301, nowMS+self.SkillCooldown(a, 8000, 2))
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 382301))
 		h.emitCD(a, self, 2)
 		self.RemoveBuffByTemplate(a, 382322, nowMS)
@@ -127,10 +172,11 @@ func (h *HikariBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	for h.eNextCharge.Active && h.eNextCharge.AtMS <= nowMS {
 		h.eCount = min(2, h.eCount+1)
 		if h.eCount < 2 {
-			h.eNextCharge.Set(h.eNextCharge.AtMS + skillCooldown(a, 6000))
+			h.eNextCharge.Set(h.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 		} else {
 			h.eNextCharge.Clear()
 		}
+		h.syncECharge(self)
 		h.emitCD(a, self, 1)
 	}
 }
@@ -140,7 +186,7 @@ func (h *HikariBehavior) endTemple(a *arena.Arena, self *arena.TankActor, nowMS 
 		return
 	}
 	h.temple = nil
-	self.SetCooldown(2, 382301, nowMS+skillCooldown(a, 30000))
+	self.SetCooldown(2, 382301, nowMS+self.SkillCooldown(a, 30000, 2))
 	removeBuffIDs(a, self, nowMS, 382301, 382302, 382303, 382304)
 	applyBuffIDs(a, self, self, nowMS, 382331)
 	h.emitCD(a, self, 2)
@@ -168,7 +214,7 @@ func (h *HikariBehavior) pullTarget(a *arena.Arena, target *arena.TankActor, cen
 		sp := intPoint(start)
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(sp.X), int16(sp.Y)))
 	}
-	dur := target.SetMotion(a, start, dest, 360, 0, 1, nowMS)
+	dur := target.SetMotion(a, start, dest, 360, 8, 1, nowMS)
 	target.ForcedUntil.Set(nowMS + dur)
 	if target.Motion != nil {
 		emitMoveScene(a, target, intPoint(target.Motion.Dest), 360, 1)
@@ -228,7 +274,7 @@ func (h *HikariBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 	}
 	if bestTgt != nil {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -277,7 +323,7 @@ func (h *HikariBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 3000, 2: 30000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
 		h.inspire(a, self, nowMS)
 	}
@@ -287,8 +333,9 @@ func (h *HikariBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		if slot == 1 {
 			h.eCount--
 			if !h.eNextCharge.Active {
-				h.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+				h.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 			}
+			h.syncECharge(self)
 		}
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: skillID,
@@ -372,7 +419,9 @@ func (h *HikariBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			h.queuePulse(ar, cur, cast, 2, dueMS+1500)
 		})
 	}
-	h.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		h.emitCD(a, self, slot)
+	}
 	return true
 }
 

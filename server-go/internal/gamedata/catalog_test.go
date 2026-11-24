@@ -228,3 +228,36 @@ func TestConcurrentLookups(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCatalogPythonOracleVectors(t *testing.T) {
+	cat, err := gamedata.Load(realDataDir(t))
+	if err != nil {
+		t.Fatalf("Load(realDataDir) failed: %v", err)
+	}
+
+	// Oracle from Python combat_data.tank_stats(10000001, 5, 3): 3036 307 140
+	st, err := cat.TankStats(10000001, 5, 3)
+	if err != nil {
+		t.Fatalf("TankStats(10000001, 5, 3): %v", err)
+	}
+	if st["iHp"] != "3036" || st["iAttack"] != "307" || st["iEgAtk"] != "140" {
+		t.Fatalf("TankStats(10000001, 5, 3) = (iHp=%q, iAttack=%q, iEgAtk=%q), want (3036, 307, 140)",
+			st["iHp"], st["iAttack"], st["iEgAtk"])
+	}
+
+	// Absent XML tags remain absent in Row, while empty tags remain "".
+	synth := gamedata.NewTableForTest("SkillTemplate_table.xml", []gamedata.Row{
+		{"nId": "1", "szName": "first", "emptyTag": ""},
+		{"nId": "1", "szName": "second"},
+	})
+	got, err := synth.TableRow("SkillTemplate_table.xml", map[string]string{"nId": "1"})
+	if err != nil {
+		t.Fatalf("synth TableRow: %v", err)
+	}
+	if got["szName"] != "second" {
+		t.Fatalf("last-row-wins szName = %q, want second", got["szName"])
+	}
+	if _, has := got["emptyTag"]; has {
+		t.Fatalf("absent tag should not leak from overwritten row")
+	}
+}

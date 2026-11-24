@@ -46,7 +46,26 @@ func NewOptimusBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *OptimusBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *OptimusBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skill, ok := optimusSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && t.form != nil {
+		skill = t.swing
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *OptimusBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := optimusSlots[slot]
 	if slot == 0 && t.form != nil {
 		skill = t.swing
@@ -81,14 +100,14 @@ func (t *OptimusBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr 
 	return pycompat.DecimalFromInt(0)
 }
 
-func (t *OptimusBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
+func (t *OptimusBehavior) Speed(a *arena.Arena, self *arena.TankActor, base float64, nowMS int64) float64 {
 	_, ok36 := self.BuffTypes(a, nowMS)[36]
-	if !ok36 && self.HasBuff(8190102, nowMS) && self.MP > 0 {
-		base := float64(rowInt(self.Stats, "iSpeed", 180))
-		bonus := float64(pycompat.Round(base * 0.5 * float64(self.MP) / 200.0))
-		return base + bonus, true
+	if !ok36 && self.HasBuff(8190102, nowMS) {
+		statSpeed := float64(rowInt(self.Stats, "iSpeed", 180))
+		bonus := float64(pycompat.Round(statSpeed * 0.5 * float64(self.MP) / 200.0))
+		return base + bonus
 	}
-	return 0, false
+	return base
 }
 
 func (t *OptimusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -97,6 +116,16 @@ func (t *OptimusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 	t.dash = nil
 	t.swing = 819012
 	t.procLocks = make(map[arena.ActorGenKey]int64)
+	if self.Cooldowns != nil {
+		for s, sk := range optimusSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: 0})
 	t.emitCD(a, self, 0, true)
 	for tmpl := 8190101; tmpl <= 8190107; tmpl++ {
@@ -163,10 +192,11 @@ func (t *OptimusBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS i
 		return
 	}
 	t.form = nil
-	startSlotCooldown(a, self, 819031, 2, 25000, nowMS)
+	self.SetCooldown(2, 819031, nowMS+self.SkillCooldown(a, 25000, 2))
 	removeBuffIDs(a, self, nowMS, 8190311, 8190312, 8190315, 8190316, 8190114, 8190115)
 	applyBuffIDs(a, self, self, nowMS, 8190321)
 	t.emitCD(a, self, 0, true)
+	t.emitCD(a, self, 2, false)
 }
 
 func (t *OptimusBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
@@ -211,7 +241,7 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 0, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	ownerID := self.ID
 	switch slot {
 	case 0:
@@ -228,9 +258,14 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}
 		skill := t.swing
 		emitSkillScene(a, self, skill, start, dest, 0)
-		for _, tgt := range coneEnemyTargets(a, self, start, dest, 216, 180, nowMS) {
-			t.hit(a, self, tgt, power, true, combatmath.SchoolTrue, true, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 8190116)
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+				continue
+			}
+			if geometry.InCone(tgt.PositionAt(nowMS), start, dest, 216, 180) {
+				t.hit(a, self, tgt, power, true, combatmath.SchoolTrue, true, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 8190116)
+			}
 		}
 		if skill == 819012 {
 			t.swing = 819013
@@ -240,15 +275,20 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		t.emitCD(a, self, 0, true)
 	case 1:
 		emitSkillScene(a, self, 819021, start, dest, 0)
-		for _, tgt := range stripEnemyTargets(a, self, start, dest, 480, 72, nowMS) {
-			t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "1.46"), false, combatmath.SchoolPhysical, true, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 8190214)
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
+				continue
+			}
+			if geometry.InStrip(tgt.PositionAt(nowMS), start, dest, 480, 72) {
+				t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "1.46"), false, combatmath.SchoolPhysical, true, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 8190214)
+			}
 		}
 		applyBuffIDs(a, self, self, nowMS, 8190215)
 		var chosen *optimusSword
 		bestD := math.Inf(1)
 		for _, s := range t.swords {
-			if s.end.AtMS > nowMS && s.generation == self.Generation && stripHitCircleDistance(s.pos, start, dest, 480, 72) <= geometry.TankContactRadius {
+			if s.end.AtMS > nowMS && s.generation == self.Generation && geometry.InStrip(s.pos, start, dest, 480, 72) {
 				d := geometry.Dist(start, s.pos)
 				if chosen == nil || d < bestD {
 					bestD = d
@@ -281,8 +321,13 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			sw.end.Set(dueMS + 2000)
 			cur, ok := ar.Actor(ownerID)
 			if ok {
-				for _, tgt := range areaEnemyTargets(ar, cur, sw.pos, 192, dueMS) {
-					t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, sw.power, "1.88"), false, combatmath.SchoolPhysical, cur.Alive && cur.Generation == sw.generation, dueMS)
+				for _, tgt := range ar.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+						continue
+					}
+					if geometry.Dist(sw.pos, tgt.PositionAt(dueMS)) <= 192 {
+						t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, sw.power, "1.88"), false, combatmath.SchoolPhysical, cur.Alive && cur.Generation == sw.generation, dueMS)
+					}
 				}
 				t.swordArea(ar, cur, sw, dueMS)
 			}
@@ -296,14 +341,19 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		t.form = form
 		t.swing = 819012
 		emitSkillScene(a, self, 819031, start, start, self.ID)
-		for _, tgt := range areaEnemyTargets(a, self, start, 216, nowMS) {
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+				continue
+			}
 			dist := geometry.Dist(start, tgt.PositionAt(nowMS))
-			dDec := pycompat.MustDecimal(fmt.Sprintf("%v", dist))
-			step := new(apd.Decimal)
-			_ = a.DecCtx.Quo(step, decMulStr(a.DecCtx, dDec, "1.685"), pycompat.DecimalFromInt(216))
-			ratio := decSub(a.DecCtx, pycompat.MustDecimal("3.37"), step)
-			t.hit(a, self, tgt, decMul(a.DecCtx, power, ratio), false, combatmath.SchoolPhysical, true, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 8190313, 8190317)
+			if dist <= 216 {
+				dDec := pycompat.MustDecimal(fmt.Sprintf("%v", dist))
+				step := new(apd.Decimal)
+				_ = a.DecCtx.Quo(step, decMulStr(a.DecCtx, dDec, "1.685"), pycompat.DecimalFromInt(216))
+				ratio := decSub(a.DecCtx, pycompat.MustDecimal("3.37"), step)
+				t.hit(a, self, tgt, decMul(a.DecCtx, power, ratio), false, combatmath.SchoolPhysical, true, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 8190313, 8190317)
+			}
 		}
 		applyBuffIDs(a, self, self, nowMS, 8190311, 8190312, 8190315, 8190316)
 		t.emitCD(a, self, 0, true)
@@ -345,7 +395,10 @@ func (t *OptimusBehavior) stepDash(a *arena.Arena, ownerID int, dash *optimusDas
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if dash.hits[key] {
 				continue

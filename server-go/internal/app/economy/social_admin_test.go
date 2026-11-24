@@ -5,13 +5,16 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bangbang/server-go/internal/app/auth"
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/tanks"
@@ -444,6 +447,10 @@ func TestAdminBuff91TanksAndAccountLifecyclePostgres(t *testing.T) {
 	if err := economy.AdminResetPassword(ctx, pool, p.Username, "newsecret123"); err != nil {
 		t.Fatalf("AdminResetPassword: %v", err)
 	}
+	u, _ = q.GetUserByUsername(ctx, p.Username)
+	if !auth.VerifyPassword("newsecret123", u.PasswordHash) {
+		t.Fatalf("AdminResetPassword hash not verifiable by auth.VerifyPassword: %q", u.PasswordHash)
+	}
 
 	keyPath := filepath.Join(t.TempDir(), "admin_buff.key")
 	key, err := economy.LoadOrCreateAdminKey(keyPath)
@@ -455,5 +462,237 @@ func TestAdminBuff91TanksAndAccountLifecyclePostgres(t *testing.T) {
 	}
 	if economy.VerifyAdminKey(key, "wrong-key") {
 		t.Fatal("VerifyAdminKey succeeded for wrong key")
+	}
+}
+
+func TestAdminKeyWWWContainmentAndM813EntitlementsPostgres(t *testing.T) {
+	tmp := t.TempDir()
+	wwwDir := filepath.Join(tmp, "www")
+	if err := os.MkdirAll(wwwDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, err := economy.LoadOrCreateAdminKeyInDir(filepath.Join(wwwDir, "admin_buff.key"), wwwDir); err == nil {
+		t.Fatal("expected error for admin key inside wwwDir")
+	}
+	safeKeyPath := filepath.Join(tmp, "data", "admin_buff.key")
+	key, err := economy.LoadOrCreateAdminKeyInDir(safeKeyPath, wwwDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateAdminKeyInDir outside www: %v", err)
+	}
+	if len(key) != 64 {
+		t.Fatalf("key len = %d, want 64", len(key))
+	}
+
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+
+	// Rejects non-"1" username and missing character "1".
+	if _, err := economy.GrantM813Entitlements(ctx, pool, cat, clk, "other"); err == nil {
+		t.Fatal("expected error for non-1 username")
+	}
+	if _, err := economy.GrantM813Entitlements(ctx, pool, cat, clk, "1"); err == nil {
+		t.Fatal("expected error when character 1 does not exist")
+	}
+
+	// Seed user "1" with pre-existing 100 rename cards (2600002) and 1 halo (5500002).
+	p1 := seedProfileForEconomy(t, ctx, pool, "1", 0, 0, 0)
+	q := sqlcdb.New(pool)
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  p1.ProfileID,
+		Container:  2,
+		Uuid:       "pre-card-1",
+		TemplateID: 2600002,
+		Count:      100,
+		SlotNo:     0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem card: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  p1.ProfileID,
+		Container:  9,
+		Uuid:       "pre-halo-1",
+		TemplateID: 5500002,
+		Count:      1,
+		SlotNo:     0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem halo: %v", err)
+	}
+
+	res1, err := economy.GrantM813Entitlements(ctx, pool, cat, clk, "1")
+	if err != nil {
+		t.Fatalf("GrantM813Entitlements: %v", err)
+	}
+	if res1.AlreadyApplied || res1.RenameCardsAdded != 9999 {
+		t.Fatalf("unexpected M813 result: %+v", res1)
+	}
+	if len(res1.HalosAdded) != 4 {
+		t.Fatalf("expected 4 new halos (excluding owned 5500002), got %v", res1.HalosAdded)
+	}
+
+	items, _ := q.ListInventoryItemsByProfile(ctx, p1.ProfileID)
+	var cardTotal int32
+	haloCount := 0
+	for _, it := range items {
+		if it.Container == 2 && it.TemplateID == 2600002 {
+			cardTotal += it.Count
+		}
+		if it.Container == 9 && it.Count > 0 {
+			haloCount++
+		}
+	}
+	if cardTotal != 10099 {
+		t.Fatalf("total 2600002 count = %d, want 10099", cardTotal)
+	}
+	if haloCount != 5 {
+		t.Fatalf("total halos in container 9 = %d, want 5", haloCount)
+	}
+
+	// Second call must be idempotent.
+	res2, err := economy.GrantM813Entitlements(ctx, pool, cat, clk, "1")
+	if err != nil {
+		t.Fatalf("GrantM813Entitlements second call: %v", err)
+	}
+	if !res2.AlreadyApplied {
+		t.Fatalf("expected AlreadyApplied=true on second call, got %+v", res2)
+	}
+}
+
+func TestAdminAccountCreateDeleteRestorePreviewAndLoggingPostgres(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+
+	// 1. AdminCreateAccount, AdminDeleteAccount, AdminRestoreAccount.
+	if _, err := economy.AdminCreateAccount(ctx, pool, "bad user", "secret123"); err == nil {
+		t.Fatal("expected error for whitespace username")
+	}
+	created, err := economy.AdminCreateAccount(ctx, pool, "new_adm_user", "secret123")
+	if err != nil {
+		t.Fatalf("AdminCreateAccount: %v", err)
+	}
+	if created.Username != "new_adm_user" || created.Disabled {
+		t.Fatalf("unexpected created summary: %+v", created)
+	}
+	if _, err := economy.AdminCreateAccount(ctx, pool, "new_adm_user", "secret123"); err == nil {
+		t.Fatal("expected duplicate error")
+	}
+
+	// Delete requires exact "XOA <username>" confirmation.
+	if err := economy.AdminDeleteAccount(ctx, pool, "new_adm_user", "wrong"); err == nil {
+		t.Fatal("expected confirmation error")
+	}
+	if err := economy.AdminDeleteAccount(ctx, pool, "new_adm_user", "XOA new_adm_user"); err != nil {
+		t.Fatalf("AdminDeleteAccount: %v", err)
+	}
+	q := sqlcdb.New(pool)
+	u, _ := q.GetUserByUsername(ctx, "new_adm_user")
+	if !u.Disabled {
+		t.Fatal("expected user disabled after soft delete")
+	}
+	if err := economy.AdminRestoreAccount(ctx, pool, "new_adm_user"); err != nil {
+		t.Fatalf("AdminRestoreAccount: %v", err)
+	}
+	u, _ = q.GetUserByUsername(ctx, "new_adm_user")
+	if u.Disabled {
+		t.Fatal("expected user enabled after restore")
+	}
+
+	// Legacy protected account "danchoi36" cannot be soft-deleted.
+	_ = seedProfileForEconomy(t, ctx, pool, "danchoi36", 0, 0, 0)
+	if err := economy.AdminDeleteAccount(ctx, pool, "danchoi36", "XOA danchoi36"); err == nil {
+		t.Fatal("expected legacy protection error for danchoi36")
+	} else {
+		var aErr *economy.AdminError
+		if !errors.As(err, &aErr) || aErr.Code != "account_legacy_protected" {
+			t.Fatalf("expected account_legacy_protected, got %v", err)
+		}
+	}
+
+	// 2. Two-step Preview -> Execute with 300s preview proof expiry.
+	keyPath := filepath.Join(t.TempDir(), "admin_buff.key")
+	key, err := economy.LoadOrCreateAdminKey(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateAdminKey: %v", err)
+	}
+	access, err := economy.NewAdminAccess(key, clk)
+	if err != nil {
+		t.Fatalf("NewAdminAccess: %v", err)
+	}
+	_, sess, err := access.Unlock(key)
+	if err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	mgr := economy.NewAdminAccountOpManager(access.SecretKey())
+
+	intent := economy.AdminAccountOpRequest{
+		Action:    "create",
+		RequestID: "op-create-1",
+		Username:  "two_step_user",
+		Password:  "pass1234",
+	}
+	rec, fp, err := mgr.Preview(ctx, pool, intent)
+	if err != nil || rec.Status != "prepared" || fp == "" {
+		t.Fatalf("Preview failed: rec=%+v fp=%q err=%v", rec, fp, err)
+	}
+	proofTok, _ := access.Prove(sess, fp)
+
+	// Advance clock by 301s -> proof expires.
+	clk.Advance(301 * time.Second)
+	if _, err := mgr.Execute(ctx, pool, economy.AdminAccountExecuteRequest{
+		Intent:       intent,
+		PreviewToken: proofTok,
+	}, func(tok, h string) bool {
+		return access.CheckProof(sess, tok, h)
+	}); err == nil {
+		t.Fatal("expected account_preview_required after 300s expiry")
+	}
+
+	// Re-unlock, issue fresh proof, and execute within 300s.
+	_, sess2, err := access.Unlock(key)
+	if err != nil {
+		t.Fatalf("Unlock 2: %v", err)
+	}
+	proofTok2, _ := access.Prove(sess2, fp)
+	execRec, err := mgr.Execute(ctx, pool, economy.AdminAccountExecuteRequest{
+		Intent:       intent,
+		PreviewToken: proofTok2,
+	}, func(tok, h string) bool {
+		return access.CheckProof(sess2, tok, h)
+	})
+	if err != nil || execRec.Status != "completed" || execRec.Duplicate {
+		t.Fatalf("Execute failed: rec=%+v err=%v", execRec, err)
+	}
+	// Duplicate execute returns Duplicate=true.
+	dupRec, err := mgr.Execute(ctx, pool, economy.AdminAccountExecuteRequest{
+		Intent:       intent,
+		PreviewToken: proofTok2,
+	}, func(tok, h string) bool {
+		return access.CheckProof(sess2, tok, h)
+	})
+	if err != nil || !dupRec.Duplicate {
+		t.Fatalf("expected Duplicate=true, got rec=%+v err=%v", dupRec, err)
+	}
+
+	// 3. DiagnosticLogger toggle + rotation.
+	logDir := filepath.Join(t.TempDir(), "packet_log")
+	logger := economy.NewDiagnosticLogger(logDir, clk)
+	if st := logger.Status(); st.Enabled || st.Level != "INFO" || st.MaxBytes != 5*1024*1024 || st.Backups != 2 {
+		t.Fatalf("unexpected initial logger status: %+v", st)
+	}
+	st, err := logger.SetEnabled(true)
+	if err != nil || !st.Enabled {
+		t.Fatalf("SetEnabled(true) failed: st=%+v err=%v", st, err)
+	}
+	if err := logger.LogInfo("test diagnostic line"); err != nil {
+		t.Fatalf("LogInfo: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(logDir, "diagnostic.log"))
+	if err != nil || !strings.Contains(string(raw), "Diagnostic file logging enabled") || !strings.Contains(string(raw), "test diagnostic line") {
+		t.Fatalf("unexpected diagnostic.log content: err=%v raw=%q", err, string(raw))
+	}
+	if st, err := logger.SetEnabled(false); err != nil || st.Enabled {
+		t.Fatalf("SetEnabled(false) failed: st=%+v err=%v", st, err)
 	}
 }

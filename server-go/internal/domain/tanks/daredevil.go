@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"slices"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -27,6 +28,9 @@ type dareLedger struct {
 	end        arena.Deadline
 	damage     *apd.Decimal
 	healing    *apd.Decimal
+	sourceID   int
+	sourceGen  int
+	hasSource  bool
 	generation int
 }
 
@@ -46,9 +50,11 @@ func NewDaredevilBehavior() arena.TankBehavior {
 	return &DaredevilBehavior{counts: [3]int{2, 3, 2}}
 }
 
-func (t *DaredevilBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.nextCharges[0], &t.nextCharges[1], &t.nextCharges[2], &t.passiveReadyAt)
-}
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *DaredevilBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Daredevil is in Space windup or E pull dash.
+func (t *DaredevilBehavior) IsReady() bool { return t.ready != nil || t.dash != nil }
 
 func dareSlotIdx(slot int) int {
 	switch slot {
@@ -60,6 +66,58 @@ func dareSlotIdx(slot int) int {
 		return 2
 	}
 	return -1
+}
+
+func (t *DaredevilBehavior) syncChargeSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	maxCounts := [3]int{2, 3, 2}
+	for slot, skillID := range daredevilSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: slot, SkillID: skillID}
+			self.Cooldowns.Set(slot, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+		if idx := dareSlotIdx(slot); idx >= 0 {
+			if cs.Charges == nil {
+				cs.Charges = &combatmath.Charges{Maximum: maxCounts[idx]}
+			}
+			cs.Charges.Maximum = maxCounts[idx]
+			cs.Charges.Available = t.counts[idx]
+			if t.nextCharges[idx].Active {
+				cs.NextCharge.Set(t.nextCharges[idx].AtMS)
+			} else {
+				cs.NextCharge.Clear()
+			}
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *DaredevilBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := daredevilSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 0 {
+		if self.HasBuff(391111, nowMS) {
+			sk = 391111
+		} else if self.HasBuff(391307, nowMS) {
+			sk = 391311
+		}
+	} else if idx := dareSlotIdx(slot); idx >= 0 {
+		cnt = int8(t.counts[idx])
+		if t.nextCharges[idx].Active {
+			next = uint64(t.nextCharges[idx].AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+	return &pkt
 }
 
 func (t *DaredevilBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -74,18 +132,22 @@ func (t *DaredevilBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot i
 		}
 	} else if idx := dareSlotIdx(slot); idx >= 0 {
 		cnt = t.counts[idx]
-		next = t.nextCharges[idx].AtMS
+		if t.nextCharges[idx].Active {
+			next = t.nextCharges[idx].AtMS
+		}
 	}
 	emitCooldownSlot(a, self, sk, slot, int8(cnt), self.CooldownEnd(slot), next, changed)
 }
 
 func (t *DaredevilBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.nextCharges[0], &t.nextCharges[1], &t.nextCharges[2], &t.passiveReadyAt)
 	t.ready, t.dash, t.ledger = nil, nil, nil
 	t.counts = [3]int{2, 3, 2}
 	t.nextCharges[0].Clear()
 	t.nextCharges[1].Clear()
 	t.nextCharges[2].Clear()
 	t.passiveReadyAt.Clear()
+	t.syncChargeSlots(self)
 	t.emitCD(a, self, 0, true, nowMS)
 	for tmpl := 391101; tmpl <= 391105; tmpl++ {
 		applyBuffIDs(a, self, self, nowMS, tmpl)
@@ -129,6 +191,106 @@ func (t *DaredevilBehavior) Speed(a *arena.Arena, self *arena.TankActor, baseSpe
 	return math.Max(0, baseSpeed+bonus)
 }
 
+func (t *DaredevilBehavior) HealMultiplier(a *arena.Arena, _ *arena.TankActor, _ int64) *apd.Decimal {
+	if t.ledger != nil {
+		return pycompat.MustDecimal("1.25")
+	}
+	return nil
+}
+
+func (t *DaredevilBehavior) DeferHeal(a *arena.Arena, _ *arena.TankActor, res combatmath.HealResult, _ int64) bool {
+	if t.ledger == nil {
+		return false
+	}
+	if res.PotentialHeal != nil {
+		t.ledger.healing = decAdd(a.DecCtx, t.ledger.healing, res.PotentialHeal)
+	}
+	return true
+}
+
+func (t *DaredevilBehavior) DeferHit(a *arena.Arena, self *arena.TankActor, res combatmath.HitResult, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) (combatmath.HitResult, bool) {
+	if t.ledger == nil {
+		return res, false
+	}
+	amount := decSub(a.DecCtx, res.PotentialDamage, res.ShieldAbsorbed)
+	if amount.Sign() > 0 {
+		scaled := amount
+		if opts.ResolvedDamage == nil {
+			scaled = decMulStr(a.DecCtx, amount, "0.75")
+		}
+		q, _ := a.Calc.Quantize(scaled)
+		t.ledger.damage = decAdd(a.DecCtx, t.ledger.damage, q)
+		if self.CaoCaoHostageOwnerID != 0 && self.CaoCaoHostageEnd.Active && self.CaoCaoHostageEnd.AtMS > nowMS {
+			t.ledger.sourceID = self.CaoCaoHostageOwnerID
+			t.ledger.sourceGen = self.CaoCaoHostageGen
+			t.ledger.hasSource = true
+		} else if opts.CreditOverrideID != 0 {
+			gen := opts.SourceGeneration
+			if !opts.HasSourceGen && src != nil {
+				gen = src.Generation
+			}
+			t.ledger.sourceID = int(opts.CreditOverrideID)
+			t.ledger.sourceGen = gen
+			t.ledger.hasSource = true
+		} else if src != nil {
+			gen := src.Generation
+			if opts.HasSourceGen {
+				gen = opts.SourceGeneration
+			}
+			t.ledger.sourceID = src.ID
+			t.ledger.sourceGen = gen
+			t.ledger.hasSource = true
+		}
+	}
+	return combatmath.HitResult{
+		Shields:         res.Shields,
+		ShieldAbsorbed:  res.ShieldAbsorbed,
+		PotentialDamage: res.PotentialDamage,
+		HPLoss:          zeroDecimal(),
+		HPAfter:         self.HP,
+		Overkill:        zeroDecimal(),
+		Killed:          false,
+	}, true
+}
+
+func (t *DaredevilBehavior) refund(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	specs := []struct {
+		slot int
+		dur  int64
+	}{{1, 8000}, {2, 8000}, {10, 6000}}
+	for idx, sp := range specs {
+		if t.nextCharges[idx].Active {
+			next := max64(nowMS, t.nextCharges[idx].AtMS-int64(pycompat.Round(float64(sp.dur)*0.05)))
+			t.nextCharges[idx].Set(next)
+			t.emitCD(a, self, sp.slot, false, nowMS)
+		}
+	}
+}
+
+func (t *DaredevilBehavior) DodgeProjectile(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
+	if !self.Alive || self.InStasis(nowMS) || (t.passiveReadyAt.Active && nowMS < t.passiveReadyAt.AtMS) {
+		return false
+	}
+	if a.RNG.Float64() >= 0.25 {
+		return false
+	}
+	t.passiveReadyAt.Set(nowMS + 250)
+	ownerID := self.ID
+	gen := self.Generation
+	a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
+		cur, ok := ar.Actor(ownerID)
+		if !ok || !cur.Alive || cur.Generation != gen {
+			return
+		}
+		applyBuffIDs(ar, cur, cur, dueMS, 391131, 391143)
+		t.refund(ar, cur, dueMS)
+		_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, decSub(ar.DecCtx, cur.MaxHP, cur.HP), "0.05"), cur, dueMS)
+		pos := cur.PositionAt(dueMS)
+		emitSkillScene(ar, cur, 391141, pos, pos, 0)
+	})
+	return true
+}
+
 func (t *DaredevilBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
 	if action == "skill:2" {
 		return !self.Alive || self.InStasis(nowMS) || t.ready != nil || t.dash != nil || self.HasBuff(366801, nowMS)
@@ -147,11 +309,12 @@ func (t *DaredevilBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS 
 			for t.counts[idx] < sp.maxC && nowMS >= t.nextCharges[idx].AtMS {
 				t.counts[idx]++
 				if t.counts[idx] < sp.maxC {
-					t.nextCharges[idx].Set(t.nextCharges[idx].AtMS + skillCooldown(a, sp.dur))
+					t.nextCharges[idx].Set(t.nextCharges[idx].AtMS + self.SkillCooldown(a, sp.dur, -1))
 				} else {
 					t.nextCharges[idx].Clear()
 				}
 			}
+			t.syncChargeSlots(self)
 			t.emitCD(a, self, sp.slot, false, nowMS)
 		}
 	}
@@ -163,10 +326,12 @@ func (t *DaredevilBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, bu
 	}
 }
 
-func (t *DaredevilBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+func (t *DaredevilBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, reason string, nowMS int64) {
 	if t.ready != nil {
-		t.ready = nil
-		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 391301))
+		if (reason != "cc" && reason != "stun") || !self.Alive || self.InStasis(nowMS) || self.SkillSealed(a, 2, nowMS) {
+			t.ready = nil
+			a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 391301))
+		}
 	}
 	if t.dash != nil {
 		if t.dash.bullet != 0 {
@@ -177,9 +342,46 @@ func (t *DaredevilBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ s
 		self.Motion = nil
 		self.ForcedUntil.Clear()
 		t.dash = nil
-		emitMoveScene(a, self, self.Position, 0, 5)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(self.ID),
+			X:         int16(self.Position.X),
+			Y:         int16(self.Position.Y),
+			Speed:     0,
+			Direction: 8,
+			Kind:      5,
+		})
+	}
+	if !self.Alive {
+		t.ledger = nil
 	}
 	self.SyncSpeed(a, nowMS)
+}
+
+func (t *DaredevilBehavior) erase(a *arena.Arena, self *arena.TankActor, nowMS int64, pred func(geometry.Point) bool) {
+	var ids []uint32
+	for _, p := range a.ActiveProjectiles() {
+		if p.Kind != "bullet" {
+			continue
+		}
+		owner, ok := a.Actor(p.OwnerID)
+		if !ok || owner.Camp == self.Camp {
+			continue
+		}
+		pos := p.Pos
+		if p.TargetID == 0 {
+			denom := float64(max64(1, p.Finish.AtMS-p.Begin.AtMS))
+			frac := math.Max(0, math.Min(1, float64(nowMS-p.Begin.AtMS)/denom))
+			pos = geometry.PointAt(p.Start, p.End, frac)
+		}
+		if pred(pos) {
+			a.UnregisterProjectile(p.ID)
+			ids = append(ids, p.ID)
+		}
+	}
+	if len(ids) > 0 {
+		slices.Sort(ids)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, ids...)
+	}
 }
 
 func (t *DaredevilBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
@@ -207,6 +409,7 @@ func (t *DaredevilBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	case 391211:
 		rad = 48.0
 	}
+	prevBlown := len(a.QueueSceneUpdate().BlownBullets)
 	piercingStep(a, self, proj, nowMS, proj.SkillTemplate == 391411, rad, func(tgt *arena.TankActor) {
 		current := self.Alive && proj.SourceGeneration == self.Generation
 		vamp := zeroDecimal()
@@ -270,7 +473,15 @@ func (t *DaredevilBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 				})
 				applyBuffIDs(a, self, self, nowMS, 391214)
 				if self.Motion != nil {
-					emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
+					destPt := intPoint(self.Motion.Dest)
+					a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+						Owner:     uint32(self.ID),
+						X:         int16(destPt.X),
+						Y:         int16(destPt.Y),
+						Speed:     720,
+						Direction: 8,
+						Kind:      3,
+					})
 				}
 				self.SyncSpeed(a, nowMS)
 			}
@@ -278,6 +489,15 @@ func (t *DaredevilBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 			applyBuffIDs(a, self, tgt, nowMS, 391412, 391413, 391414)
 		}
 	})
+	if proj.SkillTemplate == 391211 && (t.dash == nil || t.dash.bullet != proj.ID) {
+		su := a.QueueSceneUpdate()
+		for _, id := range su.BlownBullets[prevBlown:] {
+			if id == proj.ID {
+				su.ExpiredBullets = append(su.ExpiredBullets, proj.ID)
+				break
+			}
+		}
+	}
 	return true
 }
 
@@ -287,8 +507,9 @@ func (t *DaredevilBehavior) spend(a *arena.Arena, self *arena.TankActor, slot in
 	gaps := []int64{4000, 5000, 3000}
 	t.counts[idx]--
 	if !t.nextCharges[idx].Active {
-		t.nextCharges[idx].Set(nowMS + skillCooldown(a, durs[idx]))
+		t.nextCharges[idx].Set(nowMS + self.SkillCooldown(a, durs[idx], -1))
 	}
+	t.syncChargeSlots(self)
 	self.SetCooldown(slot, daredevilSlots[slot], nowMS+gaps[idx])
 	nextHP, _ := a.Calc.Quantize(decMulStr(a.DecCtx, self.HP, "0.85"))
 	self.CommitHP(a, nextHP, self, false, nowMS)
@@ -310,24 +531,56 @@ func (t *DaredevilBehavior) spend(a *arena.Arena, self *arena.TankActor, slot in
 				return
 			}
 			cur.RemoveBuffByTemplate(ar, 391113, dueMS)
+			if cur.InStasis(dueMS) {
+				return
+			}
+			net := decSub(ar.DecCtx, l.healing, l.damage)
+			floor := zeroDecimal()
+			if cur.HasBuff(359301, dueMS) {
+				floor = pycompat.DecimalFromInt(1)
+			}
+			if floor.Cmp(cur.HP) > 0 {
+				floor = cur.HP
+			}
+			hp := decAdd(ar.DecCtx, cur.HP, net)
+			if hp.Cmp(floor) < 0 {
+				hp = floor
+			}
+			if hp.Cmp(cur.MaxHP) > 0 {
+				hp = cur.MaxHP
+			}
+			if hp.Cmp(cur.HP) < 0 && l.hasSource {
+				cur.HasDamageCredit = true
+				cur.DamageCreditID = l.sourceID
+				cur.DamageCreditGen = l.sourceGen
+			}
+			cur.CommitHP(ar, hp, cur, false, dueMS)
+			cur.HasDamageCredit = false
+			cur.DamageCreditID = 0
+			cur.DamageCreditGen = 0
 			cur.SyncSpeed(ar, dueMS)
 		})
 	}
 	t.emitCD(a, self, 0, true, nowMS)
-	t.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	self.SyncSpeed(a, nowMS)
 }
 
 func (t *DaredevilBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
 	slot := req.Slot
 	skillID, ok := daredevilSlots[slot]
-	if !ok || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) || self.Blocked(a, "skill:"+string(rune('0'+slot)), nowMS) {
+	if !ok || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) {
 		return false
 	}
-	if slot != 2 {
-		if self.Blocked(a, "attack", nowMS) {
+	if slot == 2 {
+		if !self.Alive || self.InStasis(nowMS) || t.ready != nil || t.dash != nil ||
+			self.HasBuff(366801, nowMS) || (self.CaoCaoHostageOwnerID != 0 && self.CaoCaoHostageEnd.Active && self.CaoCaoHostageEnd.AtMS > nowMS) {
 			return false
 		}
+	} else if self.Blocked(a, "attack", nowMS) {
+		return false
 	}
 	if idx := dareSlotIdx(slot); idx >= 0 && t.counts[idx] == 0 {
 		return false
@@ -353,9 +606,11 @@ func (t *DaredevilBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 			raw = decMulStr(a.DecCtx, power, "1.5")
 		}
 		cast := &dareCast{empowered: enh}
+		var sharedHits map[arena.ActorGenKey]struct{}
 		angles := []float64{0}
 		if spread {
 			angles = []float64{0, 15, -15}
+			sharedHits = make(map[arena.ActorGenKey]struct{})
 		}
 		ang := math.Atan2(dest.Y-start.Y, dest.X-start.X)
 		for _, deg := range angles {
@@ -367,13 +622,16 @@ func (t *DaredevilBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 				Basic:         true,
 				Raw:           raw,
 				Start:         &start,
+				SharedHits:    sharedHits,
 				Context:       cast,
 			}, nowMS)
 		}
 		if enh {
 			self.RemoveBuffByTemplate(a, 391111, nowMS)
 		}
-		t.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	t.spend(a, self, slot, nowMS)
@@ -390,6 +648,9 @@ func (t *DaredevilBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		return true
 	}
 	if slot == 10 {
+		t.erase(a, self, nowMS, func(p geometry.Point) bool {
+			return geometry.InStrip(p, start, dest, 480, 120)
+		})
 		emitSkillScene(a, self, 391401, start, dest, 0)
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 391411,
@@ -414,10 +675,16 @@ func (t *DaredevilBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		}
 		pos := cur.PositionAt(dueMS)
 		emitSkillScene(ar, cur, 391301, pos, pos, 0)
-		for _, tgt := range areaEnemyTargets(ar, cur, pos, 192, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 192 {
+				continue
+			}
 			dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.06"), combatmath.SchoolPhysical, 391301, dueMS)
 			applyBuffIDs(ar, cur, tgt, dueMS, 391302)
 		}
+		t.erase(ar, cur, dueMS, func(p geometry.Point) bool {
+			return geometry.Dist(pos, p) <= 240
+		})
 		applyBuffIDs(ar, cur, cur, dueMS, 391303, 391305, 391306, 391307, 391308)
 		t.emitCD(ar, cur, 0, true, dueMS)
 		cur.SyncSpeed(ar, dueMS)

@@ -40,16 +40,22 @@ const (
 	ShieldTrue ShieldSchool = "true"
 )
 
+// RulesetSource defines the balance ruleset version matching Python combat_math.RULESET_SOURCE.
+const RulesetSource = "balance_v1_provisional"
+
+// DefaultArmorConstant matches Python combat_math.K = Decimal('300').
+var DefaultArmorConstant = pycompat.MustDecimal("300")
+
 var (
-	zeroDec      = pycompat.MustDecimal("0")
-	oneDec       = pycompat.MustDecimal("1")
-	twoDec       = pycompat.MustDecimal("2")
-	threeDec     = pycompat.MustDecimal("3")
-	k300Dec      = pycompat.MustDecimal("300")
-	milliDec     = pycompat.MustDecimal("0.001")
-	cdrCapDec    = pycompat.MustDecimal("0.50")
-	minSpeedDec  = pycompat.MustDecimal("0.25")
-	thousandDec  = pycompat.MustDecimal("1000")
+	zeroDec     = pycompat.MustDecimal("0")
+	oneDec      = pycompat.MustDecimal("1")
+	twoDec      = pycompat.MustDecimal("2")
+	threeDec    = pycompat.MustDecimal("3")
+	k300Dec     = pycompat.MustDecimal("300")
+	milliDec    = pycompat.MustDecimal("0.001")
+	cdrCapDec   = pycompat.MustDecimal("0.50")
+	minSpeedDec = pycompat.MustDecimal("0.25")
+	thousandDec = pycompat.MustDecimal("1000")
 )
 
 // ErrUnresolvedFormula marks a branch missing required semantic parameters.
@@ -508,6 +514,7 @@ func (c *Calculator) ApplyDamage(
 			Overkill:        cloneDec(qZero),
 			Killed:          false,
 			Shields:         remaining,
+			BrokenShieldIDs: []string{},
 		}, nil
 	}
 
@@ -517,7 +524,7 @@ func (c *Calculator) ApplyDamage(
 			matching = append(matching, s)
 		}
 	}
-	sort.Slice(matching, func(i, j int) bool {
+	sort.SliceStable(matching, func(i, j int) bool {
 		iAll := matching[i].School == ShieldAll
 		jAll := matching[j].School == ShieldAll
 		if iAll != jAll {
@@ -532,7 +539,7 @@ func (c *Calculator) ApplyDamage(
 	left := cloneDec(potential)
 	absorbed := cloneDec(zeroDec)
 	brokenSet := make(map[string]struct{})
-	var brokenIDs []string
+	brokenIDs := make([]string, 0)
 
 	for _, s := range matching {
 		used := cloneDec(s.Remaining)
@@ -553,7 +560,7 @@ func (c *Calculator) ApplyDamage(
 			brokenIDs = append(brokenIDs, s.ShieldID)
 			brokenSet[s.ShieldID] = struct{}{}
 		} else {
-			remaining[idxByID[s.ShieldID]].Remaining = &newAmt
+			remaining[idxByID[s.ShieldID]].Remaining = cloneDec(&newAmt)
 		}
 		if left.Cmp(zeroDec) == 0 {
 			break

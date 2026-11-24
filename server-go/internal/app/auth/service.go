@@ -299,7 +299,6 @@ func (s *Service) RefreshSession(ctx context.Context, cookie string) (Result, er
 	cookieExpires := now.Add(s.cfg.CookieTTL)
 	tokenExpires := now.Add(s.cfg.LoginTokenTTL)
 
-	q := sqlcdb.New(s.pool)
 	err = pgstore.WithTx(ctx, s.pool, func(ctx context.Context, txq *sqlcdb.Queries) error {
 		if _, err := txq.ExtendSessionByCookie(ctx, sqlcdb.ExtendSessionByCookieParams{
 			Cookie:    cookie,
@@ -320,7 +319,6 @@ func (s *Service) RefreshSession(ctx context.Context, cookie string) (Result, er
 	if err != nil {
 		return Result{}, fmt.Errorf("refresh session: %w", err)
 	}
-	_ = q
 
 	entry.ExpiresAt = cookieExpires
 	s.cache.PutSession(entry)
@@ -447,6 +445,16 @@ func (s *Service) ResolveToken(ctx context.Context, token string) (session.Sessi
 			return session.SessionEntry{}, false, nil
 		}
 		return session.SessionEntry{}, false, fmt.Errorf("lookup session by token: %w", err)
+	}
+	user, err := q.GetUserByUsername(ctx, row.Username)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return session.SessionEntry{}, false, nil
+		}
+		return session.SessionEntry{}, false, fmt.Errorf("lookup session user: %w", err)
+	}
+	if user.Disabled {
+		return session.SessionEntry{}, false, nil
 	}
 	entry := session.SessionEntry{
 		Token:     row.Token,

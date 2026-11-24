@@ -63,12 +63,12 @@ type BuffInstance struct {
 	DamageReduction   *apd.Decimal
 	OnExpire          func(a *Arena, target *TankActor, buff *BuffInstance)
 
-	xmlCached    bool
-	xmlEffValA   *apd.Decimal
-	xmlStackAdd  *apd.Decimal
-	xmlCoolTime  int64 `arena:"non_deadline"`
-	xmlTimeValA  *apd.Decimal
-	xmlHasTimeA  bool
+	xmlCached   bool
+	xmlEffValA  *apd.Decimal
+	xmlStackAdd *apd.Decimal
+	xmlCoolTime int64 `arena:"non_deadline"`
+	xmlTimeValA *apd.Decimal
+	xmlHasTimeA bool
 }
 
 // CooldownSlot tracks skill cooldown or multi-charge recovery in a slot (0, 1, 2, 4, 10).
@@ -84,49 +84,65 @@ type CooldownSlot struct {
 
 // TankActorConfig configures constructing a TankActor without global singletons.
 type TankActorConfig struct {
-	ID             int
-	AcctID         uint32
-	Name           string
-	TankID         int
-	TankLevel      int
-	TankStrength   int
-	Camp           int
-	Human          bool
-	IsSummon       bool
-	IsNPC          bool
-	OwnerID        int
-	BasicSkillID   int
-	Position       geometry.IntPoint
-	RespawnDelayMS int64 `arena:"non_deadline"`
-	Stats          gamedata.Row
-	Behavior       TankBehavior
+	ID                    int
+	AcctID                uint32
+	Name                  string
+	TankID                int
+	TankLevel             int
+	TankStrength          int
+	Camp                  int
+	SpawnIndex            int
+	Human                 bool
+	IsSummon              bool
+	IsNPC                 bool
+	IsRobo                bool
+	IsMapObject           bool
+	IsMapTurret           bool
+	IsBase                bool
+	OwnerID               int
+	BasicSkillID          int
+	SkillDamageMultiplier float64
+	Position              geometry.IntPoint
+	RespawnDelayMS        int64 `arena:"non_deadline"`
+	Stats                 gamedata.Row
+	Behavior              TankBehavior
+	NPCTemplateID         int
+	Loadout               *LoadoutInfo
+	Guild                 *GuildBuild
+	BattleLevel           *BattleLevelState
 }
 
 // TankActor holds per-actor combat state and delegates kit mechanics to Behavior.
 // No raw time.Time/Timer/Ticker or unannotated timestamp fields are allowed (verified via reflection).
 type TankActor struct {
-	ID           int
-	AcctID       uint32
-	Name         string
-	TankID       int
-	TankLevel    int
-	TankStrength int
-	Camp         int
-	Human        bool
-	InRoom       bool
-	IsSummon     bool
-	IsNPC        bool
-	OwnerID      int
-	BasicSkillID int
+	ID                    int
+	AcctID                uint32
+	Name                  string
+	TankID                int
+	TankLevel             int
+	TankStrength          int
+	Camp                  int
+	SpawnIndex            int
+	Human                 bool
+	InRoom                bool
+	IsSummon              bool
+	IsNPC                 bool
+	IsRobo                bool
+	IsMapObject           bool
+	IsMapTurret           bool
+	IsBase                bool
+	OwnerID               int
+	BasicSkillID          int
+	SkillDamageMultiplier float64
 
-	Stats  gamedata.Row
-	HP     *apd.Decimal
-	MaxHP  *apd.Decimal
-	MP     int
-	MaxMP  int
-	Alive  bool
-	Kills  int
-	Deaths int
+	Stats   gamedata.Row
+	HP      *apd.Decimal
+	MaxHP   *apd.Decimal
+	MP      int
+	MaxMP   int
+	Alive   bool
+	Kills   int
+	Deaths  int
 	Assists int
 
 	Position geometry.IntPoint
@@ -138,31 +154,117 @@ type TankActor struct {
 	RespawnAt      Deadline
 	RespawnDelayMS int64 `arena:"non_deadline"`
 
-	LastSpeed        int64
-	LastInterval     int64
-	SpeedLockID      uint32
-	DashID           uint32
-	NoelBoxID        int
-	UntargetableFlag bool
-	DamageImmuneFlag bool
+	LastSpeed            int64
+	LastInterval         int64
+	SpeedLockID          uint32
+	DashID               uint32
+	NoelBoxID            int
+	UntargetableFlag     bool
+	DamageImmuneFlag     bool
+	HasDamageCredit      bool
+	DamageCreditID       int
+	DamageCreditGen      int
+	CaoCaoHostageOwnerID int
+	CaoCaoHostageGen     int
+	CaoCaoHostageEnd     Deadline
+	DraculaRitualActive  bool
+	DoraTravel           uint32
+	PortalExitID         int
+	PortalSafeUntil      Deadline
+	PKSafeUntil          Deadline
+	RepairReadyAt        Deadline
+	DeathFloor           int64                          `arena:"non_deadline"`
+	TeleportHook         func(a *Arena, act *TankActor) `arena:"non_deadline"`
+	MapShieldHits        int
+	MapAmmoTemplate      int
+	MapAmmoRemaining     int
+	MapAmmoLastMS        int64 `arena:"non_deadline"`
+	MapAmmoLastSkill     int
 
 	Cooldowns    *pycompat.OrderedMap[int, *CooldownSlot]
 	Buffs        *pycompat.OrderedMap[uint32, *BuffInstance]
 	BuffVersions map[int]int
 	BuffSources  map[int]int
 	Shields      []combatmath.Shield
+	AthenaShield *AthenaShieldGrant
+
+	NPCTemplateID int
+	Loadout       *LoadoutInfo
+	Crystal       *CrystalCombat
+	Guild         *GuildActorState
+	BattleLevel   *BattleLevelState
 
 	Behavior TankBehavior
 }
 
+// IsChannelingOrReady reports whether the actor's behavior is currently winding up or channeling a skill.
+func (t *TankActor) IsChannelingOrReady() bool {
+	if t.Behavior == nil {
+		return false
+	}
+	if p, ok := t.Behavior.(interface{ IsChanneling() bool }); ok && p.IsChanneling() {
+		return true
+	}
+	if p, ok := t.Behavior.(interface{ IsReady() bool }); ok && p.IsReady() {
+		return true
+	}
+	if p, ok := t.Behavior.(interface{ IsPortalIneligible() bool }); ok && p.IsPortalIneligible() {
+		return true
+	}
+	return false
+}
+
+// AthenaShieldGrant tracks absorption on an Athena 359201 shield for MP refunding.
+type AthenaShieldGrant struct {
+	OwnerID    int
+	Generation int
+	Step       *apd.Decimal
+	Absorbed   *apd.Decimal
+}
+
 // NewTankActor builds a TankActor initialized from stats and config.
 func NewTankActor(cfg TankActorConfig) *TankActor {
-	hp := statDecimalOrDefault(cfg.Stats, "iHp", "1000")
-	baseSpeed := statIntOrDefault(cfg.Stats, "iSpeed", 180)
-	baseInterval := statIntOrDefault(cfg.Stats, "iFireInterv", 1000)
+	stats := cfg.Stats
+	var crystal *CrystalCombat
+	if cfg.Loadout != nil {
+		if stats != nil && LoadoutEligible(cfg.ID, *cfg.Loadout) {
+			stats = stats.Clone()
+			dc := pycompat.NewDecimalContext()
+			ApplyCrystalFlat(dc, stats, cfg.Loadout.Crystals)
+			if MilitaryEquipped(cfg.ID, *cfg.Loadout) {
+				ApplyMilitaryFlatRow(dc, stats, cfg.Loadout.MilitaryAttrs)
+			}
+		}
+		crystal = NewCrystalCombat(*cfg.Loadout, 0)
+	}
+	var guildState *GuildActorState
+	if cfg.Guild != nil {
+		objID, botVer := 0, 0
+		if cfg.Loadout != nil {
+			objID = cfg.Loadout.ObjectID
+			botVer = cfg.Loadout.BotLoadoutVersion
+		}
+		eligible := IsGuildEligible(cfg.ID, cfg.IsNPC || cfg.NPCTemplateID != 0, cfg.Human, objID, botVer)
+		var cdr *apd.Decimal
+		if cfg.Loadout != nil {
+			cdr = MilitaryCooldownRate(pycompat.NewDecimalContext(), cfg.ID, *cfg.Loadout)
+		}
+		guildState = &GuildActorState{
+			Build:        *cfg.Guild,
+			Eligible:     eligible,
+			CooldownRate: cdr,
+		}
+	}
+	bl := cfg.BattleLevel
+	if bl == nil {
+		bl = NewBattleLevelState()
+	}
+	hp := statDecimalOrDefault(stats, "iHp", "1000")
+	baseSpeed := statIntOrDefault(stats, "iSpeed", 180)
+	baseInterval := statIntOrDefault(stats, "iFireInterv", 1000)
 	basicSkill := cfg.BasicSkillID
 	if basicSkill == 0 {
-		basicSkill = int(statIntOrDefault(cfg.Stats, "nCommonSkillId", 1000001))
+		basicSkill = int(statIntOrDefault(stats, "nCommonSkillId", 1000001))
 	}
 	respawnDelay := cfg.RespawnDelayMS
 	if respawnDelay == 0 {
@@ -182,34 +284,82 @@ func NewTankActor(cfg TankActorConfig) *TankActor {
 		}
 	}
 	return &TankActor{
-		ID:             cfg.ID,
-		AcctID:         cfg.AcctID,
-		Name:           cfg.Name,
-		TankID:         cfg.TankID,
-		TankLevel:      cfg.TankLevel,
-		TankStrength:   cfg.TankStrength,
-		Camp:           cfg.Camp,
-		Human:          cfg.Human,
-		InRoom:         true,
-		IsSummon:       cfg.IsSummon,
-		IsNPC:          cfg.IsNPC,
-		OwnerID:        cfg.OwnerID,
-		BasicSkillID:   basicSkill,
-		Stats:          cfg.Stats,
-		HP:             cloneDecimal(hp),
-		MaxHP:          cloneDecimal(hp),
-		Alive:          true,
-		Position:       cfg.Position,
-		Spawn:          cfg.Position,
-		LastSpeed:      baseSpeed,
-		LastInterval:   baseInterval,
-		RespawnDelayMS: respawnDelay,
-		Cooldowns:      cooldowns,
-		Buffs:          pycompat.NewOrderedMap[uint32, *BuffInstance](8),
-		BuffVersions:   make(map[int]int),
-		BuffSources:    make(map[int]int),
-		Behavior:       beh,
+		ID:                    cfg.ID,
+		AcctID:                cfg.AcctID,
+		Name:                  cfg.Name,
+		TankID:                cfg.TankID,
+		TankLevel:             cfg.TankLevel,
+		TankStrength:          cfg.TankStrength,
+		Camp:                  cfg.Camp,
+		SpawnIndex:            cfg.SpawnIndex,
+		Human:                 cfg.Human,
+		InRoom:                true,
+		IsSummon:              cfg.IsSummon,
+		IsNPC:                 cfg.IsNPC,
+		IsRobo:                cfg.IsRobo,
+		IsMapObject:           cfg.IsMapObject,
+		IsMapTurret:           cfg.IsMapTurret,
+		IsBase:                cfg.IsBase,
+		OwnerID:               cfg.OwnerID,
+		BasicSkillID:          basicSkill,
+		SkillDamageMultiplier: cfg.SkillDamageMultiplier,
+		Stats:                 stats,
+		HP:                    cloneDecimal(hp),
+		MaxHP:                 cloneDecimal(hp),
+		Alive:                 true,
+		Position:              cfg.Position,
+		Spawn:                 cfg.Position,
+		LastSpeed:             baseSpeed,
+		LastInterval:          baseInterval,
+		RespawnDelayMS:        respawnDelay,
+		Cooldowns:             cooldowns,
+		Buffs:                 pycompat.NewOrderedMap[uint32, *BuffInstance](8),
+		BuffVersions:          make(map[int]int),
+		BuffSources:           make(map[int]int),
+		NPCTemplateID:         cfg.NPCTemplateID,
+		Loadout:               cfg.Loadout,
+		Crystal:               crystal,
+		Guild:                 guildState,
+		BattleLevel:           bl,
+		Behavior:              beh,
 	}
+}
+
+// RefreshStatsOpts builds RefreshStatsOptions for BattleLevels stat rebuilds.
+func (t *TankActor) RefreshStatsOpts(a *Arena) *RefreshStatsOptions {
+	if t == nil || (t.Loadout == nil && t.Guild == nil) {
+		return nil
+	}
+	opts := &RefreshStatsOptions{Loadout: t.Loadout}
+	if a != nil && t.Guild != nil && t.Guild.Eligible {
+		build := t.Guild.Build
+		opts.ApplyGuildPassive = func(stats gamedata.Row) {
+			ApplyGuildPassives(a.Catalog, a.DecCtx, stats, build)
+		}
+	}
+	return opts
+}
+
+// SkillCooldown computes the effective cooldown duration (ms) applying Crystal, MilitaryRank, and BattleLevel CDR.
+func (t *TankActor) SkillCooldown(a *Arena, durationMS int64, slot int) int64 {
+	if a == nil || t == nil {
+		return durationMS
+	}
+	hasCharge := false
+	if slot == 1 || slot == 2 || slot == 10 {
+		if cd, ok := t.Cooldowns.Get(slot); ok && cd != nil && cd.Charges != nil {
+			hasCharge = true
+		}
+	}
+	enabled := BattleLevelsEnabledForActor(a, t)
+	bl := 1
+	if t.BattleLevel != nil && t.BattleLevel.Level > 0 {
+		bl = t.BattleLevel.Level
+	}
+	if t.Crystal != nil {
+		return t.Crystal.Cooldown(a, t, durationMS, slot, hasCharge, enabled, bl)
+	}
+	return BattleLevelCooldown(a.Catalog, a.DecCtx, durationMS, slot, hasCharge, enabled, bl)
 }
 
 // SetCooldown updates a cooldown slot end timestamp and skill ID.
@@ -236,6 +386,47 @@ func (t *TankActor) CooldownEnd(slot int) int64 {
 	return cs.End.AtMS
 }
 
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *TankActor) CooldownPacket(a *Arena, slot int, nowMS int64) Packet {
+	if t.Behavior != nil {
+		if pkt := t.Behavior.CooldownPacket(a, t, slot, nowMS); pkt != nil {
+			return *pkt
+		}
+	}
+	skillID := 0
+	count := int8(-1)
+	var endMS, nextChargeMS uint64
+	if t.Cooldowns != nil {
+		if cd, ok := t.Cooldowns.Get(slot); ok {
+			skillID = cd.SkillID
+			if cd.Charges != nil {
+				count = int8(cd.Charges.Available)
+			}
+			if cd.End.Active && cd.End.AtMS > nowMS {
+				endMS = uint64(cd.End.AtMS)
+			}
+			if cd.NextCharge.Active && cd.NextCharge.AtMS > nowMS {
+				nextChargeMS = uint64(cd.NextCharge.AtMS)
+			}
+		}
+	}
+	if skillID == 0 {
+		switch slot {
+		case 0:
+			skillID = t.BasicSkillID
+		case 1:
+			skillID = int(statIntOrDefault(t.Stats, "nSkill1", 0))
+		case 2:
+			skillID = int(statIntOrDefault(t.Stats, "nSkill2", 0))
+		case 3:
+			skillID = int(statIntOrDefault(t.Stats, "nSkill3", 0))
+		case 10:
+			skillID = int(statIntOrDefault(t.Stats, "nSkill4", 0))
+		}
+	}
+	return EncodeCooldown(uint32(skillID), uint8(slot), count, endMS, nextChargeMS, uint32(t.ID))
+}
+
 // BuffByTemplate returns the active BuffInstance for templateID at nowMS, if present.
 func (t *TankActor) BuffByTemplate(templateID int, nowMS int64) (*BuffInstance, bool) {
 	for _, b := range t.Buffs.Values() {
@@ -247,11 +438,36 @@ func (t *TankActor) BuffByTemplate(templateID int, nowMS int64) (*BuffInstance, 
 }
 
 // RemoveBuffByTemplate removes any buff matching templateID and returns whether one was removed.
+// Matches tank_actions.remove_buff: even when already expired/absent, clears stale shields/versions and calls SyncSpeed.
 func (t *TankActor) RemoveBuffByTemplate(a *Arena, templateID int, nowMS int64) bool {
 	for _, b := range t.Buffs.Values() {
 		if b.TemplateID == templateID {
 			return t.RemoveBuff(a, b.InstID, nowMS)
 		}
+	}
+	t.BuffVersions[templateID]++
+	shieldKey := strconv.Itoa(templateID)
+	removedShield := false
+	kept := t.Shields[:0]
+	for _, s := range t.Shields {
+		if s.ShieldID == shieldKey {
+			removedShield = true
+			continue
+		}
+		kept = append(kept, s)
+	}
+	t.Shields = kept
+	if removedShield && a != nil {
+		a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, ValueEvent{
+			Owner: uint32(t.ID),
+			Value: t.activeShieldCeil(a.DecCtx, nowMS),
+		})
+	}
+	if templateID == 359201 {
+		t.AthenaShield = nil
+	}
+	if a != nil {
+		t.SyncSpeed(a, nowMS)
 	}
 	return false
 }
@@ -307,7 +523,7 @@ func (t *TankActor) PrepareDisplacement(a *Arena, nowMS int64, interrupt, cancel
 	if cancelMotion && motion != nil {
 		pos := t.PositionAt(nowMS)
 		if (motion.Kind != 0 || forcedUntil > nowMS) && motion.End.AtMS > nowMS {
-			clipped := t.StopPosition(a, nowMS, false)
+			clipped := t.PeekStopPosition(a, nowMS)
 			pos = geometry.Point{X: float64(clipped.X), Y: float64(clipped.Y)}
 		}
 		resPos := geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
@@ -319,7 +535,7 @@ func (t *TankActor) PrepareDisplacement(a *Arena, nowMS int64, interrupt, cancel
 		}
 	} else if motion != nil && (motion.Kind != 0 || forcedUntil > nowMS) && motion.End.AtMS > nowMS {
 		cur := t.PositionAt(nowMS)
-		stopped := t.StopPosition(a, nowMS, false)
+		stopped := t.PeekStopPosition(a, nowMS)
 		curInt := geometry.IntPoint{X: int(pycompat.Round(cur.X)), Y: int(pycompat.Round(cur.Y))}
 		if stopped != curInt {
 			t.Position = stopped
@@ -336,6 +552,13 @@ func (t *TankActor) PrepareDisplacement(a *Arena, nowMS int64, interrupt, cancel
 
 // PositionAt computes the interpolated actor position at nowMS matching tank_actions.position_at.
 func (t *TankActor) PositionAt(nowMS int64) geometry.Point {
+	if po, ok := t.Behavior.(interface {
+		PositionOverride(int64) (geometry.Point, bool)
+	}); ok {
+		if pt, ok2 := po.PositionOverride(nowMS); ok2 {
+			return pt
+		}
+	}
 	if t.Motion == nil {
 		return geometry.Point{X: float64(t.Position.X), Y: float64(t.Position.Y)}
 	}
@@ -376,16 +599,29 @@ func (t *TankActor) SetMotion(a *Arena, start, dest geometry.Point, speed float6
 		Direction: dir,
 		Kind:      kind,
 	}
-	scene := a.QueueSceneUpdate()
-	scene.Moves = append(scene.Moves, MoveEvent{
-		Owner:     uint32(t.ID),
-		X:         roundToInt16(startPt.X),
-		Y:         roundToInt16(startPt.Y),
-		Speed:     roundToInt16(speed),
-		Direction: dir,
-		Kind:      kind,
-	})
+	if dir != 8 {
+		scene := a.QueueSceneUpdate()
+		scene.Moves = append(scene.Moves, MoveEvent{
+			Owner:     uint32(t.ID),
+			X:         roundToInt16(startPt.X),
+			Y:         roundToInt16(startPt.Y),
+			Speed:     roundToInt16(speed),
+			Direction: dir,
+			Kind:      kind,
+		})
+	}
 	return duration
+}
+
+// PeekStopPosition computes the clipped stop coordinate at nowMS without mutating t.Position or t.Motion,
+// matching the pure query tank_actions.stop_position.
+func (t *TankActor) PeekStopPosition(a *Arena, nowMS int64) geometry.IntPoint {
+	posPt := t.PositionAt(nowMS)
+	origin := posPt
+	if t.Motion != nil {
+		origin = t.Motion.Start
+	}
+	return a.ClipMotion(origin, posPt, nowMS)
 }
 
 // StopPosition stops active motion at the current clipped position and optionally emits S1554.
@@ -427,7 +663,7 @@ func (t *TankActor) AddMP(a *Arena, delta int, forceEmit bool) {
 // Cleanse removes all harmful buffs (iAspect == "-1" or cleansable marks) from t.
 func (t *TankActor) Cleanse(a *Arena, nowMS int64) {
 	for _, b := range t.Buffs.Values() {
-		cleanse := b.TemplateID == 344207 || b.TemplateID == 344211 || b.TemplateID == 368305 || b.TemplateID == 368405
+		cleanse := (b.TemplateID == 344207 || b.TemplateID == 344211 || b.TemplateID == 368305 || b.TemplateID == 368405) && b.SourceID != t.ID
 		if !cleanse && a.Catalog != nil {
 			if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
 				cleanse = strings.TrimSpace(row["iAspect"]) == "-1"
@@ -435,6 +671,16 @@ func (t *TankActor) Cleanse(a *Arena, nowMS int64) {
 		}
 		if cleanse {
 			t.RemoveBuff(a, b.InstID, nowMS)
+		}
+	}
+	if a != nil {
+		for _, other := range a.ActorsInOrder() {
+			if other.IsNPC && other.NPCTemplateID != 0 {
+				continue
+			}
+			if obs, ok := other.Behavior.(CleanseTargetObserver); ok {
+				obs.OnTargetCleanse(a, other, t, nowMS)
+			}
 		}
 	}
 }
@@ -459,7 +705,7 @@ func (t *TankActor) FreezeCooldowns(deltaMS int64) {
 
 // InStasis reports whether this actor is currently in stasis (via StasisProvider, NoelBox hold, or buff 357402).
 func (t *TankActor) InStasis(nowMS int64) bool {
-	if t.NoelBoxID != 0 {
+	if t.NoelBoxID != 0 || t.DoraTravel != 0 {
 		return true
 	}
 	if sp, ok := t.Behavior.(StasisProvider); ok && sp.InStasis(nowMS) {
@@ -486,6 +732,12 @@ func (t *TankActor) BuffTypes(a *Arena, nowMS int64) map[int]struct{} {
 	var types map[int]struct{}
 	for _, b := range t.Buffs.Values() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
+			continue
+		}
+		if a != nil && a.MapID == 40002 && b.TemplateID >= 483 && b.TemplateID <= 489 {
+			continue // World Boss energy is handled as flat attack bonus plus 5%.
+		}
+		if IsGuildPassiveBuff(b.TemplateID) || IsGuildWeakenBuff(b.TemplateID) {
 			continue
 		}
 		if b.EffectType != 0 {
@@ -543,17 +795,42 @@ func (b *BuffInstance) populateXMLCache(a *Arena) {
 	}
 }
 
+func (t *TankActor) baseUntargetable(a *Arena, nowMS int64) bool {
+	if !t.Alive || t.InStasis(nowMS) || t.UntargetableFlag {
+		return true
+	}
+	if t.HasBuff(358902, nowMS) {
+		types := t.BuffTypes(a, nowMS)
+		if _, hasTrueSight := types[32]; !hasTrueSight {
+			return true
+		}
+	}
+	return false
+}
+
 // IsUntargetable reports whether this actor cannot be directly targeted.
 func (t *TankActor) IsUntargetable(a *Arena, nowMS int64) bool {
-	if !t.Alive || t.InStasis(nowMS) || t.UntargetableFlag {
+	if t.baseUntargetable(a, nowMS) {
 		return true
 	}
 	return t.Behavior.IsUntargetable(a, t, nowMS)
 }
 
+// AreaWhileUntargetableProvider allows a behavior (e.g. Doraemon flight) to remain
+// area-targetable while its own IsUntargetable returns true.
+type AreaWhileUntargetableProvider interface {
+	AreaTargetableWhileUntargetable(a *Arena, self *TankActor, nowMS int64) bool
+}
+
 // IsAreaTargetable reports whether area skills can hit this actor.
 func (t *TankActor) IsAreaTargetable(a *Arena, nowMS int64) bool {
-	if !t.Alive || t.InStasis(nowMS) {
+	if t.baseUntargetable(a, nowMS) {
+		return false
+	}
+	if p, ok := t.Behavior.(AreaWhileUntargetableProvider); ok && p.AreaTargetableWhileUntargetable(a, t, nowMS) {
+		return t.Behavior.IsAreaTargetable(a, t, nowMS)
+	}
+	if t.Behavior.IsUntargetable(a, t, nowMS) {
 		return false
 	}
 	return t.Behavior.IsAreaTargetable(a, t, nowMS)
@@ -575,8 +852,14 @@ func (t *TankActor) CCImmune(a *Arena, slow bool, nowMS int64) bool {
 
 // DamageImmune reports whether this actor ignores incoming damage of school.
 func (t *TankActor) DamageImmune(a *Arena, src *TankActor, opts DamageOptions, nowMS int64) bool {
-	if t.DamageImmuneFlag || t.HasBuff(511202, nowMS) ||
+	if (a != nil && a.MapID == 40002 && t.HasBuff(10200994, nowMS)) || t.DamageImmuneFlag || (t.PKSafeUntil.Active && nowMS < t.PKSafeUntil.AtMS) || (t.PortalSafeUntil.Active && nowMS < t.PortalSafeUntil.AtMS) || t.HasBuff(511202, nowMS) ||
 		t.HasBuff(330132, nowMS) || t.HasBuff(353121, nowMS) || t.HasBuff(327222, nowMS) ||
+		t.HasBuff(303136, nowMS) || t.HasBuff(386312, nowMS) || t.HasBuff(312111, nowMS) ||
+		t.HasBuff(320101, nowMS) || t.HasBuff(326341, nowMS) || t.HasBuff(338103, nowMS) ||
+		t.HasBuff(348202, nowMS) || t.HasBuff(371111, nowMS) || t.HasBuff(336108, nowMS) ||
+		t.HasBuff(336507, nowMS) || t.HasBuff(336301, nowMS) || t.HasBuff(336311, nowMS) ||
+		t.HasBuff(344103, nowMS) || t.HasBuff(379202, nowMS) || t.HasBuff(379207, nowMS) ||
+		(!opts.Periodic && t.HasBuff(303111, nowMS)) ||
 		(opts.School == combatmath.SchoolPhysical && t.HasBuff(332205, nowMS)) ||
 		(opts.School == combatmath.SchoolEnergy && t.HasBuff(333301, nowMS)) ||
 		(opts.School == combatmath.SchoolTrue && t.HasBuff(330305, nowMS)) {
@@ -585,19 +868,153 @@ func (t *TankActor) DamageImmune(a *Arena, src *TankActor, opts DamageOptions, n
 	return t.Behavior.DamageImmune(a, t, src, opts, nowMS)
 }
 
+// Enemy selects the default enemy target matching tank_actions.enemy property.
+func (t *TankActor) Enemy(a *Arena, nowMS int64) *TankActor {
+	myPos := t.PositionAt(nowMS)
+	var best *TankActor
+	var bestDist float64
+	for _, cand := range a.ActorsInOrder() {
+		if cand.Camp == t.Camp {
+			continue
+		}
+		candPos := cand.PositionAt(nowMS)
+		d := geometry.Dist(myPos, candPos)
+		if best == nil {
+			best = cand
+			bestDist = d
+			continue
+		}
+		if best.Alive != cand.Alive {
+			if cand.Alive {
+				best = cand
+				bestDist = d
+			}
+			continue
+		}
+		candUntargetable := cand.IsUntargetable(a, nowMS)
+		bestUntargetable := best.IsUntargetable(a, nowMS)
+		if bestUntargetable != candUntargetable {
+			if !candUntargetable {
+				best = cand
+				bestDist = d
+			}
+			continue
+		}
+		if d < bestDist {
+			best = cand
+			bestDist = d
+		} else if d == bestDist && cand.ID < best.ID {
+			best = cand
+			bestDist = d
+		}
+	}
+	return best
+}
+
+// ProjectileBlockedInArena checks whether target dodges or blocks an incoming bullet.
+func (t *TankActor) ProjectileBlockedInArena(a *Arena, target *TankActor, basic bool, nowMS int64) bool {
+	if pd, ok := target.Behavior.(interface {
+		DodgeProjectile(*Arena, *TankActor, int64) bool
+	}); ok && pd.DodgeProjectile(a, target, nowMS) {
+		return true
+	}
+	return t.ProjectileBlocked(target, basic, nowMS)
+}
+
+// ProjectileBlocked checks whether target blocks incoming bullet matching tank_actions.projectile_blocked.
+func (t *TankActor) ProjectileBlocked(target *TankActor, basic bool, nowMS int64) bool {
+	if basic && target.HasBuff(332206, nowMS) {
+		return true
+	}
+	for _, b := range []int{323401, 382121, 334212, 341401, 318402} {
+		if target.HasBuff(b, nowMS) {
+			return true
+		}
+	}
+	return false
+}
+
+// DefenseBuff reports whether templateID is considered a defensive buff matching tank_actions.defense_buff.
+func DefenseBuff(a *Arena, templateID int) bool {
+	switch templateID {
+	case 350302, 367406, 368302, 314101, 383323, 381307:
+		return true
+	case 331224, 363309, 304302, 304312, 307303, 323122, 321302, 322214, 322305,
+		338105, 338306, 364303, 365403, 380147, 380401, 311312, 347104, 347303,
+		339204, 339113, 318202, 336401, 336503, 344110, 344113, 335315, 8190103,
+		8190421, 8190422, 356112:
+		return true
+	}
+	if (templateID >= 328231 && templateID <= 328235) ||
+		(templateID >= 316311 && templateID <= 316314) ||
+		(templateID >= 316321 && templateID <= 316324) ||
+		(templateID >= 316331 && templateID <= 316334) {
+		return true
+	}
+	if a != nil && a.Catalog != nil {
+		if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(templateID)}); err == nil && row != nil {
+			effType, _ := strconv.Atoi(strings.TrimSpace(row["nEffectType"]))
+			typeParam, _ := strconv.Atoi(strings.TrimSpace(row["nTypeParam"]))
+			if effType == 201 && (typeParam == 2 || typeParam == 6 || typeParam == 7) {
+				if val := parseDecOrZero(row["fEffectValA"]); val.Sign() > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// StripDefenses removes all defensive buffs from this actor matching tank_actions.strip_defenses.
+func (t *TankActor) StripDefenses(a *Arena, nowMS int64) bool {
+	removedAny := false
+	for _, b := range t.Buffs.Values() {
+		if DefenseBuff(a, b.TemplateID) {
+			if t.RemoveBuff(a, b.InstID, nowMS) {
+				removedAny = true
+			}
+		}
+	}
+	if stripper, ok := t.Behavior.(DefenseStripper); ok {
+		stripper.StripDefenses(a, t, nowMS)
+	}
+	return removedAny
+}
+
 // Blocked reports whether action ("move" or "attack") is blocked by stasis, stun, charm, or root.
 func (t *TankActor) Blocked(a *Arena, action string, nowMS int64) bool {
+	if a != nil && a.MapID == 40002 && t.HasBuff(10200994, nowMS) {
+		return true
+	}
 	if !t.Alive || t.InStasis(nowMS) {
 		return true
 	}
-	if (action == "attack" || action == "basic") && a.ForcedBasicActor == t.ID {
-		return false
-	}
-	types := t.BuffTypes(a, nowMS)
-	if _, stun := types[30]; stun {
+	if t.DraculaRitualActive || (t.CaoCaoHostageOwnerID != 0 && t.CaoCaoHostageEnd.Active && t.CaoCaoHostageEnd.AtMS > nowMS) {
 		return true
 	}
-	if _, charm := types[62]; charm {
+	types := t.BuffTypes(a, nowMS)
+	forcedBasic := (action == "attack" || action == "basic") && a != nil && a.ForcedBasicActor == t.ID
+	charm := false
+	if forcedBasic {
+		for _, b := range t.Buffs.Values() {
+			if !b.End.Active || b.End.AtMS <= nowMS {
+				continue
+			}
+			if !b.xmlCached && a.Catalog != nil {
+				b.populateXMLCache(a)
+			}
+			if b.EffectType == 62 && b.TemplateID != 314304 {
+				charm = true
+				break
+			}
+		}
+	} else {
+		_, charm = types[62]
+	}
+	if _, stun := types[30]; stun || charm {
+		return true
+	}
+	if (action == "attack" || action == "basic") && t.HasBuff(320311, nowMS) {
 		return true
 	}
 	if action == "move" {
@@ -613,12 +1030,33 @@ func (t *TankActor) Blocked(a *Arena, action string, nowMS int64) bool {
 
 // SkillSealed reports whether slot is silenced or sealed at nowMS.
 func (t *TankActor) SkillSealed(a *Arena, slot int, nowMS int64) bool {
+	if a != nil && a.MapID == 40002 && t.HasBuff(10200994, nowMS) {
+		return true
+	}
 	if !t.Alive || t.InStasis(nowMS) {
 		return true
 	}
-	slotBit := map[int]int{0: 1, 1: 2, 2: 4, 10: 8}[slot]
+	if t.DraculaRitualActive || (t.CaoCaoHostageOwnerID != 0 && t.CaoCaoHostageEnd.Active && t.CaoCaoHostageEnd.AtMS > nowMS) {
+		return true
+	}
+	if t.HasBuff(314303, nowMS) && !(slot == 0 && a != nil && a.ForcedBasicActor == t.ID) {
+		return true
+	}
+	if ss, ok := t.Behavior.(SkillSealer); ok && ss.SkillSealed(a, t, slot, nowMS) {
+		return true
+	}
+	slotBit := map[int]int{0: 1, 1: 2, 2: 4, 10: 8, 4: 16}[slot]
+	if slotBit == 0 {
+		return false
+	}
 	for _, b := range t.Buffs.Values() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
+			continue
+		}
+		if a != nil && a.MapID == 40002 && b.TemplateID >= 483 && b.TemplateID <= 489 {
+			continue // World Boss energy is handled as flat attack bonus plus 5%.
+		}
+		if IsGuildPassiveBuff(b.TemplateID) || IsGuildWeakenBuff(b.TemplateID) {
 			continue
 		}
 		if !b.xmlCached && a.Catalog != nil {
@@ -643,23 +1081,54 @@ func (t *TankActor) SkillSealed(a *Arena, slot int, nowMS int64) bool {
 
 // Speed returns the effective movement speed in px/s at nowMS matching tank_actions._speed.
 func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
-	if !t.Alive || t.InStasis(nowMS) {
+	if t.InStasis(nowMS) {
 		return 0
 	}
 	types := t.BuffTypes(a, nowMS)
-	if _, root := types[36]; root || t.HasBuff(366801, nowMS) {
+	if _, root := types[36]; root || t.HasBuff(366801, nowMS) || t.DraculaRitualActive || (t.CaoCaoHostageOwnerID != 0 && t.CaoCaoHostageEnd.Active && t.CaoCaoHostageEnd.AtMS > nowMS) {
 		return 0
 	}
 	base := float64(statIntOrDefault(t.Stats, "iSpeed", 180))
 	bonusSum := 0.0
 	slowMin := 0.0
 	flat := 0.0
+	if t.Crystal != nil {
+		if cb := t.Crystal.Bonus(a.DecCtx, t.ID, []int{11}, 2); cb != nil && cb.Sign() != 0 {
+			if v, err := strconv.ParseFloat(cb.Text('f'), 64); err == nil {
+				bonusSum += v
+			}
+		}
+	}
 	for _, b := range t.Buffs.Values() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
+		if a != nil && a.MapID == 40002 && b.TemplateID >= 483 && b.TemplateID <= 489 {
+			continue // World Boss energy is handled as flat attack bonus plus 5%.
+		}
+		if IsGuildPassiveBuff(b.TemplateID) || IsGuildWeakenBuff(b.TemplateID) {
+			continue
+		}
 		if b.TemplateID == 30106 {
 			flat += 72
+			continue
+		}
+		if b.TemplateID == 50347 && b.EffectType == 201 && b.TypeParam == 11 {
+			if !b.xmlCached && a.Catalog != nil {
+				b.populateXMLCache(a)
+			}
+			if b.xmlEffValA != nil {
+				if v, err := strconv.ParseFloat(b.xmlEffValA.Text('f'), 64); err == nil {
+					flat += v
+				}
+			}
+			continue
+		}
+		if (b.TemplateID == 247 && t.IsNPC) || (b.TemplateID == 50311 && b.SourceID != 0) {
+			flat -= math.Min(100.0, base)
+			continue
+		}
+		if b.TemplateID == 391103 || b.TemplateID == 391104 || b.TemplateID == 391105 || b.TemplateID == 330122 {
 			continue
 		}
 		var delta *apd.Decimal
@@ -669,8 +1138,21 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 			if !b.xmlCached && a.Catalog != nil {
 				b.populateXMLCache(a)
 			}
-			if b.TemplateID == 362107 {
+			if b.TemplateID == 310122 {
+				delta = pycompat.MustDecimal("-0.4")
+			} else if b.TemplateID == 341212 {
+				stk := min(2, b.Stacks)
+				var mul apd.Decimal
+				_ = a.DecCtx.Mul(&mul, pycompat.MustDecimal("-0.3"), pycompat.DecimalFromInt(int64(stk)))
+				delta = &mul
+			} else if b.TemplateID == 384223 {
 				delta = pycompat.MustDecimal("-0.5")
+			} else if b.TemplateID == 362107 {
+				delta = pycompat.MustDecimal("-0.5")
+			} else if b.TemplateID == 350112 {
+				var mul apd.Decimal
+				_ = a.DecCtx.Mul(&mul, pycompat.MustDecimal("0.05"), pycompat.DecimalFromInt(int64(b.Stacks)))
+				delta = &mul
 			} else if b.EffectType == 201 && (b.TypeParam == 11 || b.TemplateID == 381203) && b.TemplateID != 358607 {
 				val := cloneDecimal(b.xmlEffValA)
 				if b.Stacks > 1 && b.xmlStackAdd != nil {
@@ -678,8 +1160,8 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 					_ = a.DecCtx.Mul(&mul, b.xmlStackAdd, pycompat.DecimalFromInt(int64(b.Stacks-1)))
 					_ = a.DecCtx.Add(val, val, &mul)
 				}
-				if b.xmlCoolTime > 0 && b.xmlHasTimeA && b.Started.Active {
-					steps := (nowMS - b.Started.AtMS) / b.xmlCoolTime
+				if b.TemplateID != 362107 && b.TemplateID != 384223 && b.xmlCoolTime > 0 && b.xmlHasTimeA && b.Started.Active {
+					steps := pycompat.FloorDiv(nowMS-b.Started.AtMS, b.xmlCoolTime)
 					var deltaT, changed apd.Decimal
 					_ = a.DecCtx.Mul(&deltaT, b.xmlTimeValA, pycompat.DecimalFromInt(steps))
 					_ = a.DecCtx.Add(&changed, val, &deltaT)
@@ -719,7 +1201,13 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 		}
 	}
 	mult := math.Max(0, 1.0+bonusSum+slowMin)
-	speed := float64(pycompat.Round(math.Max(0, base*mult+flat)))
+	rawSpeed := math.Max(0, base*mult+flat)
+	if wf := GuildWeakenFactor(a, t, map[int]bool{11: true}, nowMS); wf != nil {
+		if wff, err := strconv.ParseFloat(wf.Text('f'), 64); err == nil {
+			rawSpeed *= wff
+		}
+	}
+	speed := float64(pycompat.Round(rawSpeed))
 	if ov, ok := t.Behavior.(interface {
 		SpeedOverride(*Arena, *TankActor, int64) (float64, bool)
 	}); ok {
@@ -739,6 +1227,11 @@ var nonBuffedLoanTemplates = map[int]struct{}{
 // AttrBonus aggregates XML effect-201 buff modifiers and Behavior.AttrBonus across attributes.
 func (t *TankActor) AttrBonus(a *Arena, attrs []int, nowMS int64) *apd.Decimal {
 	total := pycompat.DecimalFromInt(0)
+	if t.Crystal != nil {
+		if cb := t.Crystal.Bonus(a.DecCtx, t.ID, attrs, 2); cb != nil && cb.Sign() != 0 {
+			_ = a.DecCtx.Add(total, total, cb)
+		}
+	}
 	hasAttr := func(param int) bool {
 		for _, attr := range attrs {
 			if attr == param {
@@ -754,6 +1247,12 @@ func (t *TankActor) AttrBonus(a *Arena, attrs []int, nowMS int64) *apd.Decimal {
 	}
 	for _, b := range t.Buffs.Values() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
+			continue
+		}
+		if a != nil && a.MapID == 40002 && b.TemplateID >= 483 && b.TemplateID <= 489 {
+			continue // World Boss energy is handled as flat attack bonus plus 5%.
+		}
+		if IsGuildPassiveBuff(b.TemplateID) || IsGuildWeakenBuff(b.TemplateID) {
 			continue
 		}
 		if _, skip := nonBuffedLoanTemplates[b.TemplateID]; skip {
@@ -786,7 +1285,7 @@ func (t *TankActor) AttrBonus(a *Arena, attrs []int, nowMS int64) *apd.Decimal {
 			_ = a.DecCtx.Add(amt, amt, &mul)
 		}
 		if b.xmlCoolTime > 0 && b.xmlHasTimeA && b.Started.Active {
-			steps := (nowMS - b.Started.AtMS) / b.xmlCoolTime
+			steps := pycompat.FloorDiv(nowMS-b.Started.AtMS, b.xmlCoolTime)
 			var deltaT, changed apd.Decimal
 			_ = a.DecCtx.Mul(&deltaT, b.xmlTimeValA, pycompat.DecimalFromInt(steps))
 			_ = a.DecCtx.Add(&changed, amt, &deltaT)
@@ -809,6 +1308,9 @@ func (t *TankActor) FireIntervalMS(a *Arena, nowMS int64) int64 {
 	bonus := t.AttrBonus(a, []int{10}, nowMS)
 	var factor, quo apd.Decimal
 	_ = a.DecCtx.Add(&factor, pycompat.DecimalFromInt(1), bonus)
+	if wf := GuildWeakenFactor(a, t, map[int]bool{10: true}, nowMS); wf != nil && wf.Cmp(pycompat.DecimalFromInt(1)) != 0 {
+		_ = a.DecCtx.Mul(&factor, &factor, wf)
+	}
 	minFactor := pycompat.MustDecimal("0.01")
 	if factor.Cmp(minFactor) < 0 {
 		factor.Set(minFactor)
@@ -856,6 +1358,39 @@ func (t *TankActor) CombatStat(a *Arena, key string, nowMS int64) *apd.Decimal {
 	if err != nil {
 		return base
 	}
+	if a != nil && a.MapID == 40002 && (key == "iAttack" || key == "iEgAtk") {
+		energyFlat := [...]int64{0, 400, 700, 1000, 1300, 1600, 2000, 2500}
+		energy := 0
+		for e := 7; e >= 1; e-- {
+			if t.HasBuff(482+e, nowMS) {
+				energy = e
+				break
+			}
+		}
+		if energy > 0 {
+			var next, pctBonus apd.Decimal
+			flatBonus := pycompat.DecimalFromInt(energyFlat[energy])
+			_ = a.DecCtx.Mul(&pctBonus, base, pycompat.MustDecimal("0.05"))
+			_ = a.DecCtx.Add(&next, val, flatBonus)
+			_ = a.DecCtx.Add(&next, &next, &pctBonus)
+			val = cloneDecimal(&next)
+		}
+	}
+	if attrs := combatStatAttrs(key); len(attrs) > 0 {
+		attrSet := make(map[int]bool, len(attrs))
+		for _, attr := range attrs {
+			attrSet[attr] = true
+		}
+		if wf := GuildWeakenFactor(a, t, attrSet, nowMS); wf != nil && wf.Cmp(pycompat.DecimalFromInt(1)) != 0 {
+			var weakened apd.Decimal
+			if err := a.DecCtx.Mul(&weakened, val, wf); err == nil {
+				val = &weakened
+				if lower != nil && val.Cmp(lower) < 0 {
+					val = lower
+				}
+			}
+		}
+	}
 	return val
 }
 
@@ -868,6 +1403,7 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 		return nil, false
 	}
 	effectType := spec.EffectType
+	effectValB := 0
 	durationMS := spec.DurationMS
 	stacksMax := 1
 	harmful := spec.Harmful
@@ -880,6 +1416,7 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 			if effectType == 0 {
 				effectType, _ = strconv.Atoi(strings.TrimSpace(row["nEffectType"]))
 			}
+			effectValB, _ = strconv.Atoi(strings.TrimSpace(row["fEffectValB"]))
 			if !spec.HasDuration {
 				durationMS, _ = strconv.ParseInt(strings.TrimSpace(row["iPersistTime"]), 10, 64)
 			}
@@ -896,9 +1433,52 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 	if spec.TemplateID == 327113 {
 		stacksMax = 6
 	}
-	isCC := spec.IsCC || effectType == 30 || effectType == 35 || effectType == 36 || effectType == 39 || effectType == 62 || effectType == 66 || effectType == 88 || spec.TemplateID == 357402 || spec.TemplateID == 381203
-	if harmful && (isCC || isSlow) && t.CCImmune(a, isSlow && !isCC, nowMS) {
+	isCC := spec.IsCC || effectType == 30 || effectType == 35 || effectType == 36 || effectType == 39 || effectType == 62 || effectType == 66 || effectType == 88 || spec.TemplateID == 357402 || spec.TemplateID == 381203 || isSlow
+	isChanneling := false
+	if p, ok := t.Behavior.(interface{ IsChanneling() bool }); ok {
+		isChanneling = p.IsChanneling()
+	}
+	silenceChuChannel := (effectType == 35 || effectType == 66) &&
+		(effectValB == 0 || (effectValB&8) != 0) &&
+		t.TankID == 10000112 &&
+		isChanneling
+	if harmful && isCC && !silenceChuChannel && t.CCImmune(a, isSlow && effectType == 201, nowMS) {
 		return nil, false
+	}
+	if DefenseBuff(a, spec.TemplateID) && (t.HasBuff(416315, nowMS) || t.HasBuff(416323, nowMS)) {
+		return nil, false
+	}
+	if harmful && isCC && durationMS > 0 {
+		if t.HasBuff(357103, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 1.25)
+		}
+		if t.HasBuff(323402, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.5)
+		}
+		if t.HasBuff(321304, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.5)
+		}
+		if t.HasBuff(326316, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.25)
+		}
+		if t.HasBuff(365404, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.7)
+		}
+		if t.HasBuff(308603, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.5)
+		}
+		if t.HasBuff(356111, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.5)
+		}
+		if t.HasBuff(318117, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.75)
+		}
+		if t.HasBuff(391308, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.75)
+		}
+		if t.HasBuff(367407, nowMS) {
+			durationMS = pycompat.Round(float64(durationMS) * 0.5)
+		}
 	}
 
 	var existing *BuffInstance
@@ -914,9 +1494,19 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 	} else if existing != nil && existing.End.Active && existing.End.AtMS > nowMS {
 		stacks = min(stacksMax, existing.Stacks+1)
 	}
-	instID := a.NewObjectID(ObjectTypeBuff)
+
+	reuse := spec.Refresh &&
+		existing != nil &&
+		existing.End.Active &&
+		existing.End.AtMS > nowMS &&
+		existing.SourceID == spec.SourceID &&
+		existing.Stacks == stacks
+
 	version := t.BuffVersions[spec.TemplateID] + 1
-	if existing != nil {
+	instID := a.NewObjectID(ObjectTypeBuff)
+	if reuse {
+		instID = existing.InstID
+	} else if existing != nil {
 		a.EmitPacket(EncodeBuffRemove(uint32(t.ID), existing.InstID))
 		t.Buffs.Delete(existing.InstID)
 	}
@@ -963,8 +1553,14 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 			curTarget.removeBuff(ar, instID, curMS, true)
 		})
 	}
-	dur32 := uint32(max64(0, durationMS))
-	a.EmitPacket(EncodeBuffAdd(uint32(t.ID), uint32(spec.TemplateID), instID, uint8(min(255, stacks)), uint32(spec.SourceID), dur32))
+	dur32 := uint32(durationMS)
+	if !reuse {
+		a.EmitPacket(EncodeBuffAdd(uint32(t.ID), uint32(spec.TemplateID), instID, uint8(min(255, stacks)), uint32(spec.SourceID), dur32))
+	} else if t.Human {
+		pkt := EncodeBuffUpdate(instID, dur32, uint8(min(255, stacks)))
+		pkt.ViewerID = t.ID
+		a.EmitPacket(pkt)
+	}
 
 	if effectType == 30 || effectType == 36 || spec.TemplateID == 357402 {
 		pos := t.StopPosition(a, nowMS, false)
@@ -981,7 +1577,14 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 		}
 	}
 	t.SyncSpeed(a, nowMS)
-	if harmful && isCC {
+	receivedControl := effectType == 30 || effectType == 36 ||
+		((effectType == 35 || effectType == 66) && (effectValB == 0 || (effectValB&8) != 0))
+	specialSilenceTank := false
+	switch t.TankID {
+	case 10000106, 10000111, 10000054, 10000057, 10000080, 10000091, 10000115, 10000055:
+		specialSilenceTank = true
+	}
+	if harmful && (receivedControl || (specialSilenceTank && (effectType == 35 || effectType == 66))) {
 		src, _ := a.Actor(spec.SourceID)
 		t.Behavior.OnControl(a, t, src, inst, nowMS)
 	}
@@ -1023,6 +1626,25 @@ func (t *TankActor) removeBuff(a *Arena, instID uint32, nowMS int64, expired boo
 	if inst.OnExpire != nil {
 		inst.OnExpire(a, t, inst)
 	}
+	if inst.TemplateID == 323301 {
+		t.RemoveBuffByTemplate(a, 323302, nowMS)
+		t.RemoveBuffByTemplate(a, 323303, nowMS)
+	}
+	if inst.TemplateID == 311201 {
+		t.RemoveBuffByTemplate(a, 311202, nowMS)
+		t.RemoveBuffByTemplate(a, 311203, nowMS)
+		t.RemoveBuffByTemplate(a, 311204, nowMS)
+	}
+	if inst.TemplateID == 359201 {
+		t.AthenaShield = nil
+	}
+	if inst.TemplateID == 30101 {
+		t.MapShieldHits = 0
+	}
+	if inst.TemplateID == 30102 {
+		t.RemoveBuffByTemplate(a, 30108, nowMS)
+		t.RemoveBuffByTemplate(a, 30109, nowMS)
+	}
 	t.Behavior.RemoveBuff(a, t, inst, nowMS)
 	t.SyncSpeed(a, nowMS)
 	return true
@@ -1041,16 +1663,28 @@ func (t *TankActor) SyncSpeed(a *Arena, nowMS int64) {
 				}
 			}
 			pos := t.PositionAt(nowMS)
-			if t.Motion != nil && t.Motion.End.AtMS > nowMS {
-				if t.Motion.Kind == 0 && t.ForcedUntil.Active && t.ForcedUntil.AtMS > nowMS {
-					posInt := t.StopPosition(a, nowMS, false)
-					pos = geometry.Point{X: float64(posInt.X), Y: float64(posInt.Y)}
-				}
-				a.EmitPacket(EncodeStopMove(a.SceneID, uint32(t.ID), roundToInt16(pos.X), roundToInt16(pos.Y)))
-				if t.Motion.Kind == 0 {
-					t.Position = geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
-					t.Motion = nil
-				}
+			if t.Motion != nil && t.Motion.Kind == 0 && t.ForcedUntil.Active && t.ForcedUntil.AtMS > nowMS && t.Motion.End.AtMS > nowMS {
+				posInt := t.PeekStopPosition(a, nowMS)
+				pos = geometry.Point{X: float64(posInt.X), Y: float64(posInt.Y)}
+			}
+			a.EmitPacket(EncodeStopMove(a.SceneID, uint32(t.ID), roundToInt16(pos.X), roundToInt16(pos.Y)))
+			if t.Motion != nil && t.Motion.Kind != 0 && t.Motion.End.AtMS > nowMS {
+				// Some kits report walking speed zero after starting a dash.
+				// Stop the old tween, then resume just its remaining path.
+				dist := geometry.Dist(t.Motion.Start, t.Motion.Dest)
+				denom := float64(max64(1, t.Motion.End.AtMS-t.Motion.Begin.AtMS))
+				velocity := max64(1, pycompat.Round(dist*1000.0/denom))
+				a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, MoveEvent{
+					Owner:     uint32(t.ID),
+					X:         roundToInt16(t.Motion.Dest.X),
+					Y:         roundToInt16(t.Motion.Dest.Y),
+					Speed:     roundToInt16(float64(velocity)),
+					Direction: t.Motion.Direction,
+					Kind:      t.Motion.Kind,
+				})
+			} else if t.Motion != nil {
+				t.Position = geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
+				t.Motion = nil
 			}
 		}
 		a.EmitPacket(EncodeAttrSync(t.AcctID, 1, int32(speed)))
@@ -1074,10 +1708,33 @@ func (t *TankActor) AddBuffShield(a *Arena, templateID int, amount *apd.Decimal,
 	if !t.Alive || t.InStasis(nowMS) || amount == nil {
 		return false
 	}
+	if t.HasBuff(382213, nowMS) {
+		return false
+	}
 	adj := cloneDecimal(amount)
+	if t.HasBuff(321114, nowMS) {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Mul(&tmp, adj, pycompat.MustDecimal("0.5"))
+		adj = &tmp
+	}
 	if t.HasBuff(375309, nowMS) {
 		var tmp apd.Decimal
 		_ = a.DecCtx.Mul(&tmp, adj, pycompat.MustDecimal("0.5"))
+		adj = &tmp
+	}
+	if t.HasBuff(376421, nowMS) {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Mul(&tmp, adj, pycompat.MustDecimal("0.5"))
+		adj = &tmp
+	}
+	if t.HasBuff(356322, nowMS) {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Mul(&tmp, adj, pycompat.MustDecimal("0.5"))
+		adj = &tmp
+	}
+	if t.HasBuff(361112, nowMS) {
+		var tmp apd.Decimal
+		_ = a.DecCtx.Mul(&tmp, adj, pycompat.MustDecimal("0.7"))
 		adj = &tmp
 	}
 	srcID := t.ID
@@ -1173,7 +1830,21 @@ func (t *TankActor) RestoreHP(a *Arena, raw *apd.Decimal, src *TankActor, nowMS 
 	if t.HasBuff(510610, nowMS) {
 		return combatmath.HealResult{}, nil
 	}
+	if hb, ok := t.Behavior.(interface {
+		HealBlocked(*Arena, *TankActor, int64) bool
+	}); ok && hb.HealBlocked(a, t, nowMS) {
+		return combatmath.HealResult{}, nil
+	}
 	amount := raw
+	if hm, ok := t.Behavior.(interface {
+		HealMultiplier(*Arena, *TankActor, int64) *apd.Decimal
+	}); ok {
+		if mult := hm.HealMultiplier(a, t, nowMS); mult != nil {
+			var tmp apd.Decimal
+			_ = a.DecCtx.Mul(&tmp, amount, mult)
+			amount = &tmp
+		}
+	}
 	if t.HasBuff(510901, nowMS) {
 		var tmp apd.Decimal
 		_ = a.DecCtx.Mul(&tmp, amount, pycompat.MustDecimal("1.3"))
@@ -1212,6 +1883,11 @@ func (t *TankActor) RestoreHP(a *Arena, raw *apd.Decimal, src *TankActor, nowMS 
 	if err != nil {
 		return combatmath.HealResult{}, err
 	}
+	if hd, ok := t.Behavior.(interface {
+		DeferHeal(*Arena, *TankActor, combatmath.HealResult, int64) bool
+	}); ok && hd.DeferHeal(a, t, res, nowMS) {
+		return res, nil
+	}
 	if res.EffectiveHeal != nil && res.EffectiveHeal.Sign() > 0 {
 		t.CommitHP(a, res.HPAfter, src, false, nowMS)
 	}
@@ -1222,6 +1898,13 @@ func (t *TankActor) RestoreHP(a *Arena, raw *apd.Decimal, src *TankActor, nowMS 
 func (t *TankActor) CommitHP(a *Arena, nextHP *apd.Decimal, src *TankActor, critical bool, nowMS int64) {
 	if a.finished {
 		return
+	}
+	if pre, ok := t.Behavior.(interface {
+		OnBeforeCommitHP(*Arena, *TankActor, *apd.Decimal, int64) (*apd.Decimal, bool)
+	}); ok {
+		if adj, override := pre.OnBeforeCommitHP(a, t, nextHP, nowMS); override {
+			nextHP = adj
+		}
 	}
 	qNext, err := a.Calc.Quantize(nextHP)
 	if err != nil {
@@ -1245,7 +1928,9 @@ func (t *TankActor) CommitHP(a *Arena, nextHP *apd.Decimal, src *TankActor, crit
 			fury = 1
 		}
 		creditID := uint32(t.ID)
-		if src != nil {
+		if t.HasDamageCredit && t.DamageCreditID != 0 {
+			creditID = uint32(t.DamageCreditID)
+		} else if src != nil {
 			creditID = uint32(src.ID)
 		}
 		a.EmitPacket(EncodeCombatText(uint32(t.ID), int32(delta), fury, creditID))
@@ -1266,22 +1951,52 @@ func (t *TankActor) CommitHP(a *Arena, nextHP *apd.Decimal, src *TankActor, crit
 
 func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 	t.Alive = false
-	t.Deaths++
-	if killer != nil && killer.Camp != t.Camp {
-		killer.Kills++
+	if !t.IsSummon && (!t.IsNPC || t.IsRobo) {
+		t.Deaths++
+		if killer != nil && killer.Camp != t.Camp {
+			killer.Kills++
+		}
 	}
+	t.MapAmmoRemaining = 0
+	t.MapAmmoTemplate = 0
+	t.MapShieldHits = 0
+	pos := t.PositionAt(nowMS)
+	t.Position = geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
 	t.Motion = nil
+	t.DraculaRitualActive = false
 	t.Behavior.Interrupt(a, t, "death", nowMS)
 	for _, b := range t.Buffs.Values() {
 		a.EmitPacket(EncodeBuffRemove(uint32(t.ID), b.InstID))
 		t.Buffs.Delete(b.InstID)
 	}
 	t.Shields = nil
+	t.AthenaShield = nil
 	a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, ValueEvent{
 		Owner: uint32(t.ID),
 		Value: 0,
 	})
+	if t.IsMapObject {
+		if a.MapObjects != nil && a.MapObjects.Installed {
+			HandleMapObjectDeath(a, a.MapObjects, t, killer, nowMS)
+		}
+		if a.onMapObjectDeath != nil {
+			a.onMapObjectDeath(a, t, killer, nowMS)
+		}
+	}
 	t.Behavior.OnDeath(a, t, killer, nowMS)
+	if BattleLevelsMapEnabled(a.MapID) && !a.finished {
+		pkts := RewardBattleLevelDeath(a, t, nowMS, func(act *TankActor) *BattleLevelState {
+			if act.BattleLevel == nil {
+				act.BattleLevel = NewBattleLevelState()
+			}
+			return act.BattleLevel
+		}, func(act *TankActor) *RefreshStatsOptions {
+			return act.RefreshStatsOpts(a)
+		}, t.NPCTemplateID)
+		for _, p := range pkts {
+			a.EmitPacket(p)
+		}
+	}
 	for _, actor := range a.ActorsInOrder() {
 		if actor.ID != t.ID {
 			actor.Behavior.OnTargetDeath(a, actor, t, nowMS)
@@ -1291,14 +2006,17 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 		a.onActorDeath(a, t, killer, nowMS)
 	}
 	a.evaluateMatchEnd(nowMS)
-	if !a.finished && t.RespawnDelayMS > 0 && !t.IsSummon {
+	delay := t.RespawnDelayMS
+	if a.respawnDelayFn != nil {
+		delay = a.respawnDelayFn(a, t, nowMS)
+	}
+	if !a.finished && delay > 0 && !t.IsSummon {
 		gen := t.Generation
-		delay := t.RespawnDelayMS
 		t.RespawnAt.Set(nowMS + delay)
 		targetID := t.ID
 		a.Queue(nowMS+delay, func(ar *Arena, curMS int64) {
 			cur, ok := ar.Actor(targetID)
-			if !ok || cur.Alive || cur.Generation != gen {
+			if !ok || cur.Alive || cur.Generation != gen || !cur.InRoom {
 				return
 			}
 			cur.Respawn(ar, curMS)
@@ -1311,29 +2029,54 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 
 // Respawn restores actor HP/position at its spawn point and clears temporary death state.
 func (t *TankActor) Respawn(a *Arena, nowMS int64) {
-	if a.finished {
+	if a.finished || !t.InRoom {
 		return
 	}
 	t.Generation++
 	t.Alive = true
 	t.HP = cloneDecimal(t.MaxHP)
+	if a.Map != nil && !t.IsNPC && !t.IsSummon && a.Map.Data != nil && len(a.Map.Data.Respawns[t.Camp]) > 0 {
+		t.Spawn = a.Map.Spawn(t.Camp, t.SpawnIndex, true)
+	}
 	t.Position = t.Spawn
 	t.Motion = nil
 	t.ForcedUntil.Clear()
 	t.RespawnAt.Clear()
+	t.PortalSafeUntil.Clear()
+	if a.IsPK && !t.IsNPC && !t.IsSummon {
+		t.PKSafeUntil.Set(nowMS + 2000)
+	} else {
+		t.PKSafeUntil.Clear()
+	}
+	t.DoraTravel = 0
+	t.MapShieldHits = 0
+	t.MapAmmoRemaining = 0
+	t.MapAmmoTemplate = 0
 	t.Shields = nil
+	t.AthenaShield = nil
+	t.LastSpeed = statIntOrDefault(t.Stats, "iSpeed", 180)
+	t.MP = int(statIntOrDefault(t.Stats, "iMp", 0))
 	afterCeil, _ := a.DecCtx.CeilInt64(t.HP)
 	a.QueueSceneUpdate().HP = append(a.QueueSceneUpdate().HP, ValueEvent{
 		Owner: uint32(t.ID),
 		Value: int32(afterCeil),
 	})
 	t.Behavior.OnSpawn(a, t, nowMS)
+	if t.Guild != nil && t.Guild.Eligible {
+		SpawnGuildPassives(a, t.Guild, t, nowMS)
+	}
+	if a.onActorRespawn != nil {
+		a.onActorRespawn(a, t, nowMS)
+	}
 }
 
 // Damage computes armor/shield/lethal mitigation via combatmath and commits the hit onto target.
 func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts DamageOptions, nowMS int64) (HitOutcome, error) {
 	if a.finished || target == nil || !target.Alive || target.InStasis(nowMS) {
 		return HitOutcome{}, nil
+	}
+	if opts.SkillID > 0 {
+		a.lastDamageSkill = uint32(opts.SkillID)
 	}
 	if !opts.AllowFriendly && target.Camp == t.Camp {
 		return HitOutcome{}, nil
@@ -1354,31 +2097,228 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	if penFlat == nil {
 		penFlat = t.CombatStat(a, penKey, nowMS)
 	}
-	sourceBonus := opts.OutgoingBonus
-	if behBonus := t.Behavior.DamageBonus(a, t, target, opts, nowMS); behBonus != nil {
-		sourceBonus = behBonus
-	}
+	sourceBonus := t.Behavior.DamageBonus(a, t, target, opts, nowMS)
 	reductions := append([]*apd.Decimal(nil), opts.Reductions...)
 	if !opts.IgnoreReductions && !target.HasBuff(306341, nowMS) {
+		if !opts.Basic && target.SkillDamageMultiplier > 0 && target.SkillDamageMultiplier != 1 {
+			if multDec, err := pycompat.ParseDecimal(strconv.FormatFloat(target.SkillDamageMultiplier, 'f', -1, 64)); err == nil {
+				var red apd.Decimal
+				_ = a.DecCtx.Sub(&red, pycompat.DecimalFromInt(1), multDec)
+				reductions = append(reductions, &red)
+			}
+		}
 		if target.HasBuff(330305, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.99"))
 		}
 		if !opts.Basic && target.HasBuff(331224, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
+		if !opts.Basic && target.HasBuff(510720, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if t.HasBuff(381204, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(381307, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if !opts.Basic && target.HasBuff(384101, nowMS) && target.MaxHP.Sign() > 0 {
+			var missing, ratio, red apd.Decimal
+			_ = a.DecCtx.Sub(&missing, target.MaxHP, target.HP)
+			_ = a.DecCtx.Quo(&ratio, &missing, target.MaxHP)
+			_ = a.DecCtx.Mul(&red, &ratio, pycompat.MustDecimal("0.6"))
+			reductions = append(reductions, &red)
+		}
+		if target.HasBuff(384205, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if opts.Basic && target.HasBuff(314101, nowMS) && target.MaxHP.Sign() > 0 {
+			var missing, ratio, red apd.Decimal
+			_ = a.DecCtx.Sub(&missing, target.MaxHP, target.HP)
+			_ = a.DecCtx.Quo(&ratio, &missing, target.MaxHP)
+			_ = a.DecCtx.Mul(&red, &ratio, pycompat.MustDecimal("0.6"))
+			reductions = append(reductions, &red)
+		}
+		if inst, ok := target.BuffByTemplate(383323, nowMS); ok {
+			var d apd.Decimal
+			_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.1"), pycompat.DecimalFromInt(int64(max(1, inst.Stacks))))
+			reductions = append(reductions, &d)
+		}
+		if inst, ok := t.BuffByTemplate(383404, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if opts.Basic && target.HasBuff(358915, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.15"))
+		}
+		if t.HasBuff(358923, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.3"))
+		}
 		if school == combatmath.SchoolEnergy && target.HasBuff(363309, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
-		if opts.Basic && target.HasBuff(322214, nowMS) {
+		if target.HasBuff(304302, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if !opts.Basic && target.HasBuff(304312, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(307303, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if opts.Basic && target.HasBuff(323122, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(321302, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(322214, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.25"))
 		}
 		if target.HasBuff(322305, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
+		if !opts.Basic && target.HasBuff(325202, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(325605, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(334252, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(310203, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(341313, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.3"))
+		}
+		if !opts.Basic && target.HasBuff(342403, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if !opts.Basic && target.HasBuff(352504, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(374126, nowMS) || target.HasBuff(374207, nowMS) || target.HasBuff(374315, nowMS) || target.HasBuff(374412, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.75"))
+		}
+		if target.HasBuff(377122, nowMS) || target.HasBuff(377325, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(339204, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if !opts.Basic && target.HasBuff(339113, nowMS) {
+			stk := 1
+			if inst, ok := target.BuffByTemplate(339113, nowMS); ok {
+				stk = max(1, inst.Stacks)
+			}
+			var d apd.Decimal
+			_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.15"), pycompat.DecimalFromInt(int64(stk)))
+			reductions = append(reductions, &d)
+		}
+		if target.HasBuff(335315, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(8190103, nowMS) {
+			var mpRed, mpNum, mpDiv apd.Decimal
+			_ = a.DecCtx.Mul(&mpNum, pycompat.MustDecimal("0.5"), pycompat.DecimalFromInt(int64(target.MP)))
+			_ = a.DecCtx.Quo(&mpDiv, &mpNum, pycompat.DecimalFromInt(200))
+			mpRed = mpDiv
+			reductions = append(reductions, &mpRed)
+		}
+		if target.HasBuff(8190421, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		} else if target.HasBuff(8190422, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if !opts.Basic && target.HasBuff(356112, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(318202, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(336401, nowMS) || target.HasBuff(336503, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(344110, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if inst, ok := target.BuffByTemplate(344113, nowMS); ok {
+			var d apd.Decimal
+			_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.15"), pycompat.DecimalFromInt(int64(max(1, inst.Stacks))))
+			reductions = append(reductions, &d)
+		}
+		if t.HasBuff(344207, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(367406, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(368302, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if inst, ok := t.BuffByTemplate(367102, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.3"))
+		}
+		for _, tmpl := range []int{316321, 316322, 316323, 316324} {
+			if target.HasBuff(tmpl, nowMS) {
+				vals := map[int]string{316321: "0.1", 316322: "0.2", 316323: "0.4", 316324: "0.6"}
+				reductions = append(reductions, pycompat.MustDecimal(vals[tmpl]))
+			}
+		}
+		if inst, ok := t.BuffByTemplate(355406, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if inst, ok := t.BuffByTemplate(351113, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		for tmpl := 328231; tmpl <= 328235; tmpl++ {
+			if target.HasBuff(tmpl, nowMS) {
+				var d apd.Decimal
+				_ = a.DecCtx.Mul(&d, pycompat.MustDecimal("0.15"), pycompat.DecimalFromInt(int64(min(4, tmpl-328230))))
+				reductions = append(reductions, &d)
+			}
+		}
+		if inst, ok := t.BuffByTemplate(360203, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.3"))
+		}
+		if inst, ok := t.BuffByTemplate(334313, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if !opts.Basic && target.HasBuff(338105, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.HasBuff(338306, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if inst, ok := t.BuffByTemplate(321213, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		for tmpl := 343111; tmpl <= 343120; tmpl++ {
+			if inst, ok := t.BuffByTemplate(tmpl, nowMS); ok && inst.SourceID == target.ID {
+				reductions = append(reductions, pycompat.MustDecimal("0.2"))
+				break
+			}
+		}
+		if inst, ok := t.BuffByTemplate(343304, nowMS); ok && inst.SourceID == target.ID {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(364303, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(365403, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.3"))
+		}
+		if target.HasBuff(311312, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.25"))
+		}
+		if target.HasBuff(347104, nowMS) || target.HasBuff(347303, nowMS) {
+			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
 		if inst, ok := t.BuffByTemplate(340104, nowMS); ok && inst.SourceID == target.ID {
 			reductions = append(reductions, pycompat.MustDecimal("0.25"))
 		}
-		if !opts.Basic && t.HasBuff(378302, nowMS) {
+		if !opts.Basic && target.HasBuff(378302, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
 		if inst, ok := t.BuffByTemplate(388411, nowMS); ok && inst.SourceID == target.ID {
@@ -1393,6 +2333,19 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		}
 		if opts.Basic && target.HasBuff(380401, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
+		}
+		if target.TankID == 10000105 && target.HasBuff(380147, nowMS) {
+			if fg, ok := target.Behavior.(interface {
+				BurningCount(*Arena, *TankActor, int64) int
+			}); ok {
+				cnt := fg.BurningCount(a, target, nowMS)
+				var red apd.Decimal
+				_ = a.DecCtx.Mul(&red, pycompat.MustDecimal("0.1"), pycompat.DecimalFromInt(int64(cnt)))
+				if red.Cmp(pycompat.DecimalFromInt(1)) > 0 {
+					red = *pycompat.DecimalFromInt(1)
+				}
+				reductions = append(reductions, &red)
+			}
 		}
 		if target.HasBuff(387302, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.25"))
@@ -1465,19 +2418,6 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	if opts.Basic && target.HasBuff(384337, nowMS) {
 		addIncoming("0.5")
 	}
-	if opts.Basic && target.HasBuff(314101, nowMS) && target.MaxHP.Sign() > 0 {
-		var missing, ratio, red apd.Decimal
-		_ = a.DecCtx.Sub(&missing, target.MaxHP, target.HP)
-		_ = a.DecCtx.Quo(&ratio, &missing, target.MaxHP)
-		_ = a.DecCtx.Mul(&red, &ratio, pycompat.MustDecimal("-0.6"))
-		if incomingBonus == nil {
-			incomingBonus = &red
-		} else {
-			var sum apd.Decimal
-			_ = a.DecCtx.Add(&sum, incomingBonus, &red)
-			incomingBonus = &sum
-		}
-	}
 	penPct := opts.PenetrationPct
 	if attr34 := t.AttrBonus(a, []int{34}, nowMS); attr34 != nil && attr34.Sign() != 0 {
 		if penPct != nil {
@@ -1509,43 +2449,120 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	if penPct != nil && penPct.Sign() < 0 {
 		penPct = pycompat.DecimalFromInt(0)
 	}
-	amount, err := a.Calc.DamageAmount(combatmath.DamageInput{
-		Raw:                       raw,
-		School:                    school,
-		Armor:                     armor,
-		ArmorConstant:             opts.ArmorConstant,
-		ReductionPct:              reductionPct,
-		ReductionFlat:             opts.ReductionFlat,
-		PenetrationPct:            penPct,
-		PenetrationFlat:           penFlat,
-		SourceConditionMultiplier: sourceBonus,
-		OutgoingBonus:             nil,
-		IncomingBonus:             incomingBonus,
-		Reductions:                reductions,
-		Critical:                  opts.Critical,
-		CanCritical:               opts.CanCrit && school != combatmath.SchoolTrue,
-		CriticalMultiplier:        opts.CriticalMultiplier,
-		Immune:                    target.DamageImmune(a, t, opts, nowMS),
-		InverseArmor:              opts.InverseArmor || (opts.Basic && t.HasBuff(379113, nowMS)),
-	})
-	if err != nil {
-		return HitOutcome{}, err
-	}
-	amount = target.Behavior.LimitHit(a, target, amount, t, opts, nowMS)
-	if target.Behavior.BlockHit(a, target, t, amount, opts, nowMS) {
-		return HitOutcome{}, nil
+	var amount *apd.Decimal
+	var err error
+	if opts.ResolvedDamage != nil {
+		if target.DamageImmune(a, t, opts, nowMS) {
+			amount = pycompat.DecimalFromInt(0)
+		} else {
+			amount = cloneDecimal(opts.ResolvedDamage)
+		}
+	} else {
+		if t.Crystal != nil {
+			keyID := a.DamageContextID
+			if opts.Reflected || keyID == 0 {
+				keyID = a.nextDamageKeyID()
+			}
+			critKey := CrystalCritKey{ActorID: t.ID, KeyID: keyID}
+			if t.Crystal.Critical(a, t, critKey, CritOptions{
+				Basic:     opts.Basic,
+				School:    string(school),
+				Handled:   opts.CriticalHandled,
+				Reflected: opts.Reflected,
+				Resolved:  false,
+			}) {
+				opts.Critical = true
+				opts.CanCrit = true
+			}
+		}
+		amount, err = a.Calc.DamageAmount(combatmath.DamageInput{
+			Raw:                       raw,
+			School:                    school,
+			Armor:                     armor,
+			ArmorConstant:             opts.ArmorConstant,
+			ReductionPct:              reductionPct,
+			ReductionFlat:             opts.ReductionFlat,
+			PenetrationPct:            penPct,
+			PenetrationFlat:           penFlat,
+			SourceConditionMultiplier: sourceBonus,
+			OutgoingBonus:             opts.OutgoingBonus,
+			IncomingBonus:             incomingBonus,
+			Reductions:                reductions,
+			Critical:                  opts.Critical,
+			CanCritical:               opts.CanCrit && school != combatmath.SchoolTrue,
+			CriticalMultiplier:        opts.CriticalMultiplier,
+			Immune:                    target.DamageImmune(a, t, opts, nowMS),
+			InverseArmor:              opts.InverseArmor || (opts.Basic && t.HasBuff(379113, nowMS)),
+		})
+		if err != nil {
+			return HitOutcome{}, err
+		}
+		if opts.HPSwapLoss != nil && opts.HPSwapLoss.Sign() > 0 {
+			var diff apd.Decimal
+			_ = a.DecCtx.Sub(&diff, amount, opts.HPSwapLoss)
+			if diff.Sign() < 0 {
+				amount = apd.New(0, 0)
+			} else {
+				amount = &diff
+			}
+		}
+		if !opts.Basic && target.HasBuff(416313, nowMS) {
+			res, _ := target.RestoreHP(a, amount, target, nowMS)
+			return HitOutcome{
+				Applied: true,
+				Result: combatmath.HitResult{
+					PotentialDamage: amount,
+					HPAfter:         res.HPAfter,
+				},
+			}, nil
+		}
+		amount = target.Behavior.LimitHit(a, target, amount, t, opts, nowMS)
+		if target.Behavior.BlockHit(a, target, t, amount, opts, nowMS) {
+			return HitOutcome{}, nil
+		}
+		if amount.Sign() > 0 && opts.Basic && target.HasBuff(30101, nowMS) && target.MapShieldHits > 0 && !t.HasBuff(30102, nowMS) {
+			target.MapShieldHits--
+			if target.MapShieldHits == 0 {
+				target.RemoveBuffByTemplate(a, 30101, nowMS)
+			}
+			return HitOutcome{}, nil
+		}
+		if redir, ok := target.Behavior.(DamageRedirector); ok {
+			amount = redir.RedirectDamage(a, target, amount, school, nowMS)
+		}
 	}
 
 	shieldsArg := target.Shields
 	if opts.BypassShield {
 		shieldsArg = nil
 	}
-	res, err := a.Calc.ApplyDamage(amount, target.HP, shieldsArg, school, nowMS, nil)
+	var hpFloor *apd.Decimal
+	floorVal := int64(0)
+	if target.DeathFloor > 0 {
+		floorVal = target.DeathFloor
+	}
+	if target.HasBuff(359301, nowMS) && floorVal < 1 {
+		floorVal = 1
+	}
+	if floorVal > 0 {
+		hpFloor = pycompat.DecimalFromInt(floorVal)
+		if target.HP != nil && target.HP.Cmp(hpFloor) < 0 {
+			hpFloor = cloneDecimal(target.HP)
+		}
+	}
+	res, err := a.Calc.ApplyDamage(amount, target.HP, shieldsArg, school, nowMS, hpFloor)
 	if err != nil {
 		return HitOutcome{}, err
 	}
 	if opts.BypassShield {
 		res.Shields = target.Shields
+	}
+	if hd, ok := target.Behavior.(interface {
+		DeferHit(*Arena, *TankActor, combatmath.HitResult, *TankActor, DamageOptions, int64) (combatmath.HitResult, bool)
+	}); ok {
+		if deferred, handled := hd.DeferHit(a, target, res, t, opts, nowMS); handled {
+			res = deferred
+		}
 	}
 	hpAfter := res.HPAfter
 	killed := res.Killed
@@ -1555,7 +2572,83 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 			killed = false
 		}
 	}
+	oldShields := target.Shields
 	target.Shields = res.Shields
+	if !opts.BypassShield && target.AthenaShield != nil && target.HasBuff(359201, nowMS) {
+		grant := target.AthenaShield
+		beforeSum := apd.New(0, 0)
+		for _, s := range oldShields {
+			if s.ShieldID == "359201" && s.ExpiresMS > nowMS && s.Remaining != nil {
+				_ = a.DecCtx.Add(beforeSum, beforeSum, s.Remaining)
+			}
+		}
+		afterSum := apd.New(0, 0)
+		for _, s := range res.Shields {
+			if s.ShieldID == "359201" && s.Remaining != nil {
+				_ = a.DecCtx.Add(afterSum, afterSum, s.Remaining)
+			}
+		}
+		var used apd.Decimal
+		_ = a.DecCtx.Sub(&used, beforeSum, afterSum)
+		if used.Sign() > 0 {
+			if caster, ok := a.Actor(grant.OwnerID); ok && caster.Alive && caster.Generation == grant.Generation {
+				_ = a.DecCtx.Add(grant.Absorbed, grant.Absorbed, &used)
+				if grant.Step != nil && grant.Step.Sign() > 0 {
+					count := 0
+					for grant.Absorbed.Cmp(grant.Step) >= 0 {
+						_ = a.DecCtx.Sub(grant.Absorbed, grant.Absorbed, grant.Step)
+						count++
+					}
+					if count > 0 {
+						if rp, ok := caster.Behavior.(ResourceProvider); ok {
+							rp.AddResource(a, caster, 15*count, nowMS)
+						}
+					}
+				}
+			}
+		}
+	}
+	out := HitOutcome{
+		Applied: true,
+		Result:  res,
+		Killed:  killed,
+	}
+	if out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
+		creditID := t.ID
+		creditGen := t.Generation
+		if opts.HasSourceGen {
+			creditGen = opts.SourceGeneration
+		}
+		if opts.CreditOverrideID != 0 {
+			creditID = int(opts.CreditOverrideID)
+			if actor, ok := a.Actor(creditID); ok {
+				creditGen = actor.Generation
+			}
+		}
+		if target.CaoCaoHostageOwnerID != 0 && target.CaoCaoHostageEnd.Active && target.CaoCaoHostageEnd.AtMS > nowMS {
+			creditID = target.CaoCaoHostageOwnerID
+			creditGen = target.CaoCaoHostageGen
+		}
+		target.HasDamageCredit = true
+		target.DamageCreditID = creditID
+		target.DamageCreditGen = creditGen
+	} else {
+		target.HasDamageCredit = false
+	}
+	critDisplay := (opts.Critical || opts.CriticalDisplay) && school != combatmath.SchoolTrue && !opts.Reflected && opts.ResolvedDamage == nil
+	target.CommitHP(a, hpAfter, t, critDisplay, nowMS)
+	target.HasDamageCredit = false
+	target.DamageCreditID = 0
+	target.DamageCreditGen = 0
+	if out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && target.HasBuff(358902, nowMS) {
+		target.RemoveBuffByTemplate(a, 358902, nowMS)
+	}
+	if out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 && target.HasBuff(389202, nowMS) {
+		if inst, ok := target.BuffByTemplate(389202, nowMS); ok && inst.Started.Active && nowMS-inst.Started.AtMS >= 1000 {
+			target.RemoveBuffByTemplate(a, 389202, nowMS)
+			target.RemoveBuffByTemplate(a, 389203, nowMS)
+		}
+	}
 	if len(res.BrokenShieldIDs) > 0 || (res.ShieldAbsorbed != nil && res.ShieldAbsorbed.Sign() > 0) {
 		a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, ValueEvent{
 			Owner: uint32(target.ID),
@@ -1568,24 +2661,43 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		}
 		target.Behavior.OnShieldBreak(a, target, sid, nowMS)
 	}
-	out := HitOutcome{
-		Applied: true,
-		Result:  res,
-		Killed:  killed,
+	lifesteal := opts.Lifesteal
+	if t.Crystal != nil {
+		if cv := t.Crystal.Vamp(a.DecCtx, t, target, VampOptions{
+			Basic:     opts.Basic,
+			Reflected: opts.Reflected,
+			Resolved:  opts.ResolvedDamage != nil,
+			Allowed:   !opts.DisableCrystalVamp,
+		}); cv != nil && cv.Sign() != 0 {
+			if lifesteal == nil {
+				lifesteal = cv
+			} else {
+				var sum apd.Decimal
+				_ = a.DecCtx.Add(&sum, lifesteal, cv)
+				lifesteal = &sum
+			}
+		}
 	}
-	target.CommitHP(a, hpAfter, t, opts.Critical || opts.CriticalDisplay, nowMS)
-	if opts.Lifesteal != nil && opts.Lifesteal.Sign() > 0 && res.HPLoss != nil && res.HPLoss.Sign() > 0 {
+	if lifesteal != nil && lifesteal.Sign() > 0 && res.HPLoss != nil && res.HPLoss.Sign() > 0 {
 		var healAmt apd.Decimal
-		if err := a.DecCtx.Mul(&healAmt, res.HPLoss, opts.Lifesteal); err == nil {
+		if err := a.DecCtx.Mul(&healAmt, res.HPLoss, lifesteal); err == nil {
 			_, _ = t.RestoreHP(a, &healAmt, t, nowMS)
 		}
 	}
+	if opts.ResolvedDamage != nil {
+		return out, nil
+	}
 	target.Behavior.OnDamage(a, target, t, out, opts, nowMS)
 	t.Behavior.OnDamageDealt(a, t, target, out, opts, nowMS)
-	if opts.Basic && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
+	if opts.Basic && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && !(opts.Reflected && target.TankID == 10000040) {
 		target.Behavior.OnBasicDamage(a, target, t, out, nowMS)
 	} else if !opts.Basic && out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 {
 		target.Behavior.OnSkillDamage(a, target, t, out, opts, nowMS)
+	}
+	for _, actor := range a.ActorsInOrder() {
+		if er, ok := actor.Behavior.(EmergencyReactor); ok {
+			er.EmergencyCheck(a, actor, nowMS)
+		}
 	}
 	return out, nil
 }
@@ -1700,6 +2812,7 @@ func (t *TankActor) Shoot(a *Arena, dest geometry.Point, opts ShootOptions, nowM
 		Proc:             opts.Proc,
 		InverseArmor:     opts.InverseArmor,
 		CriticalDisplay:  opts.CriticalDisplay,
+		SharedHits:       opts.SharedHits,
 		Context:          opts.Context,
 		Tag:              opts.Tag,
 	}
@@ -1723,7 +2836,146 @@ func (t *TankActor) Shoot(a *Arena, dest geometry.Point, opts ShootOptions, nowM
 		}
 		owner.FlightStep(ar, proj, curMS)
 	})
+	if t.Guild != nil && (opts.RangeMultiplier == 0 || opts.RangeMultiplier == 1) && opts.SharedHits == nil && !opts.FixedDest {
+		EnhanceGuildExtraShots(a, t.Guild, t, proj, opts, nowMS)
+	}
+	if !opts.SkipMapAmmo {
+		t.enhanceMapAmmoShot(a, proj, opts, nowMS)
+	}
 	return proj
+}
+
+func (t *TankActor) enhanceMapAmmoShot(a *Arena, proj *FlightProjectile, opts ShootOptions, nowMS int64) {
+	if a == nil || t.MapAmmoRemaining <= 0 || !t.Alive || t.IsNPC {
+		return
+	}
+	if !opts.Basic || opts.Proc || opts.Reflected || opts.Target != nil || opts.FixedDest || opts.SharedHits != nil {
+		return
+	}
+	if opts.RangeMultiplier != 0 && opts.RangeMultiplier != 1 {
+		return
+	}
+	if proj.SkillTemplate != t.BasicSkillID || proj.SkillTemplate == 386100 {
+		return
+	}
+	for _, b := range t.Buffs.Values() {
+		if b.TemplateID == 203 || b.TemplateID == 204 || !b.End.Active || b.End.AtMS <= nowMS {
+			continue
+		}
+		if !b.xmlCached && a.Catalog != nil {
+			b.populateXMLCache(a)
+		}
+		if b.EffectType == 24 || b.EffectType == 25 || b.EffectType == 52 {
+			return
+		}
+	}
+	if t.MapAmmoLastMS == nowMS && t.MapAmmoLastSkill == proj.SkillTemplate {
+		return
+	}
+	t.MapAmmoLastMS = nowMS
+	t.MapAmmoLastSkill = proj.SkillTemplate
+	ammoTpl := t.MapAmmoTemplate
+	t.MapAmmoRemaining--
+
+	dx := proj.End.X - proj.Start.X
+	dy := proj.End.Y - proj.Start.Y
+	length := math.Hypot(dx, dy)
+	baseAngle := math.Atan2(dy, dx)
+	durMS := max64(1, proj.Finish.AtMS-proj.Begin.AtMS)
+
+	for _, i := range []int{1, 2} {
+		if ammoTpl == 105 {
+			deg := -15.0
+			if i == 2 {
+				deg = 15.0
+			}
+			ang := baseAngle + deg*math.Pi/180.0
+			extraEnd := geometry.Point{
+				X: float64(pycompat.Round(proj.Start.X + length*math.Cos(ang))),
+				Y: float64(pycompat.Round(proj.Start.Y + length*math.Sin(ang))),
+			}
+			t.launchMapAmmoExtra(a, proj, proj.Start, extraEnd, durMS, nowMS)
+		} else {
+			gen := t.Generation
+			actorID := t.ID
+			delay := int64(i) * 100
+			dirX, dirY := dx, dy
+			tplProj := proj
+			a.Queue(nowMS+delay, func(ar *Arena, curMS int64) {
+				cur, ok := ar.Actor(actorID)
+				if !ok || !cur.Alive || cur.Generation != gen {
+					return
+				}
+				curStart := cur.PositionAt(curMS)
+				curEnd := geometry.Point{X: curStart.X + dirX, Y: curStart.Y + dirY}
+				cur.launchMapAmmoExtra(ar, tplProj, curStart, curEnd, durMS, curMS)
+			})
+		}
+	}
+	if t.MapAmmoRemaining == 0 {
+		t.MapAmmoTemplate = 0
+		buffID := 204
+		if ammoTpl == 105 {
+			buffID = 203
+		}
+		t.RemoveBuffByTemplate(a, buffID, nowMS)
+	}
+}
+
+func (t *TankActor) launchMapAmmoExtra(a *Arena, base *FlightProjectile, start, end geometry.Point, durMS, nowMS int64) {
+	if a == nil || base == nil || !t.Alive {
+		return
+	}
+	bulletID := a.NewObjectID(ObjectTypeBullet)
+	var beginDL, prevDL, finishDL Deadline
+	beginDL.Set(nowMS)
+	prevDL.Set(nowMS)
+	finishDL.Set(nowMS + durMS)
+	endRounded := geometry.Point{
+		X: float64(pycompat.Round(end.X)),
+		Y: float64(pycompat.Round(end.Y)),
+	}
+	extra := &FlightProjectile{
+		ID:               bulletID,
+		Kind:             "bullet",
+		OwnerID:          t.ID,
+		SkillTemplate:    base.SkillTemplate,
+		School:           base.School,
+		Basic:            base.Basic,
+		Raw:              base.Raw,
+		Start:            start,
+		End:              endRounded,
+		Pos:              start,
+		Speed:            base.Speed,
+		Begin:            beginDL,
+		Previous:         prevDL,
+		Finish:           finishDL,
+		SourceGeneration: t.Generation,
+		ThroughWalls:     base.ThroughWalls,
+		AttackerAP:       base.AttackerAP,
+		Power:            base.Power,
+		Lifesteal:        base.Lifesteal,
+	}
+	a.RegisterProjectile(extra)
+	a.QueueSceneUpdate().Fires = append(a.QueueSceneUpdate().Fires, FireEvent{
+		BulletID:      bulletID,
+		Owner:         uint32(t.ID),
+		SX:            roundToInt16(start.X),
+		SY:            roundToInt16(start.Y),
+		DX:            roundToInt16(endRounded.X),
+		DY:            roundToInt16(endRounded.Y),
+		Speed:         roundToInt16(base.Speed),
+		SkillTemplate: uint32(base.SkillTemplate),
+	})
+	stepDue := nowMS + min64(20, durMS)
+	a.Queue(stepDue, func(ar *Arena, curMS int64) {
+		owner, ok := ar.Actor(extra.OwnerID)
+		if !ok {
+			ar.UnregisterProjectile(extra.ID)
+			return
+		}
+		owner.FlightStep(ar, extra, curMS)
+	})
 }
 
 // LaunchDash launches an active body-dash hitbox ticked every <=20ms calling Behavior.OnDashHit.
@@ -1765,6 +3017,12 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 	if proj == nil || a.finished {
 		return
 	}
+	a.CurrentFlight = proj
+	defer func() {
+		if a.CurrentFlight == proj {
+			a.CurrentFlight = nil
+		}
+	}()
 	if !a.activeProjectiles.Has(proj.ID) {
 		return
 	}
@@ -1797,6 +3055,10 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 		dist := geometry.Dist(start, dest)
 		frac := math.Min(1.0, proj.Speed*float64(nowMS-prevMS)/1000.0/math.Max(1.0, dist))
 		end = geometry.PointAt(start, dest, frac)
+		if dest != proj.End {
+			a.EmitPacket(EncodeRetarget(proj.ID, int16(pycompat.Round(start.X)), int16(pycompat.Round(start.Y)), int16(pycompat.Round(dest.X)), int16(pycompat.Round(dest.Y))))
+			proj.End = dest
+		}
 		proj.Pos = end
 	} else {
 		denom := float64(max64(1, finishMS-beginMS))
@@ -1819,7 +3081,15 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 	hasWater := false
 	if proj.Kind == "bullet" {
 		if !proj.ThroughWalls {
-			if wf, ok := a.Map.WallContact(start, end, 0, nil, true); ok {
+			var exclude []geometry.Rect
+			if t.IsMapTurret {
+				if mr, ok := t.Behavior.(MapActorRect); ok {
+					if rect, hasRect := mr.CollisionRect(); hasRect {
+						exclude = []geometry.Rect{rect}
+					}
+				}
+			}
+			if wf, ok := a.Map.WallContact(start, end, 0, exclude, true); ok {
 				wallFrac = wf
 				hasWall = true
 			}
@@ -1827,7 +3097,11 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 		if proj.SkillTemplate != 352501 {
 			water := a.WaterWallRects(nowMS)
 			if len(water) > 0 {
-				if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+				waterPad := 0.0
+				if proj.SkillTemplate == 386301 {
+					waterPad = 96.0
+				}
+				if wf, ok := geometry.RectContact(start, end, water, waterPad); ok {
 					waterFrac = wf
 					hasWater = true
 				}
@@ -1849,7 +3123,16 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 		candidates = []*TankActor{homing}
 	}
 	for _, cand := range candidates {
-		if !cand.Alive || cand.Camp == t.Camp || cand.IsUntargetable(a, nowMS) {
+		if !cand.Alive || cand.Camp == t.Camp {
+			continue
+		}
+		targetable := !cand.IsUntargetable(a, nowMS)
+		if pt, ok := t.Behavior.(interface {
+			ProjectileTargetable(a *Arena, proj *FlightProjectile, target *TankActor, nowMS int64) bool
+		}); ok {
+			targetable = pt.ProjectileTargetable(a, proj, cand, nowMS)
+		}
+		if !targetable {
 			continue
 		}
 		if hitFrac, hit := ActorContact(start, end, cand, prevMS, nowMS, geometry.TankContactRadius); hit {
@@ -1861,11 +3144,20 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 	}
 
 	contact := bestTarget != nil && (!hasAnyWall || bestHit < effWallFrac)
+	if contact && proj.Kind == "bullet" && t.ProjectileBlockedInArena(a, bestTarget, proj.Basic, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return
+	}
 	if contact {
 		raw := proj.Raw
 		if proj.HPFraction != nil {
 			raw = pycompat.DecimalFromInt(0)
 			_ = a.DecCtx.Mul(raw, bestTarget.MaxHP, proj.HPFraction)
+		}
+		ls := proj.Lifesteal
+		if proj.SourceGeneration != t.Generation {
+			ls = nil
 		}
 		out, _ := t.Damage(a, bestTarget, raw, DamageOptions{
 			School:           proj.School,
@@ -1874,7 +3166,7 @@ func (t *TankActor) FlightStep(a *Arena, proj *FlightProjectile, nowMS int64) {
 			BulletID:         proj.ID,
 			Reflected:        proj.Reflected,
 			InverseArmor:     proj.InverseArmor,
-			Lifesteal:        proj.Lifesteal,
+			Lifesteal:        ls,
 			AttackerAP:       proj.AttackerAP,
 			SourceGeneration: proj.SourceGeneration,
 			HasSourceGen:     true,
@@ -1997,8 +3289,48 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 		endInt := a.Map.WalkEnd(startPt, dest, water)
 		destInt := geometry.IntPoint{X: int(dest.X), Y: int(dest.Y)}
 		if endInt == destInt {
-			t.SetMotion(a, startPt, dest, speed, in.Direction, 0, nowMS)
-			if in.Direction == 8 {
+			duration := max64(1, pycompat.Round(geometry.Dist(startPt, dest)*1000.0/math.Max(1.0, speed)))
+			var beginDL, endDL Deadline
+			beginDL.Set(nowMS)
+			endDL.Set(nowMS + duration)
+			t.Position = endInt
+			t.Motion = &MotionState{
+				Start:     startPt,
+				Dest:      dest,
+				Begin:     beginDL,
+				End:       endDL,
+				Speed:     speed,
+				Direction: in.Direction,
+				Kind:      0,
+			}
+			if t.Human {
+				var pkt Packet
+				if in.Direction == 8 {
+					pkt = EncodeStopMove(a.SceneID, uint32(t.ID), int16(endInt.X), int16(endInt.Y))
+				} else {
+					pkt = EncodeSceneUpdate(SceneUpdate{
+						Moves: []MoveEvent{{
+							Owner:     uint32(t.ID),
+							X:         roundToInt16(startPt.X),
+							Y:         roundToInt16(startPt.Y),
+							Speed:     roundToInt16(speed),
+							Direction: in.Direction,
+							Kind:      0,
+						}},
+					})
+				}
+				pkt.ExcludeViewerID = t.ID
+				a.EmitPacket(pkt)
+			} else if in.Direction != 8 {
+				a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, MoveEvent{
+					Owner:     uint32(t.ID),
+					X:         roundToInt16(startPt.X),
+					Y:         roundToInt16(startPt.Y),
+					Speed:     roundToInt16(speed),
+					Direction: in.Direction,
+					Kind:      0,
+				})
+			} else {
 				a.EmitPacket(EncodeStopMove(a.SceneID, uint32(t.ID), int16(endInt.X), int16(endInt.Y)))
 			}
 		} else {
@@ -2026,6 +3358,23 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 		if !a.Map.Inside(rawStart) {
 			return
 		}
+		water := a.WaterWallRects(nowMS)
+		crossing := t.Motion != nil && t.Motion.Kind != 0 && t.Motion.End.AtMS > nowMS
+		if crossing && !a.Map.InPlayableRegion(rawStart) {
+			return
+		}
+		_, inWater := geometry.RectContact(rawStart, rawStart, water, geometry.WalkBodyPadding)
+		if !crossing && (!a.Map.CanWalkTo(rawStart) || inWater) {
+			current := t.PositionAt(nowMS)
+			_, curInWater := geometry.RectContact(current, current, water, geometry.WalkBodyPadding)
+			if a.Map.CanWalkTo(current) && !curInWater {
+				pos := geometry.IntPoint{X: int(pycompat.Round(current.X)), Y: int(pycompat.Round(current.Y))}
+				t.Position = pos
+				t.Motion = nil
+				a.EmitPacket(EncodeStopMove(a.SceneID, uint32(t.ID), int16(pos.X), int16(pos.Y)))
+				return
+			}
+		}
 		clamped := a.Map.ClampTankPosition(rawStart)
 		t.executeCast(a, CastRequest{
 			Slot:    0,
@@ -2036,11 +3385,11 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 
 	case protocol.MsgCBattleSkill:
 		in, err := DecodeSkillInput(payload)
-		if err != nil || in.SceneID != a.SceneID || t.Blocked(a, "skill:"+strconv.Itoa(int(in.Slot)), nowMS) {
+		if err != nil || in.SceneID != a.SceneID {
 			return
 		}
 		slot := int(in.Slot)
-		if t.SkillSealed(a, slot, nowMS) {
+		if slot != 4 && (!t.Cooldowns.Has(slot) || t.SkillSealed(a, slot, nowMS)) {
 			return
 		}
 		pos := t.PositionAt(nowMS)
@@ -2053,23 +3402,62 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 	}
 }
 
-func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) {
+func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
+	prevCaster, prevSlot, prevDmgID := a.ActiveCaster, a.CurrentSlot, a.DamageContextID
+	a.ActiveCaster = t
+	a.CurrentSlot = req.Slot
+	a.DamageContextID = a.nextDamageKeyID()
+	defer func() {
+		a.ActiveCaster = prevCaster
+		a.CurrentSlot = prevSlot
+		a.DamageContextID = prevDmgID
+	}()
+
+	stealthVersion := t.BuffVersion(510501)
+	if req.Slot == 4 {
+		if CastGuildSkill(a, t.Guild, t, req.Dest, req.TargetID, nowMS) {
+			t.PKSafeUntil.Clear()
+			if t.HasBuff(510501, nowMS) && t.BuffVersion(510501) == stealthVersion {
+				BreakGuildStealth(a, t, nowMS)
+			}
+			t.RemoveBuffByTemplate(a, 358902, nowMS)
+			t.RemoveBuffByTemplate(a, 30105, nowMS)
+			return true
+		}
+		return false
+	}
+
 	cdSlot, ok := t.Cooldowns.Get(req.Slot)
 	if !ok {
 		cdSlot = &CooldownSlot{Slot: req.Slot, SkillID: req.SkillID}
 		t.Cooldowns.Set(req.Slot, cdSlot)
 	}
+	beforePkts := len(a.packets)
+	beforeScene := a.sceneCounts()
 	if t.Behavior.Cast(a, t, req, nowMS) {
-		if pkt := t.Behavior.CooldownPacket(a, t, req.Slot, nowMS); pkt != nil {
-			a.EmitPacket(*pkt)
+		castEmitted := len(a.packets) > beforePkts || a.sceneCounts() != beforeScene
+		if castEmitted {
+			t.PKSafeUntil.Clear()
+			if pkt := t.Behavior.CooldownPacket(a, t, req.Slot, nowMS); pkt != nil {
+				a.EmitPacket(*pkt)
+			}
+			if t.HasBuff(510501, nowMS) && t.BuffVersion(510501) == stealthVersion {
+				BreakGuildStealth(a, t, nowMS)
+			}
+			t.RemoveBuffByTemplate(a, 358902, nowMS)
+			t.RemoveBuffByTemplate(a, 30105, nowMS)
 		}
-		return
+		return true
 	}
 	if cdSlot.End.Active && cdSlot.End.AtMS > nowMS {
-		return
+		return false
 	}
 	// Default Slot 0 fallback: basic attack shot.
 	if req.Slot == 0 {
+		if sc, ok := t.Behavior.(interface{ HandlesSlot0Cast() bool }); ok && sc.HandlesSlot0Cast() {
+			return false
+		}
+		t.PKSafeUntil.Clear()
 		interval := t.FireIntervalMS(a, nowMS)
 		cdSlot.SkillID = t.BasicSkillID
 		cdSlot.End.Set(nowMS + interval)
@@ -2080,16 +3468,34 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) {
 			Basic:         true,
 		}, nowMS)
 		a.EmitPacket(EncodeCooldown(uint32(t.BasicSkillID), 0, -1, uint64(cdSlot.End.AtMS), 0, uint32(t.ID)))
+		if t.HasBuff(510501, nowMS) && t.BuffVersion(510501) == stealthVersion {
+			BreakGuildStealth(a, t, nowMS)
+		}
+		t.RemoveBuffByTemplate(a, 358902, nowMS)
+		t.RemoveBuffByTemplate(a, 30105, nowMS)
+		return true
 	}
+	return false
+}
+
+// ExecuteCast processes a cast request directly on this actor.
+func (t *TankActor) ExecuteCast(a *Arena, req CastRequest, nowMS int64) bool {
+	return t.executeCast(a, req, nowMS)
 }
 
 // Update advances per-tick actor maintenance at nowMS.
 func (t *TankActor) Update(a *Arena, nowMS int64) {
 	t.SyncSpeed(a, nowMS)
+	if t.Crystal != nil {
+		t.Crystal.RegenTick(a, t, nowMS)
+	}
+	if t.Guild != nil {
+		SpawnGuildPassives(a, t.Guild, t, nowMS)
+	}
 	t.Behavior.Update(a, t, nowMS)
 }
 
-// ShiftDeadlines shifts all timestamps inside Motion, Cooldowns, Buffs, and Shields by deltaMS.
+// ShiftDeadlines shifts all timestamps inside Motion, Cooldowns, Buffs, Shields, and DeadlineShifter behaviors by deltaMS.
 func (t *TankActor) ShiftDeadlines(deltaMS int64) {
 	t.Motion.Shift(deltaMS)
 	for _, slot := range t.Cooldowns.Values() {
@@ -2102,7 +3508,10 @@ func (t *TankActor) ShiftDeadlines(deltaMS int64) {
 		b.End.Shift(deltaMS)
 	}
 	for i := range t.Shields {
-		t.Shields[i].ExpiresMS += deltaMS
+		t.Shields[i].ExpiresMS = shiftTimestamp(t.Shields[i].ExpiresMS, deltaMS)
+	}
+	if shifter, ok := t.Behavior.(DeadlineShifter); ok {
+		shifter.ShiftDeadlines(deltaMS)
 	}
 }
 

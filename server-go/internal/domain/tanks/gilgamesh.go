@@ -53,12 +53,40 @@ func NewGilgameshBehavior() arena.TankBehavior {
 	}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *GilgameshBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *GilgameshBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range gilgameshSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *GilgameshBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := gilgameshSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *GilgameshBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, gilgameshSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
 func (t *GilgameshBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	t.marks = make(map[int]*gilMark)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 362101, 362102)
 }
 
@@ -146,7 +174,10 @@ func (t *GilgameshBehavior) stepField(a *arena.Arena, ownerID int, f *gilField, 
 		if !ok || t.fields[f.id] != f {
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, f.pos, 144, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(f.pos, tgt.PositionAt(dueMS)) > 144 {
+				continue
+			}
 			t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, f.power, "0.6"), f.generation, true, dueMS)
 			tgt.ApplyBuff(ar, arena.BuffSpec{TemplateID: 362203, SourceID: cur.ID, Stacks: 1, HasStacks: true}, dueMS)
 		}
@@ -201,7 +232,7 @@ func (t *GilgameshBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		return false
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -237,7 +268,9 @@ func (t *GilgameshBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		applyBuffIDs(a, self, self, nowMS, 362401, 362403)
 		self.AddBuffShield(a, 362402, decMulStr(a.DecCtx, self.MaxHP, "0.2"), self, -1, false, nowMS)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 

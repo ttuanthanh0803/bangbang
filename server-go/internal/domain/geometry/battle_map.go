@@ -11,15 +11,135 @@ import (
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
+// MapNPCExplosion describes an on-death area blast on explosive map objects (e.g., Map 37).
+type MapNPCExplosion struct {
+	Damage int `json:"damage"`
+	Radius int `json:"radius"`
+}
+
 // MapNPC captures an authored static map NPC spawn entry.
 type MapNPC struct {
-	Instance   int
-	Template   int
-	X          float64
-	Y          float64
-	Camp       int
-	HP         int
-	ScriptOnly bool
+	Instance              int
+	Template              int
+	X                     float64
+	Y                     float64
+	Camp                  int
+	HP                    int
+	ScriptOnly            bool
+	Base                  bool
+	SkillDamageMultiplier float64
+	Explosion             *MapNPCExplosion
+	Removes               []int
+	Unlocks               []int
+	SpiderNest            int
+}
+
+// MapRoboPath defines a patrol edge between two route nodes.
+type MapRoboPath struct {
+	Ends   [2]int     `json:"ends"`
+	Points []IntPoint `json:"points"`
+}
+
+// MapRoboLogic defines adjacency for patrol route points.
+type MapRoboLogic struct {
+	ID   int   `json:"id"`
+	Next []int `json:"next"`
+}
+
+// MapRobo captures an authored Robo / Mascot / SpiderNest spawner entry.
+type MapRobo struct {
+	Point    int
+	Template int
+	Position IntPoint
+	Camp     int
+	Paths    []MapRoboPath
+	Logic    []MapRoboLogic
+}
+
+// MapFlag captures an authored capture point on Occupy maps.
+type MapFlag struct {
+	Index     int
+	Position  IntPoint
+	Camp      int
+	Locked    bool
+	CaptureMS int64
+	Score     int
+}
+
+// MapBaseWave captures an authored BaseRobot wave spawner (Map 50).
+type MapBaseWave struct {
+	Point           int
+	Template        int
+	Position        IntPoint
+	Camp            int
+	BeginSeconds    int64
+	IntervalSeconds int64
+}
+
+// MapTornado captures an authored Quicksand tornado hazard (Map 170).
+type MapTornado struct {
+	Point    int
+	Template int
+	Position IntPoint
+	SpawnMS  int64
+	Route    []IntPoint
+}
+
+// MapTotem captures an authored Totem objective (Map 18).
+type MapTotem struct {
+	Template int
+	Position IntPoint
+	Camp     int
+}
+
+// MapTower captures an authored Energy/Electric tower (Map 21).
+type MapTower struct {
+	Template int
+	Position IntPoint
+	Camp     int
+}
+
+// MapCow captures an authored Cow / Mine-cart escort objective (Map 20/36).
+type MapCow struct {
+	Template int
+	Name     string
+	Camp     int
+	BarnCamp int
+	Position IntPoint
+	Route    []IntPoint
+}
+
+// MapBarn captures an authored barn decoration (Map 20/36).
+type MapBarn struct {
+	Point    int
+	Template int
+	Camp     int
+	Position IntPoint
+}
+
+// MapBombCart captures an authored Escort bomb cart (Map 70).
+type MapBombCart struct {
+	Template int
+	Camp     int
+	Position IntPoint
+	Route    []IntPoint
+}
+
+// MapPortal captures an authored one-way map portal entry (Map 35, Map 40).
+type MapPortal struct {
+	Index        int      `json:"index"`
+	Position     IntPoint `json:"position"`
+	Template     int      `json:"template"`
+	State        int      `json:"state"`
+	CooldownMS   int64    `json:"cooldown_ms"`
+	Radius       float64  `json:"radius"`
+	Destinations []int    `json:"destinations"`
+}
+
+// MapPVEBarrier captures an authored PVE barrier door and its trigger point.
+type MapPVEBarrier struct {
+	Point int  `json:"point"`
+	Rect  Rect `json:"rect"`
 }
 
 // MapData represents immutable parsed battle map geometry loaded from gamedata.Catalog.
@@ -33,9 +153,24 @@ type MapData struct {
 	Spawns           map[int][]IntPoint
 	Respawns         map[int][]IntPoint
 	NPCs             []MapNPC
-	PVEBarriers      []Rect
+	Robos            []MapRobo
+	Mascots          []MapRobo
+	SpiderNests      []MapRobo
+	Flags            []MapFlag
+	BaseWaves        []MapBaseWave
+	Tornadoes        []MapTornado
+	Totems           []MapTotem
+	EnergyTowers     []MapTower
+	ElectricTowers   []MapTower
+	Cows             []MapCow
+	Barns            []MapBarn
+	BombCarts        []MapBombCart
+	Bushes           map[string]int
+	PVEBarriers      []MapPVEBarrier
 	PlayableExterior []Rect
 	WalkObjectRects  []Rect
+	Portals          []MapPortal
+	AirDrops         []IntPoint
 }
 
 // BattleMap holds per-Arena map geometry, dynamic obstacle removal state,
@@ -49,6 +184,8 @@ type BattleMap struct {
 	Walls            []Rect
 	MovementWalls    []Rect
 	PlayableExterior []Rect
+	Portals          []MapPortal
+	AirDrops         []IntPoint
 
 	walkObjectCounts map[Rect]int
 	bulletIndex      *RectIndex
@@ -58,26 +195,152 @@ type BattleMap struct {
 	walkCache        map[Point]bool
 }
 
+type rawRoboJSON struct {
+	Point    int    `json:"point"`
+	Template int    `json:"template"`
+	Position [2]int `json:"position"`
+	Camp     int    `json:"camp"`
+	Paths    []struct {
+		Ends   [2]int   `json:"ends"`
+		Points [][2]int `json:"points"`
+	} `json:"paths"`
+	Logic []struct {
+		ID   int   `json:"id"`
+		Next []int `json:"next"`
+	} `json:"logic"`
+}
+
+func convertRawRobos(raw []rawRoboJSON) []MapRobo {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]MapRobo, 0, len(raw))
+	for _, r := range raw {
+		paths := make([]MapRoboPath, 0, len(r.Paths))
+		for _, p := range r.Paths {
+			pts := make([]IntPoint, len(p.Points))
+			for i, pt := range p.Points {
+				pts[i] = IntPoint{X: pt[0], Y: pt[1]}
+			}
+			paths = append(paths, MapRoboPath{Ends: p.Ends, Points: pts})
+		}
+		logic := make([]MapRoboLogic, 0, len(r.Logic))
+		for _, l := range r.Logic {
+			next := make([]int, len(l.Next))
+			copy(next, l.Next)
+			logic = append(logic, MapRoboLogic{ID: l.ID, Next: next})
+		}
+		out = append(out, MapRobo{
+			Point:    r.Point,
+			Template: r.Template,
+			Position: IntPoint{X: r.Position[0], Y: r.Position[1]},
+			Camp:     r.Camp,
+			Paths:    paths,
+			Logic:    logic,
+		})
+	}
+	return out
+}
+
 type rawBattleMapJSON struct {
-	Width         int              `json:"width"`
-	Height        int              `json:"height"`
-	Bounds        [4]float64       `json:"bounds"`
-	Walls         [][4]float64     `json:"walls"`
-	MovementWalls [][4]float64     `json:"movement_walls"`
+	Width         int                 `json:"width"`
+	Height        int                 `json:"height"`
+	Bounds        [4]float64          `json:"bounds"`
+	Walls         [][4]float64        `json:"walls"`
+	MovementWalls [][4]float64        `json:"movement_walls"`
 	Spawns        map[string][][2]int `json:"spawns"`
 	Respawns      map[string][][2]int `json:"respawns"`
 	NPCs          []struct {
-		Instance   int     `json:"instance"`
-		Template   int     `json:"template"`
-		X          float64 `json:"x"`
-		Y          float64 `json:"y"`
-		Camp       int     `json:"camp"`
-		HP         int     `json:"hp"`
-		ScriptOnly bool    `json:"script_only"`
+		Instance              int              `json:"instance"`
+		Template              int              `json:"template"`
+		X                     float64          `json:"x"`
+		Y                     float64          `json:"y"`
+		Camp                  int              `json:"camp"`
+		HP                    int              `json:"hp"`
+		ScriptOnly            bool             `json:"script_only"`
+		Base                  bool             `json:"base"`
+		SkillDamageMultiplier float64          `json:"skill_damage_multiplier"`
+		Explosion             *MapNPCExplosion `json:"explosion"`
+		Removes               []int            `json:"removes"`
+		Unlocks               []int            `json:"unlocks"`
+		SpiderNest            int              `json:"spider_nest"`
 	} `json:"npcs"`
+	Robos       []rawRoboJSON `json:"robos"`
+	Mascots     []rawRoboJSON `json:"mascots"`
+	SpiderNests []rawRoboJSON `json:"spider_nests"`
+	Flags       []struct {
+		Index     int    `json:"index"`
+		Position  [2]int `json:"position"`
+		Camp      int    `json:"camp"`
+		Locked    int    `json:"locked"`
+		CaptureMS int64  `json:"capture_ms"`
+		Score     int    `json:"score"`
+	} `json:"flags"`
+	BaseWaves []struct {
+		Point           int    `json:"point"`
+		Template        int    `json:"template"`
+		Position        [2]int `json:"position"`
+		Camp            int    `json:"camp"`
+		BeginSeconds    int64  `json:"begin_seconds"`
+		IntervalSeconds int64  `json:"interval_seconds"`
+	} `json:"base_waves"`
+	Tornadoes []struct {
+		Point    int      `json:"point"`
+		Template int      `json:"template"`
+		Position [2]int   `json:"position"`
+		SpawnMS  int64    `json:"spawn_ms"`
+		Route    [][2]int `json:"route"`
+	} `json:"tornadoes"`
+	Totems []struct {
+		Template int    `json:"template"`
+		Position [2]int `json:"position"`
+		Camp     int    `json:"camp"`
+	} `json:"totems"`
+	EnergyTowers []struct {
+		Template int    `json:"template"`
+		Position [2]int `json:"position"`
+		Camp     int    `json:"camp"`
+	} `json:"energy_towers"`
+	ElectricTowers []struct {
+		Template int    `json:"template"`
+		Position [2]int `json:"position"`
+		Camp     int    `json:"camp"`
+	} `json:"electric_towers"`
+	Cows []struct {
+		Template int      `json:"template"`
+		Name     string   `json:"name"`
+		Camp     int      `json:"camp"`
+		BarnCamp int      `json:"barn_camp"`
+		Position [2]int   `json:"position"`
+		Route    [][2]int `json:"route"`
+	} `json:"cows"`
+	Barns []struct {
+		Point    int    `json:"point"`
+		Template int    `json:"template"`
+		Camp     int    `json:"camp"`
+		Position [2]int `json:"position"`
+	} `json:"barns"`
+	BombCarts []struct {
+		Template int      `json:"template"`
+		Camp     int      `json:"camp"`
+		Position [2]int   `json:"position"`
+		Route    [][2]int `json:"route"`
+	} `json:"bomb_carts"`
+	Bushes      map[string]int `json:"bushes"`
 	PVEBarriers []struct {
-		Rect [4]float64 `json:"rect"`
+		Point int        `json:"point"`
+		Rect  [4]float64 `json:"rect"`
 	} `json:"pve_barriers"`
+	Portals []struct {
+		Index        int     `json:"index"`
+		Position     [2]int  `json:"position"`
+		Template     int     `json:"template"`
+		State        int     `json:"state"`
+		CooldownMS   int64   `json:"cooldown_ms"`
+		Radius       float64 `json:"radius"`
+		Destinations []int   `json:"destinations"`
+	} `json:"portals"`
+	AirDrops [][2]int `json:"air_drops"`
 }
 
 // LoadMapData parses immutable MapData from catalog for mapID (supporting 101, 40002, and battle_map_*).
@@ -165,14 +428,25 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 	}
 
 	for _, n := range raw.NPCs {
+		var expCopy *MapNPCExplosion
+		if n.Explosion != nil {
+			c := *n.Explosion
+			expCopy = &c
+		}
 		npc := MapNPC{
-			Instance:   n.Instance,
-			Template:   n.Template,
-			X:          n.X,
-			Y:          n.Y,
-			Camp:       n.Camp,
-			HP:         n.HP,
-			ScriptOnly: n.ScriptOnly,
+			Instance:              n.Instance,
+			Template:              n.Template,
+			X:                     n.X,
+			Y:                     n.Y,
+			Camp:                  n.Camp,
+			HP:                    n.HP,
+			ScriptOnly:            n.ScriptOnly,
+			Base:                  n.Base,
+			SkillDamageMultiplier: n.SkillDamageMultiplier,
+			Explosion:             expCopy,
+			Removes:               append([]int(nil), n.Removes...),
+			Unlocks:               append([]int(nil), n.Unlocks...),
+			SpiderNest:            n.SpiderNest,
 		}
 		md.NPCs = append(md.NPCs, npc)
 		if mapID == 70 && npc.ScriptOnly {
@@ -203,8 +477,124 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 
 	for _, b := range raw.PVEBarriers {
 		r := Rect{Left: b.Rect[0], Top: b.Rect[1], Right: b.Rect[2], Bottom: b.Rect[3]}
-		md.PVEBarriers = append(md.PVEBarriers, r)
+		md.PVEBarriers = append(md.PVEBarriers, MapPVEBarrier{Point: b.Point, Rect: r})
 		md.WalkObjectRects = append(md.WalkObjectRects, r)
+	}
+
+	for _, p := range raw.Portals {
+		dests := make([]int, len(p.Destinations))
+		copy(dests, p.Destinations)
+		md.Portals = append(md.Portals, MapPortal{
+			Index:        p.Index,
+			Position:     IntPoint{X: p.Position[0], Y: p.Position[1]},
+			Template:     p.Template,
+			State:        p.State,
+			CooldownMS:   p.CooldownMS,
+			Radius:       p.Radius,
+			Destinations: dests,
+		})
+	}
+
+	for _, ad := range raw.AirDrops {
+		md.AirDrops = append(md.AirDrops, IntPoint{X: ad[0], Y: ad[1]})
+	}
+
+	md.Robos = convertRawRobos(raw.Robos)
+	md.Mascots = convertRawRobos(raw.Mascots)
+	md.SpiderNests = convertRawRobos(raw.SpiderNests)
+	for _, f := range raw.Flags {
+		md.Flags = append(md.Flags, MapFlag{
+			Index:     f.Index,
+			Position:  IntPoint{X: f.Position[0], Y: f.Position[1]},
+			Camp:      f.Camp,
+			Locked:    f.Locked != 0,
+			CaptureMS: f.CaptureMS,
+			Score:     f.Score,
+		})
+	}
+	for _, bw := range raw.BaseWaves {
+		md.BaseWaves = append(md.BaseWaves, MapBaseWave{
+			Point:           bw.Point,
+			Template:        bw.Template,
+			Position:        IntPoint{X: bw.Position[0], Y: bw.Position[1]},
+			Camp:            bw.Camp,
+			BeginSeconds:    bw.BeginSeconds,
+			IntervalSeconds: bw.IntervalSeconds,
+		})
+	}
+	for _, tor := range raw.Tornadoes {
+		route := make([]IntPoint, len(tor.Route))
+		for i, pt := range tor.Route {
+			route[i] = IntPoint{X: pt[0], Y: pt[1]}
+		}
+		md.Tornadoes = append(md.Tornadoes, MapTornado{
+			Point:    tor.Point,
+			Template: tor.Template,
+			Position: IntPoint{X: tor.Position[0], Y: tor.Position[1]},
+			SpawnMS:  tor.SpawnMS,
+			Route:    route,
+		})
+	}
+	for _, tot := range raw.Totems {
+		md.Totems = append(md.Totems, MapTotem{
+			Template: tot.Template,
+			Position: IntPoint{X: tot.Position[0], Y: tot.Position[1]},
+			Camp:     tot.Camp,
+		})
+	}
+	for _, tw := range raw.EnergyTowers {
+		md.EnergyTowers = append(md.EnergyTowers, MapTower{
+			Template: tw.Template,
+			Position: IntPoint{X: tw.Position[0], Y: tw.Position[1]},
+			Camp:     tw.Camp,
+		})
+	}
+	for _, tw := range raw.ElectricTowers {
+		md.ElectricTowers = append(md.ElectricTowers, MapTower{
+			Template: tw.Template,
+			Position: IntPoint{X: tw.Position[0], Y: tw.Position[1]},
+			Camp:     tw.Camp,
+		})
+	}
+	for _, cow := range raw.Cows {
+		route := make([]IntPoint, len(cow.Route))
+		for i, pt := range cow.Route {
+			route[i] = IntPoint{X: pt[0], Y: pt[1]}
+		}
+		md.Cows = append(md.Cows, MapCow{
+			Template: cow.Template,
+			Name:     cow.Name,
+			Camp:     cow.Camp,
+			BarnCamp: cow.BarnCamp,
+			Position: IntPoint{X: cow.Position[0], Y: cow.Position[1]},
+			Route:    route,
+		})
+	}
+	for _, barn := range raw.Barns {
+		md.Barns = append(md.Barns, MapBarn{
+			Point:    barn.Point,
+			Template: barn.Template,
+			Camp:     barn.Camp,
+			Position: IntPoint{X: barn.Position[0], Y: barn.Position[1]},
+		})
+	}
+	for _, bc := range raw.BombCarts {
+		route := make([]IntPoint, len(bc.Route))
+		for i, pt := range bc.Route {
+			route[i] = IntPoint{X: pt[0], Y: pt[1]}
+		}
+		md.BombCarts = append(md.BombCarts, MapBombCart{
+			Template: bc.Template,
+			Camp:     bc.Camp,
+			Position: IntPoint{X: bc.Position[0], Y: bc.Position[1]},
+			Route:    route,
+		})
+	}
+	if len(raw.Bushes) > 0 {
+		md.Bushes = make(map[string]int, len(raw.Bushes))
+		for k, v := range raw.Bushes {
+			md.Bushes[k] = v
+		}
 	}
 
 	return md, nil
@@ -221,6 +611,8 @@ func NewBattleMap(md *MapData) *BattleMap {
 		Walls:            append([]Rect(nil), md.Walls...),
 		MovementWalls:    append([]Rect(nil), md.MovementWalls...),
 		PlayableExterior: append([]Rect(nil), md.PlayableExterior...),
+		Portals:          append([]MapPortal(nil), md.Portals...),
+		AirDrops:         append([]IntPoint(nil), md.AirDrops...),
 		walkObjectCounts: countRects(md.WalkObjectRects),
 		walkCache:        make(map[Point]bool, 256),
 	}
@@ -257,17 +649,36 @@ func (bm *BattleMap) RemoveObjects(rectangles []Rect) {
 
 // Spawn returns the spawn or respawn position for camp and slot index.
 func (bm *BattleMap) Spawn(camp, index int, respawn bool) IntPoint {
+	if bm == nil || bm.Data == nil {
+		return IntPoint{}
+	}
 	table := bm.Data.Spawns
 	if respawn {
 		table = bm.Data.Respawns
 	}
 	pts := table[camp]
+	if len(pts) == 0 {
+		pts = bm.Data.Spawns[camp]
+	}
+	if len(pts) == 0 {
+		return IntPoint{}
+	}
 	return pts[index%len(pts)]
 }
 
 // Inside reports whether pos lies inside the full map canvas [0, Width] x [0, Height].
 func (bm *BattleMap) Inside(pos Point) bool {
 	return pos.X >= 0 && pos.X <= float64(bm.Width) && pos.Y >= 0 && pos.Y <= float64(bm.Height)
+}
+
+// InsideInt reports whether discrete integer pos lies inside the full map canvas [0, Width] x [0, Height].
+func (bm *BattleMap) InsideInt(pos IntPoint) bool {
+	return pos.X >= 0 && pos.X <= bm.Width && pos.Y >= 0 && pos.Y <= bm.Height
+}
+
+// WalkBounds reports whether pos lies within the playable bounds and exterior void.
+func (bm *BattleMap) WalkBounds(pos Point) bool {
+	return bm.walkBounds(pos)
 }
 
 // ClampTankPosition clamps pos within playable map Bounds using Python half-even rounding.
@@ -278,6 +689,21 @@ func (bm *BattleMap) ClampTankPosition(pos Point) IntPoint {
 		X: int(pycompat.Round(cx)),
 		Y: int(pycompat.Round(cy)),
 	}
+}
+
+// ClampTankPositionInt clamps discrete integer pos within playable map Bounds.
+func (bm *BattleMap) ClampTankPositionInt(pos IntPoint) IntPoint {
+	return bm.ClampTankPosition(Point{X: float64(pos.X), Y: float64(pos.Y)})
+}
+
+// Portal returns the MapPortal matching the authored portal index.
+func (bm *BattleMap) Portal(index int) (MapPortal, bool) {
+	for _, p := range bm.Portals {
+		if p.Index == index {
+			return p, true
+		}
+	}
+	return MapPortal{}, false
 }
 
 // InPlayableRegion guards against authored exterior voids (e.g., Map 7 north/west exterior).
@@ -373,12 +799,12 @@ func (bm *BattleMap) mobileTankLanding(start, dest Point, water []Rect) IntPoint
 	}
 
 	if mobile(dest) {
-		return IntPoint{X: int(dest.X), Y: int(dest.Y)}
+		return IntPoint{X: int(pycompat.Round(dest.X)), Y: int(pycompat.Round(dest.Y))}
 	}
 	clampedStart := bm.ClampTankPosition(start)
 	s := Point{X: float64(clampedStart.X), Y: float64(clampedStart.Y)}
 	steps := max(1, int(math.Ceil(math.Max(math.Abs(dest.X-s.X), math.Abs(dest.Y-s.Y)))))
-	prev := IntPoint{X: int(dest.X), Y: int(dest.Y)}
+	prev := IntPoint{X: int(pycompat.Round(dest.X)), Y: int(pycompat.Round(dest.Y))}
 	for i := steps - 1; i >= 0; i-- {
 		ptRaw := PointAt(s, dest, float64(i)/float64(steps))
 		ptInt := IntPoint{X: int(pycompat.Round(ptRaw.X)), Y: int(pycompat.Round(ptRaw.Y))}
@@ -400,7 +826,7 @@ func (bm *BattleMap) mobileTankLanding(start, dest Point, water []Rect) IntPoint
 			return ptInt
 		}
 	}
-	return IntPoint{X: int(dest.X), Y: int(dest.Y)}
+	return IntPoint{X: int(pycompat.Round(dest.X)), Y: int(pycompat.Round(dest.Y))}
 }
 
 // WallContact returns the earliest contact fraction against map walls (bullets or movement).

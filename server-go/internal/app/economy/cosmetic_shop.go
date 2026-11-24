@@ -5,11 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -113,7 +117,7 @@ func ApplyCosmeticBuy(
 				continue
 			}
 			if it.TemplateID == int32(tplID) && it.Count > 0 {
-				return errors.New("bạn đã sở hữu món này vĩnh viễn, không cần mua lại")
+				return errors.New("Bạn đã sở hữu món này vĩnh viễn, không cần mua lại.")
 			}
 			occupied[it.SlotNo] = true
 		}
@@ -125,13 +129,13 @@ func ApplyCosmeticBuy(
 			}
 		}
 		if freeSlot < 0 {
-			return errors.New("túi avatar/nền đã đầy")
+			return errors.New("Túi avatar/nền đã đầy.")
 		}
 
 		refID := fmt.Sprintf("cosmetic_buy:%d:%d", profileID, tplID)
 		if err := ApplyCurrencyDeltaTx(ctx, q, &profile, CurrencySilver, -cosmeticPriceSilver, "cosmetic_buy", refID); err != nil {
 			if errors.Is(err, ErrInsufficientFunds) {
-				return errors.New("bạn không đủ 100 bạc")
+				return errors.New("Bạn không đủ 100 bạc.")
 			}
 			return err
 		}
@@ -174,7 +178,8 @@ func ApplyCosmeticBuy(
 	return res
 }
 
-// ApplyCosmeticUse equips or unequips an owned permanent avatar/background (C153).
+// ApplyCosmeticUse equips or unequips an owned permanent avatar/background (C153)
+// or opens boxes/eggs if container is grocery (container 2).
 func ApplyCosmeticUse(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -184,13 +189,34 @@ func ApplyCosmeticUse(
 	payload []byte,
 	inRestrictedPhase bool,
 ) CosmeticResult {
+	useReq, err := protocol.DecodeItemUse(payload)
+	if err != nil {
+		return cosmeticErr(protocol.MsgCUseItem, "Yêu cầu shop không hợp lệ.")
+	}
+
+	if useReq.Container == 2 {
+		if inRestrictedPhase {
+			return cosmeticErr(protocol.MsgCUseItem, "Hãy về sảnh hoặc phòng chờ để mở trứng và sử dụng vật phẩm.")
+		}
+		if useReq.Slot < 0 {
+			return cosmeticErr(protocol.MsgCUseItem, "Yêu cầu sử dụng không hợp lệ.")
+		}
+		return applyBoxOpen(ctx, pool, cat, profileID, useReq)
+	}
+
 	if inRestrictedPhase {
 		return cosmeticErr(protocol.MsgCUseItem, "Hãy về sảnh hoặc phòng chờ để mua/chọn avatar và nền.")
 	}
-	container, slot, err := protocol.DecodeCosmeticUse(payload, charUUID)
-	if err != nil {
-		return cosmeticErr(protocol.MsgCUseItem, err.Error())
+	minSlot := int16(0)
+	if useReq.Container == 7 {
+		minSlot = -1
 	}
+	if (useReq.Container != 4 && useReq.Container != 7) || useReq.Slot < minSlot || (useReq.Count != 0 && useReq.Count != 1) || useReq.AutoUse != 0 || (useReq.Target != "" && useReq.Target != charUUID) {
+		return cosmeticErr(protocol.MsgCUseItem, "Chỉ hỗ trợ chọn avatar/nền đã sở hữu cho nhân vật của bạn.")
+	}
+
+	container := useReq.Container
+	slot := useReq.Slot
 	cosMap, err := cosmeticCatalogMap(cat)
 	if err != nil {
 		return cosmeticErr(protocol.MsgCUseItem, "Danh mục shop chưa sẵn sàng.")
@@ -220,12 +246,12 @@ func ApplyCosmeticUse(
 		}
 		removing := container == 7 && slot == -1
 		if !removing && (target == nil || target.LifeTime != 0) {
-			return errors.New("không tìm thấy avatar/nền vĩnh viễn trong túi")
+			return errors.New("Không tìm thấy avatar/nền vĩnh viễn trong túi.")
 		}
 		if !removing {
 			entry, ok := cosMap[int(target.TemplateID)]
 			if !ok || uint32(entry.Container) != container {
-				return errors.New("món này chưa đủ tài nguyên để sử dụng")
+				return errors.New("Món này chưa đủ tài nguyên để sử dụng.")
 			}
 		}
 
@@ -279,6 +305,484 @@ func ApplyCosmeticUse(
 			protocol.EncodeFrame(protocol.MsgSInventoryList, protocol.EncodeInventoryList(container, wireItems, 1)),
 			notifyFrame,
 		}
+		return nil
+	})
+	if err != nil {
+		return cosmeticErr(protocol.MsgCUseItem, err.Error())
+	}
+	return res
+}
+
+func aggregateGrants(grants []BoxRewardGrant) []BoxRewardGrant {
+	var result []BoxRewardGrant
+	indexMap := make(map[string]int)
+	for _, g := range grants {
+		key := fmt.Sprintf("%s:%v", g.Kind, g.ID)
+		if idx, exists := indexMap[key]; exists {
+			result[idx].Quantity += g.Quantity
+		} else {
+			indexMap[key] = len(result)
+			result = append(result, g)
+		}
+	}
+	return result
+}
+
+func useTankCard(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	shopCat *NormalShopCatalog,
+	profileID int64,
+	profile sqlcdb.Profile,
+	target *sqlcdb.InventoryItem,
+	garage []sqlcdb.GarageTank,
+	items []sqlcdb.InventoryItem,
+	itemRow gamedata.Row,
+) (CosmeticResult, error) {
+	tid, err := strconv.Atoi(itemRow["iReuseA"])
+	if err != nil || tid <= 0 {
+		return CosmeticResult{}, errors.New("Thẻ Tank này có cấu hình xe không hợp lệ.")
+	}
+	for _, t := range garage {
+		if int(t.TankID) == tid && t.ContType == 0 {
+			return CosmeticResult{}, errors.New("Bạn đã sở hữu xe tank này trong Gara rồi.")
+		}
+	}
+
+	flags := uint32(target.ExtFlag)
+	if flags&2 != 0 {
+		return CosmeticResult{}, errors.New("Vật phẩm đang khóa bảo vệ; không sử dụng.")
+	}
+
+	refConsume := shopItemRef{
+		Container:    int(target.Container),
+		UUID:         target.Uuid,
+		TemplateID:   uint32(target.TemplateID),
+		Count:        int(target.Count),
+		SlotNo:       int(target.SlotNo),
+		ConsumeCount: 1,
+	}
+
+	commitBranch := plannedBranch{
+		outcome: "use_tank_card",
+		grants: []BoxRewardGrant{{
+			Kind:     "tank",
+			ID:       tid,
+			Quantity: 1,
+		}},
+		consume: &refConsume,
+	}
+
+	opID := fmt.Sprintf("use-card-%d-%d", profileID, time.Now().UnixNano())
+	nativeFrames, err := commitShopBranch(ctx, q, cat, clock.NewReal(), profileID, opID, &profile, &items, &garage, commitBranch, shopCat)
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+
+	tankName := itemRow["szName"]
+	if baseRow, bErr := cat.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(tid)}); bErr == nil && baseRow["szName"] != "" {
+		tankName = baseRow["szName"]
+	}
+
+	settleFrame := protocol.EncodeSettleAwardFull(protocol.SettleAwardInfo{
+		OpType:  3,
+		TankIDs: []uint32{uint32(tid)},
+		IsShow:  1,
+	})
+	nativeFrames = append(nativeFrames, settleFrame)
+
+	tipMsg := fmt.Sprintf("Kích hoạt Thẻ Tank thành công: Nhận được Tank %s!", tankName)
+	tipFrame := protocol.EncodeTip(uint32(protocol.MsgCUseItem), tipMsg)
+	nativeFrames = append(nativeFrames, tipFrame)
+
+	return CosmeticResult{
+		Avatar:     profile.Avatar,
+		DecorateID: profile.DecorateID,
+		Frames:     nativeFrames,
+	}, nil
+}
+
+func applyBoxOpen(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	profileID int64,
+	req protocol.ItemUseRequest,
+) CosmeticResult {
+	if cat == nil {
+		return cosmeticErr(protocol.MsgCUseItem, "Danh mục shop chưa sẵn sàng.")
+	}
+	shopCat, err := LoadNormalShopCatalog(cat)
+	if err != nil {
+		return cosmeticErr(protocol.MsgCUseItem, "Danh mục shop chưa sẵn sàng.")
+	}
+
+	var res CosmeticResult
+	err = pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		profile, err := q.GetProfileForUpdate(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		garage, err := q.ListGarageTanksByProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+
+		var target *sqlcdb.InventoryItem
+		for i := range items {
+			if items[i].Container == int32(req.Container) && items[i].SlotNo == req.Slot && items[i].Count > 0 {
+				target = &items[i]
+				break
+			}
+		}
+		if target == nil && req.Slot < 0 {
+			for i := range items {
+				if items[i].Container == int32(req.Container) && items[i].Count > 0 {
+					if _, exists := shopCat.Boxes[strconv.Itoa(int(items[i].TemplateID))]; exists {
+						target = &items[i]
+						break
+					}
+				}
+			}
+		}
+		if target == nil {
+			return errors.New("Không tìm thấy vật phẩm trong ô đã chọn.")
+		}
+
+		// Check if target is a Thẻ Tank (nType == 46 in ItemTemplate_table.xml)
+		if cat != nil {
+			if itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(int(target.TemplateID))}); err == nil && itemRow["nType"] == "46" {
+				cardRes, cErr := useTankCard(ctx, q, cat, shopCat, profileID, profile, target, garage, items, itemRow)
+				if cErr != nil {
+					return cErr
+				}
+				res = cardRes
+				return nil
+			}
+		}
+
+		box, ok := shopCat.Boxes[strconv.Itoa(int(target.TemplateID))]
+		if !ok {
+			return errors.New("Vật phẩm này chưa có cơ chế sử dụng được hỗ trợ.")
+		}
+
+		flags := uint32(target.ExtFlag)
+		if flags&2 != 0 {
+			return errors.New("Vật phẩm/trợ thủ đang khóa bảo vệ; không mở hộp.")
+		}
+		if flags&^uint32(17) != 0 {
+			return errors.New("Vật phẩm đang có cờ bảo vệ/trạng thái chưa hỗ trợ; chưa mở hộp.")
+		}
+		if target.LifeTime != 0 {
+			return errors.New("Chưa hỗ trợ mở vật phẩm có thời hạn.")
+		}
+
+		batchLimit := 1
+		if req.Count <= 0 {
+			batchLimit = int(target.Count)
+		} else {
+			batchLimit = int(req.Count)
+			if batchLimit > int(target.Count) {
+				batchLimit = int(target.Count)
+			}
+		}
+		if batchLimit <= 0 {
+			return errors.New("Số lượng mở không hợp lệ.")
+		}
+
+		ref := shopItemRef{
+			Container:  int(target.Container),
+			UUID:       target.Uuid,
+			TemplateID: uint32(target.TemplateID),
+			Count:      int(target.Count),
+			SlotNo:     int(target.SlotNo),
+		}
+
+		var branches []plannedBranch
+		if box.Mode == "fixed" {
+			branches = []plannedBranch{{outcome: "fixed", grants: box.FixedRewards, consume: &ref}}
+		} else if box.Mode == "random" && box.MainPercent == 10 && box.MaterialPercent == 90 {
+			for _, g := range box.MainRewards {
+				branches = append(branches, plannedBranch{outcome: "main", grants: []BoxRewardGrant{g}, consume: &ref})
+			}
+			for _, g := range box.MaterialRewards {
+				branches = append(branches, plannedBranch{outcome: "material", grants: []BoxRewardGrant{g}, consume: &ref})
+			}
+		} else {
+			return errors.New("Hộp chưa có cấu hình phần thưởng đã kiểm tra.")
+		}
+
+		if len(branches) == 0 {
+			return errors.New("Hộp chưa có phần thưởng hợp lệ.")
+		}
+
+		for _, br := range branches {
+			for _, g := range br.grants {
+				if g.Kind == "item" {
+					desc := resolveRewardDesc(shopCat, cat, g.Kind, g.ID)
+					if desc.Container == ref.Container {
+						return errors.New("Hộp có phần thưởng cùng ngăn chưa được kiểm tra; chưa mở hộp.")
+					}
+				}
+			}
+		}
+
+		for _, g := range box.MainRewards {
+			desc := resolveRewardDesc(shopCat, cat, g.Kind, g.ID)
+			switch g.Kind {
+			case "tank":
+				tid, _ := grantIDInt(g.ID)
+				tankOwned := false
+				for _, t := range garage {
+					if int(t.TankID) == tid && t.ContType == 0 {
+						tankOwned = true
+						break
+					}
+				}
+				if tankOwned {
+					hasCard := false
+					if cat != nil {
+						_, _, hasCard = cat.FindTankCardItem(tid)
+					}
+					if !hasCard {
+						return errors.New("Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp.")
+					}
+				}
+			case "item":
+				if !desc.Unique {
+					continue
+				}
+				iid, _ := grantIDInt(g.ID)
+				for _, it := range items {
+					if int(it.TemplateID) == iid && it.Count > 0 && it.LifeTime == 0 {
+						return errors.New("Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp.")
+					}
+				}
+			}
+		}
+
+		// Pre-flight check: ensure at least one egg can be opened under all potential branches.
+		refSingle := ref
+		refSingle.ConsumeCount = 1
+		for _, br := range branches {
+			sim := cloneSimState(profile, items, garage)
+			if err := simulateConsumeBox(&sim, &refSingle); err != nil {
+				return err
+			}
+			effectiveBrGrants := make([]BoxRewardGrant, len(br.grants))
+			copy(effectiveBrGrants, br.grants)
+			for gIdx, g := range effectiveBrGrants {
+				if g.Kind == "tank" {
+					tid, _ := grantIDInt(g.ID)
+					tankOwned := false
+					for _, gt := range sim.garage {
+						if int(gt.TankID) == tid && gt.ContType == 0 {
+							tankOwned = true
+							break
+						}
+					}
+					if tankOwned {
+						if cardID, _, hasCard := cat.FindTankCardItem(tid); hasCard {
+							effectiveBrGrants[gIdx] = BoxRewardGrant{
+								Kind:     "item",
+								ID:       cardID,
+								Quantity: 1,
+							}
+						}
+					}
+				}
+			}
+			if err := simulateGrants(&sim, effectiveBrGrants, shopCat, cat); err != nil {
+				var se *shopError
+				if errors.As(err, &se) {
+					if se.code == "already_owned" {
+						return errors.New("Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Hộp được giữ nguyên; không quay lại hoặc đổi thành vật phẩm khác.")
+					}
+					if se.code == "bag_full" {
+						return errors.New("Cần đủ chỗ cho mọi phần thưởng có thể nhận. Dọn túi rồi mở lại; hộp được giữ nguyên.")
+					}
+					if se.code == "wallet_overflow" {
+						return errors.New("Ví sẽ vượt giới hạn; hộp được giữ nguyên.")
+					}
+				}
+				return err
+			}
+		}
+
+		// Simulation and execution loop for batch open.
+		// Duplicate tanks won in the batch are automatically converted to Thẻ Tank in bag.
+		sim := cloneSimState(profile, items, garage)
+		var actualOpened int
+		var chosenGrants []BoxRewardGrant
+		var hasMainOutcome bool
+
+		for i := 0; i < batchLimit; i++ {
+			simRollback := cloneSimState(sim.profile, sim.items, sim.garage)
+			refOne := ref
+			refOne.ConsumeCount = 1
+			if err := simulateConsumeBox(&sim, &refOne); err != nil {
+				sim = simRollback
+				if actualOpened == 0 {
+					return err
+				}
+				break
+			}
+
+			var chosen plannedBranch
+			if box.Mode == "fixed" {
+				chosen = branches[0]
+			} else {
+				var err error
+				chosen, err = selectBranch("open_box", branches)
+				if err != nil {
+					sim = simRollback
+					if actualOpened == 0 {
+						return err
+					}
+					break
+				}
+			}
+
+			// If a tank reward is won and the player ALREADY owns this tank in sim.garage:
+			// convert it into the corresponding Thẻ Tank item!
+			effectiveGrants := make([]BoxRewardGrant, len(chosen.grants))
+			copy(effectiveGrants, chosen.grants)
+			for gIdx, g := range effectiveGrants {
+				if g.Kind == "tank" {
+					tid, _ := grantIDInt(g.ID)
+					tankOwned := false
+					for _, gt := range sim.garage {
+						if int(gt.TankID) == tid && gt.ContType == 0 {
+							tankOwned = true
+							break
+						}
+					}
+					if tankOwned {
+						if cardID, _, hasCard := cat.FindTankCardItem(tid); hasCard {
+							qty := g.Quantity
+							if qty <= 0 {
+								qty = 1
+							}
+							effectiveGrants[gIdx] = BoxRewardGrant{
+								Kind:     "item",
+								ID:       cardID,
+								Quantity: qty,
+							}
+						}
+					}
+				}
+			}
+
+			if err := simulateGrants(&sim, effectiveGrants, shopCat, cat); err != nil {
+				sim = simRollback
+				if actualOpened == 0 {
+					var se *shopError
+					if errors.As(err, &se) {
+						if se.code == "bag_full" {
+							return errors.New("Cần đủ chỗ cho mọi phần thưởng có thể nhận. Dọn túi rồi mở lại; hộp được giữ nguyên.")
+						}
+						if se.code == "wallet_overflow" {
+							return errors.New("Ví sẽ vượt giới hạn; hộp được giữ nguyên.")
+						}
+					}
+					return err
+				}
+				break
+			}
+
+			actualOpened++
+			chosenGrants = append(chosenGrants, effectiveGrants...)
+			if chosen.outcome == "main" {
+				hasMainOutcome = true
+			}
+		}
+
+		if actualOpened == 0 {
+			return errors.New("Không thể mở vật phẩm.")
+		}
+
+		aggregatedGrants := aggregateGrants(chosenGrants)
+		refConsume := ref
+		refConsume.ConsumeCount = actualOpened
+
+		outcome := "material"
+		if hasMainOutcome {
+			outcome = "main"
+		} else if box.Mode == "fixed" {
+			outcome = "fixed"
+		}
+
+		commitBranch := plannedBranch{
+			outcome: outcome,
+			grants:  aggregatedGrants,
+			consume: &refConsume,
+		}
+
+		nowSec := time.Now().Unix()
+		opID := fmt.Sprintf("use-%d-%d", profileID, time.Now().UnixNano())
+		nativeFrames, err := commitShopBranch(ctx, q, cat, clock.NewReal(), profileID, opID, &profile, &items, &garage, commitBranch, shopCat)
+		if err != nil {
+			return err
+		}
+
+		receipt := map[string]any{
+			"operation_id":  opID,
+			"profile_id":    profileID,
+			"intent_hash":   "c153_use_box",
+			"committed_at":  nowSec,
+			"box_id":        box.ItemID,
+			"actual_opened": actualOpened,
+			"outcome":       commitBranch.outcome,
+			"rewards":       shopCat.describeGrantsWithGD(commitBranch.grants, cat),
+		}
+		recBytes, _ := json.Marshal(receipt)
+		_ = q.InsertShopReceipt(ctx, sqlcdb.InsertShopReceiptParams{
+			ProfileID:   profileID,
+			OperationID: opID,
+			IntentHash:  "c153_use_box",
+			ReceiptJson: recBytes,
+		})
+
+		var settleItems []protocol.AwardEntry
+		var settleTanks []uint32
+		var settleGold int32
+
+		for _, g := range commitBranch.grants {
+			qty := int32(g.Quantity)
+			if qty <= 0 {
+				qty = 1
+			}
+			if g.Kind == "tank" {
+				tid, _ := grantIDInt(g.ID)
+				settleTanks = append(settleTanks, uint32(tid))
+			} else if g.Kind == "item" {
+				iid, _ := grantIDInt(g.ID)
+				settleItems = append(settleItems, protocol.AwardEntry{
+					TemplateID: uint32(iid),
+					Count:      qty,
+				})
+			} else if g.Kind == "currency" {
+				settleGold += qty
+			}
+		}
+
+		settleFrame := protocol.EncodeSettleAwardFull(protocol.SettleAwardInfo{
+			OpType:  3, // SETTLE_TYPE.ST_USE_ITEM
+			Golden:  settleGold,
+			Entries: settleItems,
+			TankIDs: settleTanks,
+			IsShow:  1,
+		})
+		nativeFrames = append(nativeFrames, settleFrame)
+
+		res.Avatar = profile.Avatar
+		res.DecorateID = profile.DecorateID
+		res.Frames = nativeFrames
 		return nil
 	})
 	if err != nil {
@@ -452,7 +956,7 @@ func tryNormalShopBuy(
 				planProfile.Voucher = expectedTotal
 			}
 		}
-		_, branches, err := planShopAction(req, shopCat, planProfile, items, garage)
+		_, branches, err := planShopAction(req, shopCat, cat, planProfile, items, garage)
 		if err != nil {
 			return err
 		}
@@ -518,16 +1022,16 @@ func ApplySaleItem(
 			}
 		}
 		if target == nil {
-			return errors.New("không tìm thấy vật phẩm trong ô đã chọn")
+			return errors.New("Không tìm thấy vật phẩm trong ô đã chọn.")
 		}
 		row, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(int(target.TemplateID))})
 		if err != nil {
-			return errors.New("vật phẩm này không thể bán")
+			return errors.New("Vật phẩm này không thể bán.")
 		}
 		salePrice, _ := strconv.Atoi(row["iSalePrice"])
 		saleCoin, _ := strconv.Atoi(row["nSaleCoinType"])
 		if salePrice <= 0 || saleCoin < 1 || saleCoin > 6 {
-			return errors.New("vật phẩm này không thể bán")
+			return errors.New("Vật phẩm này không thể bán.")
 		}
 		curCol, err := CoinTypeToCurrency(saleCoin)
 		if err != nil {
@@ -601,14 +1105,21 @@ func ApplyCleanUpCont(
 
 	var res CosmeticResult
 	err = pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		if _, err := q.GetProfileForUpdate(ctx, profileID); err != nil {
+			return err
+		}
 		items, err := q.ListInventoryItemsByProfile(ctx, profileID)
 		if err != nil {
 			return err
 		}
 		var contItems []sqlcdb.InventoryItem
+		var allContItems []sqlcdb.InventoryItem
 		for _, it := range items {
-			if uint32(it.Container) == container && it.Count > 0 {
-				contItems = append(contItems, it)
+			if uint32(it.Container) == container {
+				allContItems = append(allContItems, it)
+				if it.Count > 0 {
+					contItems = append(contItems, it)
+				}
 			}
 		}
 		merged := make([]sqlcdb.InventoryItem, 0, len(contItems))
@@ -645,7 +1156,7 @@ func ApplyCleanUpCont(
 				merged = append(merged, it)
 			}
 		}
-		sort.Slice(merged, func(i, j int) bool {
+		sort.SliceStable(merged, func(i, j int) bool {
 			a, b := merged[i], merged[j]
 			if a.TemplateID != b.TemplateID {
 				return a.TemplateID < b.TemplateID
@@ -661,7 +1172,7 @@ func ApplyCleanUpCont(
 			}
 			return a.Uuid < b.Uuid
 		})
-		for _, old := range contItems {
+		for _, old := range allContItems {
 			if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
 				ProfileID: profileID,
 				Container: old.Container,
@@ -705,4 +1216,152 @@ func ApplyCleanUpCont(
 		return cosmeticErr(protocol.MsgCCleanUpCont, err.Error())
 	}
 	return res
+}
+
+func parseShopQueryParams(qs url.Values) (gt, st, page, size int) {
+	gt, st, page, size = 3, 1, 0, 3
+	if v := qs.Get("gt"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, 0, 0, 3
+		}
+		gt = parsed
+	}
+	if v := qs.Get("st"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, 0, 0, 3
+		}
+		st = parsed
+	}
+	if v := qs.Get("p"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, 0, 0, 3
+		}
+		page = parsed
+	}
+	if v := qs.Get("r"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, 0, 0, 3
+		}
+		size = parsed
+	}
+	size = max(1, min(100, size))
+	page = max(0, page)
+	return gt, st, page, size
+}
+
+// BuildCosmeticShopXML serializes goods shop XML query matching cosmetic_shop.py::shop_query.
+func BuildCosmeticShopXML(catalog *gamedata.Catalog, qs url.Values, nowSec int64) []byte {
+	gt, st, page, size := parseShopQueryParams(qs)
+	if gt != 3 && gt != 9 {
+		return BuildNormalShopXML(catalog, gt, st, page, size, nowSec)
+	}
+
+	var rows []cosmeticCatalogEntry
+	if catalog != nil && st == 1 {
+		cosMap, err := cosmeticCatalogMap(catalog)
+		if err == nil {
+			for _, entry := range cosMap {
+				if entry.Label == gt {
+					rows = append(rows, entry)
+				}
+			}
+		}
+	}
+	slices.SortFunc(rows, func(a, b cosmeticCatalogEntry) int {
+		return a.ID - b.ID
+	})
+
+	start := min(page*size, len(rows))
+	end := min((page+1)*size, len(rows))
+
+	var b strings.Builder
+	b.WriteString(xml.Header)
+	fmt.Fprintf(&b, `<query amount="%d" cur_time="%d">`, len(rows), nowSec)
+	goodsType := 8
+	if gt == 3 {
+		goodsType = 3
+	}
+	for _, row := range rows[start:end] {
+		fmt.Fprintf(
+			&b,
+			`<row goods_id="%d" template_oid="%d" slot_no="0" first_label="%d" second_label="1" goods_type="%d" coin_type="2" price1="100" price2="0" price3="0" count_1="0" count_2="0" count_3="0" coin_type2="0" is_agio="0" is_new="0" is_hot="0" is_limit_time="0" is_limit_count="0" limit_level="0" vip_level="0" can_use_gift="0" />`,
+			protocol.CosmeticGoodsBase+row.ID, row.ID, gt, goodsType,
+		)
+	}
+	b.WriteString(`</query>`)
+	return []byte(b.String())
+}
+
+// BuildNormalShopXML serializes normal shop catalog tabs matching cosmetic_shop.py::_normal_shop_xml.
+func BuildNormalShopXML(catalog *gamedata.Catalog, gt, st, page, size int, nowSec int64) []byte {
+	var offers []ShopOffer
+	if shopCat, err := LoadNormalShopCatalog(catalog); err == nil {
+		for _, o := range shopCat.Offers {
+			if !o.Available || o.Tab != gt || len(o.Payments) == 0 {
+				continue
+			}
+			if st == 0 || st == 1 {
+				offers = append(offers, o)
+			} else if st == 3 {
+				hasGift := o.CanUseGift
+				for _, p := range o.Payments {
+					if p.CoinType == 3 {
+						hasGift = true
+						break
+					}
+				}
+				if hasGift {
+					offers = append(offers, o)
+				}
+			}
+		}
+	}
+	start := min(page*size, len(offers))
+	end := min((page+1)*size, len(offers))
+
+	var b strings.Builder
+	b.WriteString(xml.Header)
+	fmt.Fprintf(&b, `<query amount="%d" cur_time="%d">`, len(offers), nowSec)
+	secondLabel := st
+	if secondLabel == 0 {
+		secondLabel = 1
+	}
+	for idx, o := range offers[start:end] {
+		primary := o.Payments[0]
+		coinType2, price21 := 0, 0
+		if len(o.Payments) > 1 {
+			coinType2 = o.Payments[1].CoinType
+			price21 = o.Payments[1].Price
+		}
+		goodsType := 4
+		switch o.GrantKind {
+		case "tank":
+			goodsType = 2
+		case "skin":
+			goodsType = 6
+		}
+		count1 := 0
+		if primary.Quantity > 1 {
+			count1 = primary.Quantity
+		}
+		isNewHot := 0
+		if gt == 1 {
+			isNewHot = 1
+		}
+		canUseGift := 0
+		if o.CanUseGift {
+			canUseGift = 1
+		}
+		fmt.Fprintf(
+			&b,
+			`<row goods_uuid="offline-goods-%d" goods_id="%d" template_oid="%d" slot_no="%d" goods_sort="%d" first_label="%d" second_label="%d" goods_type="%d" coin_type="%d" token_itemid="0" price1="%d" price2="0" price3="0" count_1="%d" count_2="0" count_3="0" coin_type2="%d" price2_1="%d" price2_2="0" price2_3="0" is_agio="0" agio_price1="0" agio_price2="0" agio_price3="0" agio_price2_1="0" agio_price2_2="0" agio_price2_3="0" agio_time="0000-00-00 00:00:00" agio_time_out="0000-00-00 00:00:00" is_new="%d" is_hot="%d" is_limit_time="0" sale_time="0000-00-00 00:00:00" sale_time_out="0000-00-00 00:00:00" is_limit_count="0" limit_count="0" char_limit_count="0" char_limit_cyc="0" space_count="0" salesum="0" char_count="" limit_level="0" vip_level="0" can_use_gift="%d" />`,
+			o.GoodsID, o.GoodsID, o.ItemID, idx, idx, gt, secondLabel, goodsType, primary.CoinType, primary.Price, count1, coinType2, price21, isNewHot, isNewHot, canUseGift,
+		)
+	}
+	b.WriteString(`</query>`)
+	return []byte(b.String())
 }

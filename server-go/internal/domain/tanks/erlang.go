@@ -39,6 +39,26 @@ func newErlangBehavior(cat *gamedata.Catalog) *ErlangBehavior {
 	return &ErlangBehavior{cat: cat, phase: 1}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (e *ErlangBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Erlang is in 50ms/100ms ready windup.
+func (e *ErlangBehavior) IsReady() bool { return e.ready != nil }
+
+func (e *ErlangBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range erlangSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (e *ErlangBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	skill := erlangSlots[slot]
 	end := self.CooldownEnd(slot)
@@ -86,6 +106,7 @@ func (e *ErlangBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	e.phase = 1
 	e.phaseEnd.Clear()
 	e.phaseGap.Clear()
+	e.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 361101, 361102)
 	e.emitCD(a, self, 1, true, nowMS)
 	e.emitCD(a, self, 2, true, nowMS)
@@ -170,7 +191,7 @@ func (e *ErlangBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor
 		applyBuffIDs(a, self, self, nowMS, 361113, 361114)
 		if heal {
 			mult := "0.15"
-			if target.IsNPC {
+			if target.NPCTemplateID != 0 || target.IsNPC || target.IsSummon || target.IsMapObject {
 				mult = "0.075"
 			}
 			_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, decSub(a.DecCtx, self.MaxHP, self.HP), mult), self, nowMS)
@@ -263,7 +284,7 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	if slot == 0 {
-		self.SetCooldown(0, skillID, nowMS+skillCooldown(a, self.FireIntervalMS(a, nowMS)))
+		self.SetCooldown(0, skillID, nowMS+self.FireIntervalMS(a, nowMS))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 361100,
 			School:        combatmath.SchoolPhysical,
@@ -272,7 +293,9 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Start:         &start,
 			Power:         power,
 		}, nowMS)
-		e.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	if slot == 1 {
@@ -298,7 +321,10 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				pt := ptFromInt(blinkDest)
 				emitMoveScene(ar, cur, blinkDest, 0, 5)
 				emitSkillScene(ar, cur, 361801, pt, pt, 0)
-				for _, tgt := range areaEnemyTargets(ar, cur, pt, 192, dueMS) {
+				for _, tgt := range ar.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pt, tgt.PositionAt(dueMS)) > 192 {
+						continue
+					}
 					e.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.29"), cast.power, cast.generation, false, false, dueMS)
 				}
 				applyBuffIDs(ar, cur, cur, dueMS, 361803)
@@ -306,10 +332,12 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			self.RemoveBuffByTemplate(a, 361201, nowMS)
 			emitSkillReadyScene(a, self, 361801, start, start, 0)
 			e.emitCD(a, self, 1, true, nowMS)
-			e.emitCD(a, self, 1, false, nowMS)
+			if a.ActiveCaster != self {
+				e.emitCD(a, self, 1, false, nowMS)
+			}
 			return true
 		}
-		self.SetCooldown(1, 361201, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(1, 361201, nowMS+self.SkillCooldown(a, 8000, 1))
 		e.dog = self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 361501,
 			School:        combatmath.SchoolPhysical,
@@ -320,14 +348,21 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 361201)
 		e.emitCD(a, self, 1, true, nowMS)
-		e.emitCD(a, self, 1, false, nowMS)
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 1, false, nowMS)
+		}
 		return true
 	}
 	if slot == 10 {
-		self.SetCooldown(10, 361401, nowMS+skillCooldown(a, 6000))
+		self.SetCooldown(10, 361401, nowMS+self.SkillCooldown(a, 6000, 10))
 		emitSkillScene(a, self, 361401, start, start, 0)
-		e.emitCD(a, self, 10, false, nowMS)
-		for _, tgt := range areaEnemyTargets(a, self, start, 192, nowMS) {
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 10, false, nowMS)
+		}
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
+				continue
+			}
 			e.hitTarget(a, self, tgt, decMulStr(a.DecCtx, power, "1.36"), power, self.Generation, false, false, nowMS)
 			applyBuffIDs(a, self, tgt, nowMS, 361402)
 			applyBuffDur(a, self, tgt, 361403, 5000, nowMS)
@@ -340,7 +375,7 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		return true
 	}
 	if phase == 1 {
-		self.SetCooldown(2, 361301, nowMS+skillCooldown(a, 15000))
+		self.SetCooldown(2, 361301, nowMS+self.SkillCooldown(a, 15000, 2))
 	}
 	removeBuffIDs(a, self, nowMS, 361303, 361603)
 	if phase < 3 {
@@ -359,7 +394,10 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			e.ready = nil
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, cast.skill, curStart, cast.dest, 0)
-			for _, tgt := range coneEnemyTargets(ar, cur, curStart, cast.dest, 192, 180, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 192, 180) {
+					continue
+				}
 				e.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2"), cast.power, cast.generation, false, true, dueMS)
 				applyBuffDur(ar, cur, tgt, 361305, 1500, dueMS)
 			}
@@ -375,7 +413,9 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			e.emitCD(ar, cur, 2, false, dueMS)
 		})
 		emitSkillReadyScene(a, self, sk, start, dest, 0)
-		e.emitCD(a, self, 2, false, nowMS)
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 2, false, nowMS)
+		}
 		return true
 	}
 	e.phase = 1
@@ -399,6 +439,8 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}, nowMS)
 	}
 	e.emitCD(a, self, 2, true, nowMS)
-	e.emitCD(a, self, 2, false, nowMS)
+	if a.ActiveCaster != self {
+		e.emitCD(a, self, 2, false, nowMS)
+	}
 	return true
 }

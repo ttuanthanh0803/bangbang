@@ -257,15 +257,20 @@ func EncodeStartGame(sceneID, mapID uint32, roomType uint8, charData [][]byte, b
 	return EncodeFrame(MsgSStartGame, w.Bytes())
 }
 
-// EncodeLeaveBattle builds S1707: <5I (0, sceneID, profileID, 2, 0).
-func EncodeLeaveBattle(sceneID, profileID uint32) []byte {
+// EncodeLeaveBattlePayload serializes the 20-byte payload for MsgSLeaveBattle (S1707).
+func EncodeLeaveBattlePayload(sceneID, profileID, exitType uint32) []byte {
 	w := NewWriter(20)
 	w.WriteU32(0)
 	w.WriteU32(sceneID)
 	w.WriteU32(profileID)
-	w.WriteU32(2)
+	w.WriteU32(exitType)
 	w.WriteU32(0)
-	return EncodeFrame(MsgSLeaveBattle, w.Bytes())
+	return w.Bytes()
+}
+
+// EncodeLeaveBattle builds S1707: <5I (0, sceneID, profileID, 2, 0).
+func EncodeLeaveBattle(sceneID, profileID uint32) []byte {
+	return EncodeFrame(MsgSLeaveBattle, EncodeLeaveBattlePayload(sceneID, profileID, 2))
 }
 
 // EncodeLoadedRate builds S1709 (0x06AD): <III (acctID, delay, loaded).
@@ -354,10 +359,10 @@ func DecodeRoomsV1Payload(payload []byte, maxBytes int) ([]byte, error) {
 		return nil, errors.New("truncated rooms-v1 payload")
 	}
 	size := int(binary.LittleEndian.Uint16(payload[:2]))
-	if size <= 0 || size > maxBytes || len(payload) != size+2 {
+	if size <= 0 || size > maxBytes || len(payload) < size+2 || !AllZeroBytes(payload[size+2:]) {
 		return nil, fmt.Errorf("rooms-v1 length mismatch: declared=%d actual=%d max=%d", size, len(payload)-2, maxBytes)
 	}
-	body := payload[2:]
+	body := payload[2 : size+2]
 	if !json.Valid(body) {
 		return nil, errors.New("invalid JSON in rooms-v1 payload")
 	}

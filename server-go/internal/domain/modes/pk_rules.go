@@ -13,6 +13,7 @@ import (
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
@@ -77,6 +78,8 @@ type PKState struct {
 	Streaks         map[int]int
 	Multi           map[int]*MultiKillRecord
 	StructureDamage map[int]*apd.Decimal
+	Escort          *EscortState
+	PvE             *PvEState
 }
 
 // DurationSeconds returns the match time limit in seconds for mapID matching pk_rules.initialize.
@@ -185,9 +188,19 @@ func (pk *PKState) RecordHP(a *arena.Arena, target *arena.TankActor, beforeHP *a
 	rec.HitAt.Set(nowMS)
 }
 
+func isBaseOrTurret(target *arena.TankActor) bool {
+	if target == nil {
+		return false
+	}
+	if target.Name == "base" || target.Name == "map_turret" {
+		return true
+	}
+	return target.Stats != nil && (target.Stats["base"] == "1" || target.Stats["map_turret"] == "1")
+}
+
 // RecordStructureHP credits actual enemy base/turret HP loss onto owner's StatStructureDamage.
 func (pk *PKState) RecordStructureHP(a *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, creditActorID, creditGen int) {
-	if pk == nil || pk.Finished || !IsBaseMap(a.MapID) || target == nil || (target.Camp != 1 && target.Camp != 2) {
+	if pk == nil || pk.Finished || !IsBaseMap(a.MapID) || target == nil || (target.Camp != 1 && target.Camp != 2) || !target.IsNPC || !isBaseOrTurret(target) {
 		return
 	}
 	var diff apd.Decimal
@@ -225,6 +238,22 @@ func (pk *PKState) OnDeath(a *arena.Arena, victim, killer *arena.TankActor, skil
 	if pk == nil || pk.Finished || victim == nil {
 		return nil
 	}
+	if victim.IsSummon {
+		return nil
+	}
+	if victim.IsNPC {
+		isRobo := false
+		if victim.Behavior != nil {
+			_, isRobo = victim.Behavior.(*arena.RoboBehavior)
+		}
+		isMascotOrTotem := victim.Stats != nil && (victim.Stats["mascot"] == "1" || victim.Stats["totem"] == "1")
+		if !isMascotOrTotem && (a.MapID == 17 || a.MapID == 18) && !isBaseOrTurret(victim) && (victim.Stats == nil || victim.Stats["map_object"] != "1") {
+			isMascotOrTotem = true
+		}
+		if !isRobo && !isMascotOrTotem {
+			return nil
+		}
+	}
 	winningCamp := 3 - victim.Camp
 	if winningCamp != 1 && winningCamp != 2 {
 		return nil
@@ -253,6 +282,13 @@ func (pk *PKState) OnDeath(a *arena.Arena, victim, killer *arena.TankActor, skil
 	if !victim.IsNPC && !victim.IsSummon {
 		records := pk.Contributors[victim.ID]
 		delete(pk.Contributors, victim.ID)
+		if !uncreditedBlast && killer != nil {
+			if killer.IsMapObject || (killer.Stats != nil && killer.Stats["map_object"] == "1") {
+				if mob, ok := killer.Behavior.(*arena.MapObjectBehavior); ok && mob.Explosion != nil {
+					uncreditedBlast = true
+				}
+			}
+		}
 		if !uncreditedBlast && len(records) > 0 {
 			for ident, hit := range records {
 				if killer != nil && ident == killer.ID {
@@ -302,8 +338,28 @@ func (pk *PKState) OnDeath(a *arena.Arena, victim, killer *arena.TankActor, skil
 
 	var packets []arena.Packet
 	if killer != nil && killer.Camp == winningCamp {
+		if skillID == 0 && a != nil {
+			if tmpl := a.CurrentFlightTemplate(); tmpl > 0 {
+				skillID = tmpl
+			} else if a.LastDamageSkill() > 0 {
+				skillID = a.LastDamageSkill()
+			}
+		}
 		if skillID == 0 {
-			skillID = uint32(killer.BasicSkillID)
+			switch {
+			case killer.Stats != nil && killer.Stats["electric_tower"] == "1":
+				skillID = 1000114
+			case killer.Stats != nil && killer.Stats["map_spider"] == "1":
+				skillID = 1000062
+			case killer.BasicSkillID > 0:
+				skillID = uint32(killer.BasicSkillID)
+			case a.Catalog != nil && killer.TankID > 0:
+				if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(killer.TankID)}); err == nil {
+					if nb, convErr := strconv.Atoi(row["nBullet"]); convErr == nil && nb > 0 {
+						skillID = uint32(nb)
+					}
+				}
+			}
 		}
 		vPos := victim.PositionAt(nowMS)
 		packets = append(packets, EncodeKillFeed(
@@ -331,8 +387,102 @@ func (pk *PKState) ReachedTarget(a *arena.Arena) bool {
 	return pk.Scores[1] >= StandardPKTargetScore || pk.Scores[2] >= StandardPKTargetScore
 }
 
+// ResolveWinner computes the authoritative winning camp (1, 2, or 0 for draw)
+// matching pk_rules.finish without mutating PKState.
+func (pk *PKState) ResolveWinner(a *arena.Arena, escort *EscortState, nowMS int64) int {
+	if pk == nil || a == nil {
+		return 0
+	}
+	if pk.Winner != 0 {
+		return pk.Winner
+	}
+	if escort == nil {
+		escort = pk.Escort
+	}
+	if a.MapID == 70 {
+		var p1, p2 float64
+		var have1, have2 bool
+		if escort != nil {
+			if c1 := escort.Carts[1]; c1 != nil {
+				p1 = c1.Progress(nowMS)
+				have1 = true
+			}
+			if c2 := escort.Carts[2]; c2 != nil {
+				p2 = c2.Progress(nowMS)
+				have2 = true
+			}
+		}
+		if !have1 || !have2 {
+			for _, actor := range a.ActorsInOrder() {
+				if bc, ok := actor.Behavior.(*BombCartBehavior); ok && bc.State != nil {
+					if actor.Camp == 1 && !have1 {
+						p1 = bc.State.Progress(nowMS)
+						have1 = true
+					} else if actor.Camp == 2 && !have2 {
+						p2 = bc.State.Progress(nowMS)
+						have2 = true
+					}
+				}
+			}
+		}
+		if have1 && have2 {
+			switch {
+			case p1 > p2:
+				return 1
+			case p2 > p1:
+				return 2
+			default:
+				return 0
+			}
+		}
+	}
+	if IsBaseMap(a.MapID) {
+		var base1, base2 *arena.TankActor
+		for _, actor := range a.ActorsInOrder() {
+			if actor.IsNPC && (actor.Camp == 1 || actor.Camp == 2) {
+				if actor.Name == "base" || (actor.Stats != nil && actor.Stats["base"] == "1") {
+					if actor.Camp == 1 && base1 == nil {
+						base1 = actor
+					} else if actor.Camp == 2 && base2 == nil {
+						base2 = actor
+					}
+				}
+			}
+		}
+		if base1 != nil && base2 != nil && base1.MaxHP != nil && base2.MaxHP != nil && base1.MaxHP.Sign() > 0 && base2.MaxHP.Sign() > 0 {
+			var r1, r2 apd.Decimal
+			_ = a.DecCtx.Quo(&r1, base1.HP, base1.MaxHP)
+			_ = a.DecCtx.Quo(&r2, base2.HP, base2.MaxHP)
+			cmp := r1.Cmp(&r2)
+			switch {
+			case cmp > 0:
+				return 1
+			case cmp < 0:
+				return 2
+			default:
+				return 0
+			}
+		}
+	}
+	s1, s2 := pk.Scores[1], pk.Scores[2]
+	switch {
+	case s1 > s2:
+		return 1
+	case s2 > s1:
+		return 2
+	default:
+		return 0
+	}
+}
+
 // Finish transitions the match into terminal settled state and builds S1708.
 func (pk *PKState) Finish(a *arena.Arena, matchUUID string, ranked bool, rankResults map[uint32]RankDeltaInfo, nowMS int64) arena.Packet {
+	return pk.FinishWithEscort(a, pk.Escort, matchUUID, ranked, rankResults, nowMS)
+}
+
+// FinishWithEscort transitions the match into terminal settled state using an explicit EscortState
+// for Map 70 cart-progress tie-breaking, and builds S1708.
+func (pk *PKState) FinishWithEscort(a *arena.Arena, escort *EscortState, matchUUID string, ranked bool, rankResults map[uint32]RankDeltaInfo, nowMS int64) arena.Packet {
 	if pk.Finished {
 		return pk.EncodeSettlement(a, matchUUID, ranked, rankResults)
 	}
@@ -351,31 +501,54 @@ func (pk *PKState) Finish(a *arena.Arena, matchUUID string, ranked bool, rankRes
 		pk.ElapsedSec = int(min64(maxElapsed, max64(0, rawElapsed)))
 	}
 
-	s1, s2 := pk.Scores[1], pk.Scores[2]
-	switch {
-	case s1 > s2:
-		pk.Winner = 1
-	case s2 > s1:
-		pk.Winner = 2
-	default:
-		pk.Winner = 0
+	if pk.Winner == 0 {
+		pk.Winner = pk.ResolveWinner(a, escort, nowMS)
+	}
+	for _, actor := range a.ActorsInOrder() {
+		pos := actor.PositionAt(nowMS)
+		actor.Position = geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
+		actor.Motion = nil
 	}
 	return pk.EncodeSettlement(a, matchUUID, ranked, rankResults)
 }
 
-// ScorePackets encodes S1710/S1731 (unless base map) and S1561 scoreboard.
+// ScorePackets encodes S1710/S1731/S1733 (+S1736 alive count for Death Mode) and S1561 scoreboard.
 func (pk *PKState) ScorePackets(a *arena.Arena) []arena.Packet {
 	sb := pk.EncodeScoreboard(a)
-	if IsBaseMap(a.MapID) {
+	if IsBaseMap(a.MapID) || a.MapID == 70 {
 		return []arena.Packet{sb}
 	}
 	scoreMsg := protocol.MsgSBattleScorePK
 	if IsOccupyMap(a.MapID) {
 		scoreMsg = protocol.MsgSBattleScoreOccupy
+	} else if IsDeathModeMap(a.MapID) {
+		scoreMsg = protocol.MsgSBattleScoreDeath
 	}
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(pk.Scores[1]))
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(pk.Scores[2]))
+	if IsDeathModeMap(a.MapID) {
+		var c1, c2 uint32
+		for _, actor := range a.ActorsInOrder() {
+			if actor == nil || !actor.Alive || actor.IsNPC || actor.IsSummon {
+				continue
+			}
+			switch actor.Camp {
+			case 1:
+				c1++
+			case 2:
+				c2++
+			}
+		}
+		aliveBuf := make([]byte, 8)
+		binary.LittleEndian.PutUint32(aliveBuf[0:4], c1)
+		binary.LittleEndian.PutUint32(aliveBuf[4:8], c2)
+		return []arena.Packet{
+			{MsgID: scoreMsg, Payload: buf},
+			{MsgID: 1736, Payload: aliveBuf},
+			sb,
+		}
+	}
 	return []arena.Packet{
 		{MsgID: scoreMsg, Payload: buf},
 		sb,
@@ -465,20 +638,21 @@ func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked boo
 		binary.LittleEndian.PutUint16(row[96:98], uint16(rInfo.Old))
 		binary.LittleEndian.PutUint16(row[98:100], uint16(rInfo.New))
 		// 1 int32 (0) at [102..106]
-		// 7 uint8 at [106..113]: 0, 0, winner==camp, !human, section, level, campCount
+		// 7 uint8 at [106..113]: 0, winner==camp, !human, section, level, campCount, camp
+		row[106] = 0
 		if pk.Winner == actor.Camp && pk.Winner != 0 {
-			row[108] = 1
+			row[107] = 1
 		}
 		if !actor.Human {
-			row[109] = 1
+			row[108] = 1
 		}
-		row[110] = rInfo.Section
-		row[111] = uint8(actor.TankLevel)
+		row[109] = rInfo.Section
+		row[110] = uint8(actor.TankLevel)
 		if actor.Camp == 1 || actor.Camp == 2 {
-			row[112] = campCounts[actor.Camp]
+			row[111] = campCounts[actor.Camp]
 		}
-		// 4 uint16 at [113..121]: camp, 0, 0, 0
-		binary.LittleEndian.PutUint16(row[113:115], uint16(actor.Camp))
+		row[112] = uint8(actor.Camp)
+		// 4 uint16 (0) at [113..121]
 		// 5 uint8 (0) at [121..126]
 		rows = append(rows, row...)
 		rowCount++
@@ -593,6 +767,45 @@ func (pk *PKState) ComputeMVPAcctID(a *arena.Arena) uint32 {
 		actor, ok := a.Actor(id)
 		st := pk.Stats[id]
 		if !ok || st == nil || actor.Camp != pk.Winner {
+			continue
+		}
+		deaths := int64(st[StatDeaths])
+		if deaths < 1 {
+			deaths = 1
+		}
+		ratio := big.NewRat(int64(st[StatKills])+int64(st[StatAssists]), deaths)
+		cmp := 1
+		if bestRatio != nil {
+			cmp = ratio.Cmp(bestRatio)
+		}
+		if bestRatio == nil || cmp > 0 || (cmp == 0 && (st[StatDamageDealt] > bestDmg || (st[StatDamageDealt] == bestDmg && id < bestID))) {
+			bestRatio = ratio
+			bestDmg = st[StatDamageDealt]
+			bestID = id
+		}
+	}
+	if bestID == 0 {
+		return 0
+	}
+	if actor, ok := a.Actor(bestID); ok {
+		return actor.AcctID
+	}
+	return 0
+}
+
+// ComputeLosingMVPAcctID selects the MVP account ID from losing camp by rational KDA=(K+A)/max(1,D), damage, -actorID.
+func (pk *PKState) ComputeLosingMVPAcctID(a *arena.Arena) uint32 {
+	if pk == nil || pk.Winner == 0 {
+		return 0
+	}
+	loserCamp := 3 - pk.Winner
+	bestID := 0
+	var bestRatio *big.Rat
+	var bestDmg int32
+	for _, id := range pk.ActorOrder {
+		actor, ok := a.Actor(id)
+		st := pk.Stats[id]
+		if !ok || st == nil || actor.Camp != loserCamp {
 			continue
 		}
 		deaths := int64(st[StatDeaths])

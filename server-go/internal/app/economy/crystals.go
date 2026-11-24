@@ -37,7 +37,7 @@ var crystalPackages = map[uint32]crystalPackageSpec{
 }
 
 type crystalBoardData struct {
-	Name  string    `json:"name"`
+	Name  string     `json:"name"`
 	Items [30]uint32 `json:"items"`
 }
 
@@ -60,7 +60,7 @@ func boardViewsFromMap(m map[string]crystalBoardData) []protocol.CrystalBoardVie
 			list = append(list, pair{id: id, bd: v})
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].id < list[j].id })
+	sort.SliceStable(list, func(i, j int) bool { return list[i].id < list[j].id })
 	out := make([]protocol.CrystalBoardView, 0, len(list))
 	for _, p := range list {
 		out = append(out, protocol.CrystalBoardView{
@@ -379,14 +379,19 @@ func ApplyCrystalOp(
 			}
 			reserved := make(map[uint32]int)
 			for _, bd := range boards {
+				boardCounts := make(map[uint32]int)
 				for _, cid := range bd.Items {
 					if cid != 0 {
-						reserved[cid]++
+						boardCounts[cid]++
+					}
+				}
+				for cid, cnt := range boardCounts {
+					if cnt > reserved[cid] {
+						reserved[cid] = cnt
 					}
 				}
 			}
 			ownedMap := crystalOwnedCounts(items)
-			sort.Slice(sellOrder, func(i, j int) bool { return sellOrder[i] < sellOrder[j] })
 			pieces := 0
 			for _, cid := range sellOrder {
 				avail := ownedMap[cid] - reserved[cid]
@@ -395,7 +400,7 @@ func ApplyCrystalOp(
 				}
 				cRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.FormatUint(uint64(cid), 10)})
 				if err != nil || !isModernCrystalRow(cRow, int(cid)) {
-					return errors.New("tinh thể không hợp lệ")
+					return errors.New("tinh thể đang dùng trong bảng hoặc không đủ để bán")
 				}
 				pieces += 10 * atoiDef(cRow["iReuseD"]) * sellCounts[cid]
 			}
@@ -706,4 +711,88 @@ func crystalFail(msgID uint16, boardFrames [][]byte, msg string) TankOpResult {
 		Frames:   frames,
 		ErrorMsg: strings.TrimSpace(msg),
 	}
+}
+
+// CrystalBattleAttr mirrors (attrType, valueType, fAttrValue) from CrystalAttrTemplate_table.xml.
+type CrystalBattleAttr struct {
+	AttrType  int
+	ValueType int
+	Value     string
+}
+
+// BuildCrystalBattleAttributes extracts the active board attributes for the given tank,
+// matching Python server/app/lobby/crystals.py::battle_build().
+func BuildCrystalBattleAttributes(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	profileID int64,
+	tankUUID string,
+) ([]CrystalBattleAttr, error) {
+	if cat == nil {
+		return nil, errors.New("catalog unavailable")
+	}
+	tank, err := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{
+		ProfileID: profileID,
+		Uuid:      tankUUID,
+	})
+	if err != nil {
+		return nil, nil
+	}
+	schemeID := tank.CrystalSchemeID
+	if schemeID <= 0 {
+		schemeID = 1
+	}
+	cp, err := q.GetCrystalProfile(ctx, profileID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var boards map[string]crystalBoardData
+	if err := json.Unmarshal(cp.BoardsJson, &boards); err != nil {
+		return nil, err
+	}
+	bd, ok := boards[strconv.Itoa(int(schemeID))]
+	if !ok {
+		return nil, nil
+	}
+	items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCrystalBoard(cat, bd.Items, items); err != nil {
+		return nil, err
+	}
+
+	attrTable, ok := cat.Table("CrystalAttrTemplate_table.xml")
+	if !ok {
+		return nil, errors.New("missing CrystalAttrTemplate_table.xml")
+	}
+	attrGroups := make(map[int][]CrystalBattleAttr)
+	for _, r := range attrTable.Rows() {
+		gid := atoiDef(r["nAttrGroupId"])
+		at := atoiDef(r["nAttrType"])
+		vt := atoiDef(r["nValueType"])
+		attrGroups[gid] = append(attrGroups[gid], CrystalBattleAttr{
+			AttrType:  at,
+			ValueType: vt,
+			Value:     r["fAttrValue"],
+		})
+	}
+
+	var out []CrystalBattleAttr
+	for _, cid := range bd.Items {
+		if cid == 0 {
+			continue
+		}
+		cRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.FormatUint(uint64(cid), 10)})
+		if err != nil {
+			continue
+		}
+		gid := atoiDef(cRow["iReuseC"])
+		out = append(out, attrGroups[gid]...)
+	}
+	return out, nil
 }

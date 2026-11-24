@@ -52,11 +52,32 @@ func NewPhoenixBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *PhoenixBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
 func (t *PhoenixBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.eSecondUntil)
 }
 
+func (t *PhoenixBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := phoenixSlots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 1 && t.eSecondUntil.Active && t.eSecondUntil.AtMS > nowMS {
+		skill = 334023
+		end = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, end)), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *PhoenixBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	second := slot == 1 && t.eSecondUntil.Active && t.eSecondUntil.AtMS > nowMS
 	skill := phoenixSlots[slot]
 	end := self.CooldownEnd(slot)
@@ -68,6 +89,17 @@ func (t *PhoenixBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 }
 
 func (t *PhoenixBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eSecondUntil)
+	if self.Cooldowns != nil {
+		for s, sk := range phoenixSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	applyBuffIDs(a, self, self, nowMS, 334101)
 	t.emitCD(a, self, 1, true, nowMS)
 }
@@ -172,8 +204,10 @@ func (t *PhoenixBehavior) endEgg(a *arena.Arena, self *arena.TankActor, success 
 		self.SetCooldown(10, 334041, nowMS)
 		t.emitCD(a, self, 1, false, nowMS)
 		t.emitCD(a, self, 10, false, nowMS)
-		for _, tgt := range areaEnemyTargets(a, self, cast.pos, 288, nowMS) {
-			applyBuffIDs(a, self, tgt, nowMS, 334332)
+		for _, tgt := range a.ActorsInOrder() {
+			if tgt.Alive && tgt.Camp != self.Camp && geometry.Dist(cast.pos, tgt.PositionAt(nowMS)) <= 288 {
+				applyBuffIDs(a, self, tgt, nowMS, 334332)
+			}
 		}
 	} else {
 		applyBuffIDs(a, self, self, nowMS, 334321)
@@ -225,7 +259,7 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	if !second {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -249,7 +283,7 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		d := geometry.Dist(start, dest)
 		dashDest := geometry.PointAt(start, dest, 432.0/d)
 		origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
-		dur := self.SetMotion(a, origin, dashDest, 600, 0, 3, nowMS)
+		dur := self.SetMotion(a, origin, dashDest, 600, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		dash := &phoenixDash{
 			power:  power,
@@ -288,9 +322,11 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}
 	case 10:
 		emitSkillScene(a, self, 334041, start, start, self.ID)
-		for _, tgt := range areaEnemyTargets(a, self, start, 192, nowMS) {
-			t.hurt(a, self, tgt, decMulStr(a.DecCtx, power, "2.14"), false, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 334411, 334412)
+		for _, tgt := range a.ActorsInOrder() {
+			if tgt.Alive && tgt.Camp != self.Camp && geometry.Dist(start, tgt.PositionAt(nowMS)) <= 192 {
+				t.hurt(a, self, tgt, decMulStr(a.DecCtx, power, "2.14"), false, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 334411, 334412)
+			}
 		}
 	case 2:
 		t.endDash(a, self, nowMS)
@@ -313,9 +349,11 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				if !ok || t.egg != egg || !cur.Alive {
 					return
 				}
-				for _, tgt := range areaEnemyTargets(ar, cur, egg.pos, 288, dueMS) {
-					t.hurt(ar, cur, tgt, decMulStr(ar.DecCtx, egg.power, "0.88"), true, dueMS)
-					applyBuffIDs(ar, cur, tgt, dueMS, 334312, 334313)
+				for _, tgt := range ar.ActorsInOrder() {
+					if tgt.Alive && tgt.Camp != cur.Camp && geometry.Dist(egg.pos, tgt.PositionAt(dueMS)) <= 288 {
+						t.hurt(ar, cur, tgt, decMulStr(ar.DecCtx, egg.power, "0.88"), true, dueMS)
+						applyBuffIDs(ar, cur, tgt, dueMS, 334312, 334313)
+					}
 				}
 				if eggIdx == 5 {
 					survived := false
@@ -350,7 +388,10 @@ func (t *PhoenixBehavior) stepDash(a *arena.Arena, ownerID int, dash *phoenixDas
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if dash.hits[key] || tgt.IsUntargetable(ar, dueMS) {
 				continue
@@ -383,7 +424,10 @@ func (t *PhoenixBehavior) stepTrail(a *arena.Arena, ownerID int, id uint32, pos 
 			ar.RemoveObject(id, false)
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, pos, 72, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 72 {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if t.trailHits[key] > dueMS {
 				continue

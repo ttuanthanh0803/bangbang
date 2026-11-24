@@ -37,8 +37,64 @@ func NewChopperBehavior(cat *gamedata.Catalog) arena.TankBehavior {
 	}
 }
 
-func (t *ChopperBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.rNextCharge)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *ChopperBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *ChopperBehavior) syncRSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 10, SkillID: chopperSlots[10]}
+		self.Cooldowns.Set(10, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = chopperSlots[10]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *ChopperBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range chopperSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncRSlot(self)
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including R charge state on slot 10.
+func (t *ChopperBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := chopperSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		if t.rNextCharge.Active {
+			next = uint64(t.rNextCharge.AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+	return &pkt
 }
 
 func (t *ChopperBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -46,12 +102,16 @@ func (t *ChopperBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 	var next int64
 	if slot == 10 {
 		cnt = t.rCount
-		next = t.rNextCharge.AtMS
+		if t.rNextCharge.Active {
+			next = t.rNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, chopperSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
 }
 
 func (t *ChopperBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge)
+	t.syncCooldownSlots(self)
 	t.shieldEpoch++
 	self.AddBuffShield(a, 304111, decMulStr(a.DecCtx, self.MaxHP, "0.25"), self, 0, false, nowMS)
 }
@@ -76,7 +136,8 @@ func (t *ChopperBehavior) OnShieldBreak(a *arena.Arena, self *arena.TankActor, s
 func (t *ChopperBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if !self.Alive && t.aura != nil {
 		t.aura = nil
-		startSlotCooldown(a, self, 304301, 2, 25000, nowMS)
+		self.SetCooldown(2, 304301, nowMS+self.SkillCooldown(a, 25000, 2))
+		t.emitCD(a, self, 2)
 	}
 }
 
@@ -89,11 +150,12 @@ func (t *ChopperBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
 		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
 			t.rCount++
-			t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 8000))
+			t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		}
 		if t.rCount == 2 {
 			t.rNextCharge.Clear()
 		}
+		t.syncRSlot(self)
 		t.emitCD(a, self, 10)
 	}
 }
@@ -114,7 +176,7 @@ func (t *ChopperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if !ok || (hasWall && f >= wallFrac) {
 			continue
 		}
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -181,25 +243,26 @@ func (t *ChopperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	var target *arena.TankActor
 	if slot == 1 {
-		target = findAllyTargetActor(a, self, req.TargetID, 480, true, nowMS)
-		if target == nil {
+		target = findAllyTargetActor(a, self, req.TargetID, 0, true, nowMS)
+		if target == nil || geometry.Dist(start, target.PositionAt(nowMS)) > 480 {
 			return false
 		}
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 6000, 10: 4000}[slot]
-	if slot == 2 {
+	if slot == 0 || slot == 2 {
 		self.SetCooldown(slot, skillID, nowMS+baseCD)
 	} else {
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	if slot == 0 || slot == 10 {
 		raw := power
 		if slot == 10 {
 			t.rCount--
 			if !t.rNextCharge.Active {
-				t.rNextCharge.Set(nowMS + skillCooldown(a, 8000))
+				t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 			}
+			t.syncRSlot(self)
 			raw = decMulStr(a.DecCtx, power, "2.26")
 		}
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -209,14 +272,18 @@ func (t *ChopperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			Raw:           raw,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, slot)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, slot)
+		}
 		return true
 	}
 	if slot == 1 {
 		emitSkillScene(a, self, 304201, start, target.PositionAt(nowMS), target.ID)
 		_, _ = target.RestoreHP(a, decMulStr(a.DecCtx, power, "2.6"), self, nowMS)
 		applyBuffIDs(a, self, target, nowMS, 304202)
-		t.emitCD(a, self, slot)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, slot)
+		}
 		return true
 	}
 	aura := &chopperAura{generation: self.Generation, power: power}
@@ -241,10 +308,13 @@ func (t *ChopperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			}
 			if dueMS == aura.end.AtMS {
 				t.aura = nil
-				startSlotCooldown(ar, cur, 304301, 2, 25000, dueMS)
+				cur.SetCooldown(2, 304301, dueMS+cur.SkillCooldown(ar, 25000, 2))
+				t.emitCD(ar, cur, 2)
 			}
 		})
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }

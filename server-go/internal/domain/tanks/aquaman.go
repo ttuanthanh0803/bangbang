@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"strconv"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -38,7 +39,8 @@ type aquaRWindow struct {
 // AquamanBehavior ports server/domain/actions/aquaman_actions.py (10000110) with ProjectileAbsorber.
 type AquamanBehavior struct {
 	arena.BaseBehavior
-	cat *gamedata.Catalog
+	cat      *gamedata.Catalog
+	borrowed bool
 
 	shots   int
 	ready   *aquaReadyState
@@ -48,6 +50,22 @@ type AquamanBehavior struct {
 
 func newAquamanBehavior(cat *gamedata.Catalog) *AquamanBehavior {
 	return &AquamanBehavior{cat: cat}
+}
+
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic slot 0 on rejection.
+func (aq *AquamanBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Aquaman is charging Space (385301), blocking portal entry.
+func (aq *AquamanBehavior) IsReady() bool { return aq.ready != nil }
+
+// SetBorrowedMode marks whether this behavior runs as a borrowed Kakashi E executor.
+func (aq *AquamanBehavior) SetBorrowedMode(borrowed bool) {
+	aq.borrowed = borrowed
+}
+
+// AddResource implements arena.ResourceProvider for external MP grants/drains (0..100).
+func (aq *AquamanBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
+	self.AddMP(a, delta, false)
 }
 
 func (aq *AquamanBehavior) skillForSlot(slot int) int {
@@ -63,11 +81,37 @@ func (aq *AquamanBehavior) skillForSlot(slot int) int {
 	return aquamanSlots[slot]
 }
 
+// CooldownPacket returns the active MsgSBattleCooldown (1572) packet for slot.
+func (aq *AquamanBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if _, ok := aquamanSlots[slot]; !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(aq.skillForSlot(slot)), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
+}
+
+func emitAquaMove(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (aq *AquamanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if aq.borrowed {
+		return
+	}
 	emitCooldownSlot(a, self, aq.skillForSlot(slot), slot, -1, self.CooldownEnd(slot), 0, changed)
 }
 
 func (aq *AquamanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if aq.borrowed {
+		return
+	}
 	self.MP = 100
 	self.MaxMP = 100
 	aq.shots = 0
@@ -76,6 +120,7 @@ func (aq *AquamanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS 
 	aq.rWindow = nil
 	self.AddMP(a, 0, true)
 	for _, s := range []int{0, 1, 2, 10} {
+		self.SetCooldown(s, aq.skillForSlot(s), self.CooldownEnd(s))
 		aq.emitCD(a, self, s, true)
 	}
 	gen := self.Generation
@@ -126,8 +171,21 @@ func (aq *AquamanBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActo
 	if !okSrc {
 		return false
 	}
+	ptCheck, hasPT := source.Behavior.(interface {
+		ProjectileTargetable(a *arena.Arena, proj *arena.FlightProjectile, target *arena.TankActor, nowMS int64) bool
+	})
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == source.Camp || tgt.IsUntargetable(a, nowMS) {
+		if !tgt.Alive || tgt.Camp == source.Camp {
+			continue
+		}
+		targetable := !tgt.IsUntargetable(a, nowMS)
+		if hasPT {
+			targetable = ptCheck.ProjectileTargetable(a, proj, tgt, nowMS)
+		}
+		if !targetable {
+			continue
+		}
+		if source.IsMapTurret && proj.TargetID != 0 && tgt.ID != proj.TargetID {
 			continue
 		}
 		if h, okT := arena.ActorContact(start, end, tgt, prevMS, nowMS, geometry.TankContactRadius); okT && h < hit {
@@ -143,7 +201,21 @@ func (aq *AquamanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	}
 	pierce := proj.SkillTemplate == 385111
 	piercingStep(a, self, proj, nowMS, pierce, geometry.TankContactRadius, func(target *arena.TankActor) {
-		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{School: combatmath.SchoolPhysical, Basic: true}, nowMS)
+		ls := proj.Lifesteal
+		if proj.SourceGeneration != self.Generation {
+			ls = nil
+		}
+		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
+			School:           combatmath.SchoolPhysical,
+			SkillID:          proj.SkillTemplate,
+			Basic:            true,
+			BulletID:         proj.ID,
+			Reflected:        proj.Reflected,
+			Lifesteal:        ls,
+			AttackerAP:       proj.AttackerAP,
+			SourceGeneration: proj.SourceGeneration,
+			HasSourceGen:     true,
+		}, nowMS)
 		current := self.Alive && self.Generation == proj.SourceGeneration
 		if proj.SkillTemplate == 385111 {
 			target.ApplyBuff(a, arena.BuffSpec{TemplateID: 385112, SourceID: self.ID}, nowMS)
@@ -160,7 +232,7 @@ func (aq *AquamanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 
 func (aq *AquamanBehavior) endR(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	aq.rWindow = nil
-	self.SetCooldown(10, 385401, nowMS+skillCooldown(a, 8000))
+	self.SetCooldown(10, 385401, nowMS+self.SkillCooldown(a, 8000, 10))
 	self.RemoveBuffByTemplate(a, 385402, nowMS)
 	self.RemoveBuffByTemplate(a, 385412, nowMS)
 	aq.emitCD(a, self, 10, true)
@@ -182,12 +254,13 @@ func (aq *AquamanBehavior) releaseCharge(a *arena.Arena, self *arena.TankActor, 
 	if ratioDec.Cmp(pycompat.DecimalFromInt(1)) > 0 {
 		ratioDec = pycompat.DecimalFromInt(1)
 	}
-	ratioFloat := math.Min(1.0, float64(max64(0, nowMS-cast.begin.AtMS))/3000.0)
-	radius := 120.0 + 240.0*ratioFloat
+	radiusDec := decAdd(a.DecCtx, pycompat.DecimalFromInt(120), decMul(a.DecCtx, pycompat.DecimalFromInt(240), ratioDec))
+	radiusFloat := 120.0 + 240.0*math.Min(1.0, float64(max64(0, nowMS-cast.begin.AtMS))/3000.0)
 	pos := self.PositionAt(nowMS)
+	posInt := intPoint(pos)
 	a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 		Owner: uint32(self.ID), SkillID: 385301,
-		SX: int16(pos.X), SY: int16(pos.Y), DX: int16(pos.X), DY: int16(pos.Y),
+		SX: int16(posInt.X), SY: int16(posInt.Y), DX: int16(posInt.X), DY: int16(posInt.Y),
 	})
 	onePlusRatio := decAdd(a.DecCtx, pycompat.DecimalFromInt(1), ratioDec)
 	raw := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "1.145"), onePlusRatio)
@@ -195,18 +268,27 @@ func (aq *AquamanBehavior) releaseCharge(a *arena.Arena, self *arena.TankActor, 
 		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
 			continue
 		}
-		if tgt.TankID == 20006 || tgt.TankID == 20017 {
+		if tgt.NPCTemplateID == 20006 || tgt.NPCTemplateID == 20017 || tgt.NPCTemplateID == 353201 ||
+			tgt.TankID == 20006 || tgt.TankID == 20017 || tgt.TankID == 353201 {
 			continue
 		}
-		if geometry.Dist(pos, tgt.PositionAt(nowMS)) > radius {
+		dist := geometry.Dist(pos, tgt.PositionAt(nowMS))
+		if distDec, errD := pycompat.ParseDecimal(strconv.FormatFloat(dist, 'g', -1, 64)); errD == nil {
+			if distDec.Cmp(radiusDec) > 0 {
+				continue
+			}
+		} else if dist > radiusFloat {
 			continue
 		}
-		_, _ = self.Damage(a, tgt, raw, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
+		_, _ = self.Damage(a, tgt, raw, arena.DamageOptions{School: combatmath.SchoolPhysical, SkillID: 385301}, nowMS)
 		tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 385302, SourceID: self.ID}, nowMS)
 		tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 385303, SourceID: self.ID}, nowMS)
 	}
+	self.SetCooldown(2, 385301, self.CooldownEnd(2))
 	aq.emitCD(a, self, 2, true)
-	aq.emitCD(a, self, 2, false)
+	if !aq.borrowed && (a.ActiveCaster != self || a.CurrentSlot != 2 || a.DamageContextID == 0) {
+		aq.emitCD(a, self, 2, false)
+	}
 	self.SyncSpeed(a, nowMS)
 }
 
@@ -216,6 +298,7 @@ func (aq *AquamanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 		for _, tmpl := range aquamanCharge {
 			self.RemoveBuffByTemplate(a, tmpl, nowMS)
 		}
+		self.SetCooldown(2, 385301, self.CooldownEnd(2))
 		aq.emitCD(a, self, 2, true)
 	}
 	if aq.dash != nil {
@@ -223,9 +306,7 @@ func (aq *AquamanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 		self.ForcedUntil.Set(nowMS)
 		self.StopPosition(a, nowMS, false)
 		self.RemoveBuffByTemplate(a, 385202, nowMS)
-		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
-			Owner: uint32(self.ID), X: int16(self.Position.X), Y: int16(self.Position.Y), Speed: 0, Direction: 8, Kind: 5,
-		})
+		emitAquaMove(a, self, self.Position, 0, 5)
 	}
 	if !self.Alive && aq.rWindow != nil {
 		aq.endR(a, self, nowMS)
@@ -234,7 +315,18 @@ func (aq *AquamanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 }
 
 func (aq *AquamanBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
-	if buff != nil && (buff.EffectType == 30 || buff.EffectType == 35 || buff.EffectType == 66) {
+	if buff == nil {
+		return
+	}
+	et := buff.EffectType
+	if et == 0 {
+		cat := aq.cat
+		if cat == nil {
+			cat = a.Catalog
+		}
+		et = rowInt(buffRow(cat, buff.TemplateID), "nEffectType", 0)
+	}
+	if et == 30 || et == 35 || et == 66 {
 		aq.Interrupt(a, self, "cc", nowMS)
 	}
 }
@@ -248,7 +340,7 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if !ok {
 		return false
 	}
-	if self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || self.CooldownEnd(req.Slot) > nowMS {
 		return true
 	}
 	start := ptFromInt(req.Start)
@@ -272,7 +364,7 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	case 0:
 		tmpl := aq.skillForSlot(0)
 		aq.shots = (aq.shots + 1) % 3
-		self.SetCooldown(0, tmpl, nowMS+self.FireIntervalMS(a, nowMS))
+		self.SetCooldown(0, aq.skillForSlot(0), nowMS+self.FireIntervalMS(a, nowMS))
 		if tmpl == 385111 {
 			self.RemoveBuffByTemplate(a, 385121, nowMS)
 			self.RemoveBuffByTemplate(a, 385122, nowMS)
@@ -293,14 +385,20 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: 385121, SourceID: self.ID, DurationMS: -1, HasDuration: true}, nowMS)
 		}
 		aq.emitCD(a, self, 0, true)
-		aq.emitCD(a, self, 0, false)
+		if !aq.borrowed && (a.ActiveCaster != self || a.CurrentSlot != 0 || a.DamageContextID == 0) {
+			aq.emitCD(a, self, 0, false)
+		}
 		return true
 
 	case 1:
-		self.SetCooldown(1, skillID, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(1, skillID, nowMS+self.SkillCooldown(a, 8000, 1))
 		intended := aimedPoint(start, dest, 480.0, true)
+		hadMotion := self.Motion != nil
 		body := self.PrepareDisplacement(a, nowMS, false, false)
-		bodyPt := ptFromInt(body)
+		bodyPt := start
+		if hadMotion && self.Motion == nil {
+			bodyPt = ptFromInt(body)
+		}
 		dur := self.SetMotion(a, bodyPt, intended, 960, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		dash := &aquaDashState{generation: self.Generation, power: power}
@@ -309,10 +407,13 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		a.RegisterDeadline(&dash.begin, &dash.end)
 		aq.dash = dash
 		self.ApplyBuff(a, arena.BuffSpec{TemplateID: 385202, SourceID: self.ID, DurationMS: dur, HasDuration: true}, nowMS)
-		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
-			Owner: uint32(self.ID), SkillID: 385201,
-			SX: int16(start.X), SY: int16(start.Y), DX: int16(self.Motion.Dest.X), DY: int16(self.Motion.Dest.Y),
-		})
+		if self.Motion != nil {
+			emitAquaMove(a, self, intPoint(self.Motion.Dest), 960, 3)
+			a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
+				Owner: uint32(self.ID), SkillID: 385201,
+				SX: int16(start.X), SY: int16(start.Y), DX: int16(intPoint(self.Motion.Dest).X), DY: int16(intPoint(self.Motion.Dest).Y),
+			})
+		}
 		a.Queue(nowMS+dur, func(ar *arena.Arena, dueMS int64) {
 			cur, ok2 := ar.Actor(ownerID)
 			if !ok2 || aq.dash != dash || !cur.Alive || cur.Generation != dash.generation {
@@ -333,7 +434,12 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			dmg1 := decMulStr(ar.DecCtx, dash.power, "1.35")
 			for _, tgt := range ar.ActorsInOrder() {
 				if tgt.Alive && tgt.Camp != cur.Camp && tgt.IsAreaTargetable(ar, dueMS) && geometry.Dist(pos, tgt.PositionAt(dueMS)) <= 168.0 {
-					_, _ = cur.Damage(ar, tgt, dmg1, arena.DamageOptions{School: combatmath.SchoolPhysical}, dueMS)
+					_, _ = cur.Damage(ar, tgt, dmg1, arena.DamageOptions{
+						School:           combatmath.SchoolPhysical,
+						SkillID:          385211,
+						SourceGeneration: dash.generation,
+						HasSourceGen:     true,
+					}, dueMS)
 				}
 			}
 			whirlObj := ar.AddObject(385212, cur.Camp, cur.ID, posInt)
@@ -349,7 +455,10 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 					if !tgt.Alive || tgt.Camp == owner2.Camp || !tgt.IsAreaTargetable(ar2, wMS) || geometry.Dist(pos, tgt.PositionAt(wMS)) > 168.0 {
 						continue
 					}
-					_, _ = owner2.Damage(ar2, tgt, dmg2, arena.DamageOptions{School: combatmath.SchoolPhysical}, wMS)
+					_, _ = owner2.Damage(ar2, tgt, dmg2, arena.DamageOptions{
+						School:  combatmath.SchoolPhysical,
+						SkillID: 385221,
+					}, wMS)
 					if ar2.Finished() {
 						return
 					}
@@ -357,15 +466,15 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 						tBody := tgt.PrepareDisplacement(ar2, wMS, false, false)
 						tgt.Position = tgt.MoveDestination(ar2, ptFromInt(tBody), pos, wMS)
 						tgt.Motion = nil
-						ar2.QueueSceneUpdate().Moves = append(ar2.QueueSceneUpdate().Moves, arena.MoveEvent{
-							Owner: uint32(tgt.ID), X: int16(tgt.Position.X), Y: int16(tgt.Position.Y), Speed: 0, Direction: 8, Kind: 5,
-						})
+						emitAquaMove(ar2, tgt, tgt.Position, 0, 5)
 					}
 					tgt.ApplyBuff(ar2, arena.BuffSpec{TemplateID: 385223, SourceID: owner2.ID}, wMS)
 				}
 			})
 		})
-		aq.emitCD(a, self, 1, false)
+		if !aq.borrowed && (a.ActiveCaster != self || a.CurrentSlot != 1 || a.DamageContextID == 0) {
+			aq.emitCD(a, self, 1, false)
+		}
 		return true
 
 	case 10:
@@ -375,8 +484,9 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			self.RemoveBuffByTemplate(a, 385402, nowMS)
 			self.RemoveBuffByTemplate(a, 385412, nowMS)
 		}
+		rSkillID := 385401 + phase*10
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
-			Owner: uint32(self.ID), SkillID: uint32(385401 + phase*10),
+			Owner: uint32(self.ID), SkillID: uint32(rSkillID),
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y),
 		})
 		coneR := 168.0
@@ -384,8 +494,10 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			coneR = 192.0
 		}
 		raw := decMulStr(a.DecCtx, power, "1.01")
-		for k := 0; k < phase; k++ {
+		if phase == 1 {
 			raw = decMulStr(a.DecCtx, raw, "1.25")
+		} else if phase == 2 {
+			raw = decMulStr(a.DecCtx, raw, "1.5625")
 		}
 		anyHit := false
 		for _, tgt := range a.ActorsInOrder() {
@@ -395,7 +507,10 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			if !inCone(tgt.PositionAt(nowMS), start, dest, coneR, 180.0) {
 				continue
 			}
-			out, _ := self.Damage(a, tgt, raw, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
+			out, _ := self.Damage(a, tgt, raw, arena.DamageOptions{
+				School:  combatmath.SchoolPhysical,
+				SkillID: rSkillID,
+			}, nowMS)
 			if a.Finished() {
 				return true
 			}
@@ -410,7 +525,12 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 				self.AddMP(a, mpGain, false)
 				for _, s := range []int{1, 2} {
 					rem := max64(0, self.CooldownEnd(s)-nowMS)
-					self.SetCooldown(s, aquamanSlots[s], nowMS+pycompat.Round(float64(rem)*0.9))
+					tenths := rem * 9
+					reduced := tenths / 10
+					if r := tenths % 10; r > 5 || (r == 5 && reduced%2 == 1) {
+						reduced++
+					}
+					self.SetCooldown(s, aq.skillForSlot(s), nowMS+reduced)
 					aq.emitCD(a, self, s, false)
 				}
 			}
@@ -422,19 +542,29 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 				pushEnd := geometry.Point{X: tPt.X + dest.X - start.X, Y: tPt.Y + dest.Y - start.Y}
 				dur := tgt.SetMotion(a, tPt, aimedPoint(tPt, pushEnd, 36.0, true), 240, 8, 1, nowMS)
 				tgt.ForcedUntil.Set(nowMS + dur)
+				if tgt.Motion != nil {
+					emitAquaMove(a, tgt, intPoint(tgt.Motion.Dest), 240, 1)
+				}
 			}
 		}
 		intended := aimedPoint(start, dest, 36.0, true)
+		hadMotion := self.Motion != nil
 		body := self.PrepareDisplacement(a, nowMS, false, false)
-		bodyPt := ptFromInt(body)
+		bodyPt := start
+		if hadMotion && self.Motion == nil {
+			bodyPt = ptFromInt(body)
+		}
 		dur := self.SetMotion(a, bodyPt, intended, 240, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
+		if self.Motion != nil {
+			emitAquaMove(a, self, intPoint(self.Motion.Dest), 240, 3)
+		}
 		if anyHit && phase < 2 {
 			rw := &aquaRWindow{phase: phase + 1}
 			rw.end.Set(nowMS + 3000)
 			a.RegisterDeadline(&rw.end)
 			aq.rWindow = rw
-			self.SetCooldown(10, 385401, nowMS+500)
+			self.SetCooldown(10, aq.skillForSlot(10), nowMS+500)
 			if phase == 0 {
 				self.ApplyBuff(a, arena.BuffSpec{TemplateID: 385402, SourceID: self.ID}, nowMS)
 			} else {
@@ -450,12 +580,20 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		} else {
 			aq.endR(a, self, nowMS)
 		}
+		if !aq.borrowed && (a.ActiveCaster != self || a.CurrentSlot != 10 || a.DamageContextID == 0) {
+			aq.emitCD(a, self, 10, false)
+		}
 		return true
 
 	default: // slot 2
-		self.SetCooldown(2, 385301, nowMS+skillCooldown(a, 15000))
-		self.PrepareDisplacement(a, nowMS, false, false)
-		self.Position = intPoint(self.PositionAt(nowMS))
+		self.SetCooldown(2, 385321, nowMS+self.SkillCooldown(a, 15000, 2))
+		hadMotion := self.Motion != nil
+		body := self.PrepareDisplacement(a, nowMS, false, false)
+		if hadMotion && self.Motion == nil {
+			self.Position = body
+		} else {
+			self.Position = intPoint(start)
+		}
 		self.Motion = nil
 		cast := &aquaReadyState{power: power, generation: self.Generation}
 		cast.begin.Set(nowMS)
@@ -479,14 +617,18 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 							continue
 						}
 						rem := decSub(ar.DecCtx, cur.Shields[i].Remaining, decayAmt)
-						if rem.Sign() <= 0 {
+						if rem.Sign() < 0 {
+							rem = pycompat.DecimalFromInt(0)
+						}
+						q, err := ar.Calc.Quantize(rem)
+						if err != nil {
+							q = rem
+						}
+						if q.Sign() <= 0 {
 							cur.RemoveBuffByTemplate(ar, 385315, dueMS)
 							return
 						}
-						q, err := ar.Calc.Quantize(rem)
-						if err == nil {
-							cur.Shields[i].Remaining = q
-						}
+						cur.Shields[i].Remaining = q
 						ar.QueueSceneUpdate().Shields = append(ar.QueueSceneUpdate().Shields, arena.ValueEvent{
 							Owner: uint32(cur.ID),
 							Value: cur.ActiveShieldCeil(dueMS),
@@ -506,7 +648,9 @@ func (aq *AquamanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(start.X), DY: int16(start.Y), Ready: 1,
 		})
 		aq.emitCD(a, self, 2, true)
-		aq.emitCD(a, self, 2, false)
+		if !aq.borrowed && (a.ActiveCaster != self || a.CurrentSlot != 2 || a.DamageContextID == 0) {
+			aq.emitCD(a, self, 2, false)
+		}
 		self.SyncSpeed(a, nowMS)
 		return true
 	}

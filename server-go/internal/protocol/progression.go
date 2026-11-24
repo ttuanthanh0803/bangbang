@@ -101,27 +101,60 @@ func EncodeInventoryDelete(container uint32, slots []int16, uuids []string) []by
 	return EncodeFrame(MsgSInventoryDelete, w.Bytes())
 }
 
+// SettleAwardInfo represents full S1104 settle award details.
+type SettleAwardInfo struct {
+	OpType   uint32
+	Cash     int32
+	Gift     int32
+	Golden   int32
+	Glory    int32
+	Entries  []AwardEntry
+	TankIDs  []uint32
+	Exp      int32
+	Fizz     uint16
+	IsShow   uint8
+	ExtInfo  uint32
+}
+
+// EncodeSettleAwardFull builds S1104 NotifySettleAward with all supported fields.
+func EncodeSettleAwardFull(info SettleAwardInfo) []byte {
+	itemVecCount := uint16(0)
+	if len(info.Entries) > 0 {
+		itemVecCount = 1
+	}
+	w := NewWriter(36 + len(info.Entries)*8 + len(info.TankIDs)*4)
+	w.WriteU32(info.OpType)
+	w.WriteI32(info.Cash)
+	w.WriteI32(info.Gift)
+	w.WriteI32(info.Golden)
+	w.WriteI32(info.Glory)
+	w.WriteU16(itemVecCount)
+	if itemVecCount > 0 {
+		w.WriteU32(0) // m_nType = 0 (BATTLE_ST_BASE)
+		w.WriteU16(uint16(len(info.Entries)))
+		for _, e := range info.Entries {
+			w.WriteU32(e.TemplateID)
+			w.WriteI32(e.Count)
+		}
+	}
+	w.WriteU16(uint16(len(info.TankIDs)))
+	for _, tid := range info.TankIDs {
+		w.WriteU32(tid)
+	}
+	w.WriteI32(info.Exp)
+	w.WriteU16(info.Fizz)
+	w.WriteU8(info.IsShow)
+	w.WriteU32(info.ExtInfo)
+	return EncodeFrame(MsgSSettleAward, w.Bytes())
+}
+
 // EncodeSettleAward builds S1104 NotifySettleAward matching crystals.award_packet.
 func EncodeSettleAward(kind uint32, entries []AwardEntry) []byte {
-	w := NewWriter(36 + len(entries)*8)
-	w.WriteU32(kind)
-	w.WriteI32(0)
-	w.WriteI32(0)
-	w.WriteI32(0)
-	w.WriteI32(0)
-	w.WriteU16(1)
-	w.WriteU32(0)
-	w.WriteU16(uint16(len(entries)))
-	for _, e := range entries {
-		w.WriteU32(e.TemplateID)
-		w.WriteI32(e.Count)
-	}
-	w.WriteU16(0)
-	w.WriteI32(0)
-	w.WriteU16(0)
-	w.WriteU8(1)
-	w.WriteU32(0)
-	return EncodeFrame(MsgSSettleAward, w.Bytes())
+	return EncodeSettleAwardFull(SettleAwardInfo{
+		OpType:  kind,
+		Entries: entries,
+		IsShow:  1,
+	})
 }
 
 // EncodeBoosterActive builds S1056 (pstr(activeUUID)).
@@ -152,9 +185,9 @@ func EncodeCrystalLimit(rolls0, rolls1 int32) []byte {
 	w := NewWriter(18)
 	w.WriteU16(2)
 	w.WriteU32(284)
-	w.WriteI32(rolls0 % 5)
+	w.WriteI32(((rolls0 % 5) + 5) % 5)
 	w.WriteU32(285)
-	w.WriteI32(rolls1 % 5)
+	w.WriteI32(((rolls1 % 5) + 5) % 5)
 	return EncodeFrame(MsgSCrystalLimit, w.Bytes())
 }
 

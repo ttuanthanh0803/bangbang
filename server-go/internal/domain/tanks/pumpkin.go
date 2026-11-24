@@ -53,10 +53,64 @@ func newPumpkinBehavior(cat *gamedata.Catalog) *PumpkinBehavior {
 	}
 }
 
+func (p *PumpkinBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (p *PumpkinBehavior) IsReady() bool {
+	return p.ready != nil
+}
+
+func (p *PumpkinBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sk, ok := pumpkinSlots[slot]
+	if !ok {
+		return nil
+	}
+	count := int8(-1)
+	var nextCharge int64
+	if slot == 1 {
+		count = int8(p.eCount)
+		if p.eNextCharge.Active {
+			nextCharge = p.eNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), count, uint64(max64(0, self.CooldownEnd(slot))), uint64(max64(0, nextCharge)), uint32(self.ID))
+	return &pkt
+}
+
+func (p *PumpkinBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range pumpkinSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = p.eCount
+	if p.eNextCharge.Active {
+		cs.NextCharge.Set(p.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (p *PumpkinBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&p.eNextCharge)
 	p.ready = nil
 	p.volley = nil
+	p.syncECharge(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327102, SourceID: self.ID}, nowMS)
 }
 
@@ -76,6 +130,9 @@ func (p *PumpkinBehavior) OnDeath(_ *arena.Arena, _ *arena.TankActor, _ *arena.T
 }
 
 func (p *PumpkinBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	count := int8(-1)
 	var nextCharge int64
 	if slot == 1 {
@@ -94,7 +151,7 @@ func (p *PumpkinBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 	}
 	if !self.Alive && p.volley != nil {
 		p.volley = nil
-		self.SetCooldown(10, 327401, nowMS+skillCooldown(a, 10000))
+		self.SetCooldown(10, 327401, nowMS+self.SkillCooldown(a, 10000, 10))
 		p.emitCD(a, self, 10)
 	}
 	self.SyncSpeed(a, nowMS)
@@ -113,10 +170,11 @@ func (p *PumpkinBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 	for p.eNextCharge.Active && p.eNextCharge.AtMS <= nowMS {
 		p.eCount = min(2, p.eCount+1)
 		if p.eCount < 2 {
-			p.eNextCharge.Set(p.eNextCharge.AtMS + skillCooldown(a, 8000))
+			p.eNextCharge.Set(p.eNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		} else {
 			p.eNextCharge.Clear()
 		}
+		p.syncECharge(self)
 		p.emitCD(a, self, 1)
 	}
 }
@@ -236,7 +294,11 @@ func (p *PumpkinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 				best.ApplyBuff(ar, arena.BuffSpec{TemplateID: 327222, SourceID: owner.ID}, dueMS)
 				return
 			}
-			_, _ = owner.Damage(ar, best, decMulStr(ar.DecCtx, proj.Power, "2.15"), arena.DamageOptions{School: combatmath.SchoolEnergy}, dueMS)
+			_, _ = owner.Damage(ar, best, decMulStr(ar.DecCtx, proj.Power, "2.15"), arena.DamageOptions{
+				School:           combatmath.SchoolEnergy,
+				SourceGeneration: proj.SourceGeneration,
+				HasSourceGen:     true,
+			}, dueMS)
 			if ar.Finished() || !best.Alive || best.CCImmune(ar, false, dueMS) {
 				return
 			}
@@ -294,7 +356,7 @@ func (p *PumpkinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 		if _, hit := geometry.CircleContact(start, end, target.PositionAt(proj.Previous.AtMS), dest, geometry.TankContactRadius); hit {
 			a.UnregisterProjectile(proj.ID)
-			if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+			if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, target, false, nowMS) {
 				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 				return true
 			}
@@ -359,6 +421,11 @@ func (p *PumpkinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 			}
 		}
 		if best == nil && hasWater {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		if best != nil && self.ProjectileBlockedInArena(a, best, false, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -476,15 +543,15 @@ func (p *PumpkinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	if !ok {
 		return false
 	}
-	if !self.Alive || self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
-		return true
+	if !self.Alive || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+		return false
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
 	if ((req.Slot == 0 || req.Slot == 2) && start == dest) ||
 		(req.Slot == 1 && (p.eCount == 0 || geometry.Dist(start, dest) > 480.0)) ||
 		(req.Slot == 10 && p.volley != nil) {
-		return true
+		return false
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	var cdMS int64
@@ -494,9 +561,9 @@ func (p *PumpkinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	case 1:
 		cdMS = 4000
 	case 2:
-		cdMS = skillCooldown(a, 30000)
+		cdMS = self.SkillCooldown(a, 30000, 2)
 	case 10:
-		cdMS = 5000 + skillCooldown(a, 10000)
+		cdMS = 5000 + self.SkillCooldown(a, 10000, 10)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 
@@ -513,8 +580,9 @@ func (p *PumpkinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	case 1:
 		p.eCount--
 		if !p.eNextCharge.Active {
-			p.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			p.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		p.syncECharge(self)
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 327201,
 			School:        combatmath.SchoolEnergy,
@@ -602,7 +670,7 @@ func (p *PumpkinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 					ar.Queue(dueMS+500, stepVolley(index+1))
 				} else {
 					p.volley = nil
-					cur.SetCooldown(10, 327401, dueMS+skillCooldown(ar, 10000))
+					cur.SetCooldown(10, 327401, dueMS+cur.SkillCooldown(ar, 10000, 10))
 					cur.RemoveBuffByTemplate(ar, 327401, dueMS)
 					cur.RemoveBuffByTemplate(ar, 327402, dueMS)
 					p.emitCD(ar, cur, 10)
@@ -634,6 +702,20 @@ func (g *PumpkinGhostBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, no
 		self.LastSpeed = 150
 		self.LastInterval = 1500
 	}
+	spawnPos := intPoint(self.PositionAt(nowMS))
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		20001,
+		int16(spawnPos.X),
+		int16(spawnPos.Y),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(self.OwnerID),
+	))
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 327122, SourceID: self.ID}, nowMS)
 	id := self.ID
 	var decayFn func(idx int) func(*arena.Arena, int64)
@@ -692,6 +774,14 @@ func (g *PumpkinGhostBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, no
 		if bestDist > 96.0 {
 			if !cur.Blocked(ar, "move", dueMS) && spd > 0 {
 				cur.SetMotion(ar, pos, aimedPoint(pos, dest, math.Max(0, bestDist-90.0), false), spd, 8, 3, dueMS)
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(cur.ID),
+					X:         int16(cur.Motion.Dest.X),
+					Y:         int16(cur.Motion.Dest.Y),
+					Speed:     int16(pycompat.Round(spd)),
+					Direction: 8,
+					Kind:      3,
+				})
 			}
 		} else {
 			if cur.Motion != nil && (!cur.ForcedUntil.Active || dueMS >= cur.ForcedUntil.AtMS) {
@@ -755,7 +845,7 @@ func (g *PumpkinGhostBehavior) HandleFlight(a *arena.Arena, self *arena.TankActo
 	a.UnregisterProjectile(proj.ID)
 	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 	target, ok := a.Actor(proj.TargetID)
-	if ok && target.Alive && target.Generation == proj.TargetGeneration {
+	if ok && target.Alive && target.Generation == proj.TargetGeneration && !self.ProjectileBlockedInArena(a, target, false, nowMS) {
 		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
 		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 327113, SourceID: self.ID}, nowMS)
 	}

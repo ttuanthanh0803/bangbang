@@ -42,6 +42,46 @@ func newJokerBehavior(_ *gamedata.Catalog) *JokerBehavior {
 	}
 }
 
+func (j *JokerBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (j *JokerBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: jokerSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	cs.Charges.Available = j.eCount
+	if j.eNextCharge.Active {
+		cs.NextCharge.Set(j.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (j *JokerBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range jokerSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	j.syncECharge(self)
+}
+
 func (j *JokerBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	cnt := int8(-1)
 	var nextCharge int64
@@ -74,6 +114,7 @@ func (j *JokerBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, sl
 func (j *JokerBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&j.eNextCharge, &j.passiveReadyAt)
 	j.untargetable = false
+	j.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 451101, 451102)
 }
 
@@ -98,10 +139,11 @@ func (j *JokerBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int6
 	for j.eNextCharge.Active && j.eNextCharge.AtMS <= nowMS {
 		j.eCount = min(3, j.eCount+1)
 		if j.eCount < 3 {
-			j.eNextCharge.Set(j.eNextCharge.AtMS + skillCooldown(a, 8000))
+			j.eNextCharge.Set(j.eNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		} else {
 			j.eNextCharge.Clear()
 		}
+		j.syncECharge(self)
 		j.emitCD(a, self, 1)
 	}
 }
@@ -115,6 +157,7 @@ func (j *JokerBehavior) proc(a *arena.Arena, self *arena.TankActor, gen int, now
 	if j.eNextCharge.Active {
 		rem := max64(0, j.eNextCharge.AtMS-nowMS)
 		j.eNextCharge.Set(nowMS + pycompat.Round(float64(rem)*0.92))
+		j.syncECharge(self)
 	}
 	for _, slot := range []int{2, 10} {
 		rem := max64(0, self.CooldownEnd(slot)-nowMS)
@@ -237,7 +280,7 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 1000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	self.RemoveBuffByTemplate(a, 451403, nowMS)
 	if slot == 0 || slot == 2 {
 		raw := power
@@ -253,15 +296,18 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			ThroughWalls:  slot == 2,
 			Power:         power,
 		}, nowMS)
-		j.emitCD(a, self, slot)
+		if a.ActiveCaster != self {
+			j.emitCD(a, self, slot)
+		}
 		return true
 	}
 	emitSkillScene(a, self, skillID, start, dest, 0)
 	if slot == 1 {
 		j.eCount--
 		if !j.eNextCharge.Active {
-			j.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			j.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		j.syncECharge(self)
 		ident := a.AddObject(451201, self.Camp, self.ID, intPoint(dest))
 		ownerID, gen := self.ID, self.Generation
 		a.Queue(nowMS+1000, func(ar *arena.Arena, dueMS int64) {
@@ -289,9 +335,23 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		if err == nil && clone != nil {
 			clone.MaxHP = self.MaxHP
 			clone.HP = self.MaxHP
+			clone.Stats["iHp"] = self.MaxHP.String()
 			for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
 				clone.Stats[k] = self.CombatStat(a, k, nowMS).String()
 			}
+			hpCeil, _ := a.DecCtx.CeilInt64(clone.HP)
+			maxHPCeil, _ := a.DecCtx.CeilInt64(clone.MaxHP)
+			a.EmitPacket(arena.EncodeSpawnObject(
+				a.SceneID,
+				uint32(clone.ID),
+				451401,
+				int16(clone.Position.X),
+				int16(clone.Position.Y),
+				int32(hpCeil),
+				uint8(clone.Camp),
+				int32(maxHPCeil),
+				uint32(self.ID),
+			))
 		}
 		dist := geometry.Dist(start, dest)
 		frac := math.Min(1.0, 336.0/math.Max(1.0, dist))
@@ -302,7 +362,9 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		applyBuffIDs(a, self, self, nowMS, 451403)
 		j.updateVis(a, self, nowMS)
 	}
-	j.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		j.emitCD(a, self, slot)
+	}
 	return true
 }
 
@@ -352,5 +414,6 @@ func (c *jokerCloneBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, bef
 			emitSkillScene(a, self, 451411, pos, pos, 0)
 			c.owner.area(a, owner, pos, c.power, "2.7", c.srcGen, false, nowMS)
 		}
+		a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
 	}
 }

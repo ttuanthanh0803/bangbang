@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/apd/v3"
+
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/protocol"
@@ -398,5 +400,193 @@ func TestBoostersAndCrystalsLedgerAndConcurrency(t *testing.T) {
 	}
 	if res := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCCrystalSell, w426.Bytes(), false, nil); res.ErrorMsg != "" {
 		t.Fatalf("C426 sell unequipped crystal failed: %s", res.ErrorMsg)
+	}
+}
+
+func TestMultiBoardCrystalSellingParity(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "cryst_sell_user", 0, 1000, 0)
+	cID := uint32(5610101)
+	itRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.FormatUint(uint64(cID), 10)})
+	if err != nil {
+		t.Fatalf("ItemTemplate for %d: %v", cID, err)
+	}
+	cType, _ := strconv.Atoi(itRow["iReuseA"])
+	posIdx := 0
+	if st, ok := cat.Table("CrystalSchemeTemplate_table.xml"); ok {
+		for _, r := range st.Rows() {
+			tVal, _ := strconv.Atoi(r["nCrystalType"])
+			pVal, _ := strconv.Atoi(r["nPosId"])
+			if tVal == cType {
+				posIdx = pVal
+				break
+			}
+		}
+	}
+	if posIdx == 0 {
+		t.Fatalf("no pos found for crystal type %d", cType)
+	}
+
+	// Player owns 2 of crystal cID in container 10.
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 10, Uuid: "crystal-test-1",
+		TemplateID: int32(cID), Count: 2, CreateTime: 1700000000, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("Insert crystal: %v", err)
+	}
+
+	// Save crystal in Board 1 at posIdx.
+	wBoard1 := protocol.NewWriter(124)
+	wBoard1.WriteU32(1)
+	for p := 1; p <= 30; p++ {
+		if p == posIdx {
+			wBoard1.WriteU32(cID)
+		} else {
+			wBoard1.WriteU32(0)
+		}
+	}
+	if res := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCCrystalSaveBoard, wBoard1.Bytes(), false, nil); res.ErrorMsg != "" {
+		t.Fatalf("C424 save board 1 failed: %s", res.ErrorMsg)
+	}
+
+	// Save SAME crystal in Board 2 at posIdx (both boards use 1 of cID).
+	wBoard2 := protocol.NewWriter(124)
+	wBoard2.WriteU32(2)
+	for p := 1; p <= 30; p++ {
+		if p == posIdx {
+			wBoard2.WriteU32(cID)
+		} else {
+			wBoard2.WriteU32(0)
+		}
+	}
+	if res := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCCrystalSaveBoard, wBoard2.Bytes(), false, nil); res.ErrorMsg != "" {
+		t.Fatalf("C424 save board 2 failed: %s", res.ErrorMsg)
+	}
+
+	// Parity Check: Player owns 2, Board 1 uses 1, Board 2 uses 1.
+	// Reserved count is max(1, 1) = 1 (NOT 1 + 1 = 2).
+	// Player should be allowed to sell 1 spare crystal!
+	wSell1 := protocol.NewWriter(10)
+	wSell1.WriteU32(1)
+	wSell1.WriteU16(1)
+	wSell1.WriteU32(cID)
+	resSell1 := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCCrystalSell, wSell1.Bytes(), false, nil)
+	if resSell1.ErrorMsg != "" {
+		t.Fatalf("expected selling 1 spare crystal to succeed across 2 boards, got error: %s", resSell1.ErrorMsg)
+	}
+
+	// Selling again should fail because the 1 remaining crystal is reserved by the boards.
+	resSell2 := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCCrystalSell, wSell1.Bytes(), false, nil)
+	if resSell2.ErrorMsg == "" {
+		t.Fatal("expected selling the last reserved crystal to be rejected")
+	}
+
+	// Verify BuildCrystalBattleAttributes extracts board 1 attributes.
+	tankUUID := prof.SelectedTankUuid
+	if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
+		ProfileID: prof.ProfileID, Ordinal: 0, Uuid: tankUUID, TankID: 10000001, Level: 1, CrystalSchemeID: 1, OwnTime: 1700000000,
+	}); err != nil {
+		t.Fatalf("InsertGarageTank: %v", err)
+	}
+	attrs, err := economy.BuildCrystalBattleAttributes(ctx, q, cat, prof.ProfileID, tankUUID)
+	if err != nil {
+		t.Fatalf("BuildCrystalBattleAttributes: %v", err)
+	}
+	if len(attrs) == 0 {
+		t.Fatalf("expected battle crystal attributes for board 1, got 0")
+	}
+}
+
+func TestBoosterStarterAndScore(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "booster_starter_user", 0, 5000, 0)
+
+	// 1. Ensure booster starter grants 4440004 lvl 1 and 10x 3700002.
+	if err := economy.EnsureBoosterStarter(ctx, pool, cat, clk, prof.ProfileID); err != nil {
+		t.Fatalf("EnsureBoosterStarter: %v", err)
+	}
+	items, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItems: %v", err)
+	}
+	var starterPet *sqlcdb.InventoryItem
+	var chips *sqlcdb.InventoryItem
+	for i := range items {
+		if items[i].Container == 5 && items[i].TemplateID == 4440004 {
+			starterPet = &items[i]
+		}
+		if items[i].Container == 3 && items[i].TemplateID == 3700002 {
+			chips = &items[i]
+		}
+	}
+	if starterPet == nil || starterPet.Level != 1 || starterPet.Count != 1 {
+		t.Fatalf("starter pet=%+v, want lvl 1 count 1 in cont 5", starterPet)
+	}
+	if chips == nil || chips.Count != 10 {
+		t.Fatalf("chips=%+v, want count 10 in cont 3", chips)
+	}
+
+	// Second call must be idempotent no-op.
+	if err := economy.EnsureBoosterStarter(ctx, pool, cat, clk, prof.ProfileID); err != nil {
+		t.Fatalf("EnsureBoosterStarter idempotent: %v", err)
+	}
+
+	// 2. Equip starter pet and check score.
+	w166 := protocol.NewWriter(2 + len(starterPet.Uuid))
+	w166.WritePString(starterPet.Uuid)
+	resEquip := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCBoosterEquip, w166.Bytes(), false, nil)
+	if resEquip.ErrorMsg != "" {
+		t.Fatalf("C166 equip failed: %s", resEquip.ErrorMsg)
+	}
+	score, err := economy.GetActiveBoosterScore(ctx, q, cat, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("GetActiveBoosterScore: %v", err)
+	}
+	if score != 1162 {
+		t.Fatalf("booster score=%d, want 1162", score)
+	}
+	if resEquip.BoosterScore != 1162 {
+		t.Fatalf("resEquip.BoosterScore=%d, want 1162", resEquip.BoosterScore)
+	}
+
+	// 3. Test ApplyBoosterFlat.
+	bAttrs, err := economy.ComputeBoosterAttributes(cat, *starterPet)
+	if err != nil {
+		t.Fatalf("ComputeBoosterAttributes: %v", err)
+	}
+	stats := make(map[string]*apd.Decimal)
+	economy.ApplyBoosterFlat(stats, bAttrs)
+	if stats["iHp"].String() != "345" || stats["iAttack"].String() != "92" || stats["iArmor"].String() != "66" || stats["iCentesis"].String() != "18" {
+		t.Fatalf("ApplyBoosterFlat stats=%+v, want hp 345 atk 92 arm 66 pen 18", stats)
+	}
+}
+
+func TestMilitaryRankCombatParity(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalogForEconomy(t)
+	m50, err := economy.BuildMilitaryRank(cat, 50)
+	if err != nil {
+		t.Fatalf("BuildMilitaryRank(50): %v", err)
+	}
+	stats := make(map[string]*apd.Decimal)
+	economy.ApplyMilitaryFlat(stats, m50)
+	if stats["iAttack"].String() != "18.4" || stats["iArmor"].String() != "18.8" || stats["iHp"].String() != "240" {
+		t.Fatalf("ApplyMilitaryFlat=%+v, want atk 18.4 arm 18.8 hp 240", stats)
+	}
+	cdRate := economy.MilitaryCooldownRate(m50)
+	if cdRate.String() != "-0.005" {
+		t.Fatalf("MilitaryCooldownRate=%s, want -0.005", cdRate.String())
 	}
 }

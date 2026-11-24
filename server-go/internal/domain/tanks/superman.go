@@ -1,6 +1,7 @@
 package tanks
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/cockroachdb/apd/v3"
@@ -8,6 +9,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var supermanSlots = map[int]int{0: 328100, 1: 328201, 2: 328301}
@@ -32,6 +34,8 @@ type SupermanBehavior struct {
 func NewSupermanBehavior() arena.TankBehavior {
 	return &SupermanBehavior{}
 }
+
+func (t *SupermanBehavior) HandlesSlot0Cast() bool { return true }
 
 func (t *SupermanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, supermanSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
@@ -100,7 +104,7 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if slot == 2 {
 		bestD := math.Inf(1)
 		for _, ac := range a.ActorsInOrder() {
-			if !ac.Alive || ac.Camp == self.Camp || ac.IsUntargetable(a, nowMS) {
+			if !ac.Alive || ac.Camp == self.Camp || ac.IsUntargetable(a, nowMS) || !a.TeamVisible(self, ac, nowMS) {
 				continue
 			}
 			d := geometry.Dist(start, ac.PositionAt(nowMS))
@@ -115,7 +119,7 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 20000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 328100,
@@ -170,7 +174,7 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		dur := target.SetMotion(a, origin, landing, spd, 0, 4, nowMS)
 		target.ForcedUntil.Set(nowMS + dur)
 		if target.Motion != nil {
-			emitMoveScene(a, target, intPoint(target.Motion.Dest), int16(spd), 4)
+			emitForceMove1578(a, target.ID, origin, target.Motion.Dest, dur)
 		}
 	}
 	warnID := a.AddObject(328311, self.Camp, self.ID, intPoint(landing))
@@ -187,12 +191,26 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		}
 		pos := tgt.PositionAt(dueMS)
 		applyBuffIDs(ar, cur, tgt, dueMS, 328304, 328307)
-		for _, enemy := range areaEnemyTargets(ar, cur, pos, 120, dueMS) {
-			dealSchoolDamage(ar, cur, enemy, decMulStr(ar.DecCtx, power, "2.62"), combatmath.SchoolPhysical, 328301, dueMS)
-			applyBuffIDs(ar, cur, enemy, dueMS, 328306)
+		for _, enemy := range ar.ActorsInOrder() {
+			if enemy.Alive && enemy.Camp != cur.Camp && geometry.Dist(pos, enemy.PositionAt(dueMS)) <= 120 {
+				dealSchoolDamage(ar, cur, enemy, decMulStr(ar.DecCtx, power, "2.62"), combatmath.SchoolPhysical, 328301, dueMS)
+				applyBuffIDs(ar, cur, enemy, dueMS, 328306)
+			}
 		}
 	})
 	return true
+}
+
+func emitForceMove1578(a *arena.Arena, targetID int, origin, dest geometry.Point, durMS int64) {
+	payload := make([]byte, 17)
+	binary.LittleEndian.PutUint32(payload[0:4], uint32(targetID))
+	binary.LittleEndian.PutUint16(payload[4:6], uint16(int16(pycompat.Round(origin.X))))
+	binary.LittleEndian.PutUint16(payload[6:8], uint16(int16(pycompat.Round(origin.Y))))
+	binary.LittleEndian.PutUint16(payload[8:10], uint16(int16(pycompat.Round(dest.X))))
+	binary.LittleEndian.PutUint16(payload[10:12], uint16(int16(pycompat.Round(dest.Y))))
+	binary.LittleEndian.PutUint32(payload[12:16], uint32(durMS))
+	payload[16] = 0
+	a.EmitPacket(arena.Packet{MsgID: 1578, Payload: payload})
 }
 
 func (t *SupermanBehavior) stepDash(a *arena.Arena, ownerID int, dash *supermanDash, atMS int64) {
@@ -203,9 +221,9 @@ func (t *SupermanBehavior) stepDash(a *arena.Arena, ownerID int, dash *supermanD
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
-			if dash.hits[key] {
+			if !tgt.Alive || tgt.Camp == cur.Camp || dash.hits[key] || tgt.IsUntargetable(ar, dueMS) {
 				continue
 			}
 			if _, okC := arena.ActorContact(start, end, tgt, dash.previous.AtMS, dueMS, geometry.TankContactRadius); !okC {

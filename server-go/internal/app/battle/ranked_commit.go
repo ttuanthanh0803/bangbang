@@ -132,27 +132,38 @@ type LeaderboardEntry struct {
 }
 
 // MaintainSeasonsTx ensures the active season row exists and prunes seasons older than KeepSeasons.
+// Parity with ranked_matches.maintain: a backwards system clock cannot erase a newer season.
 func MaintainSeasonsTx(ctx context.Context, q *sqlcdb.Queries, nowUnix int64) (int32, int64, int64, error) {
-	seasonID := ranked.SeasonNumber(nowUnix)
-	startsAt, endsAt := ranked.SeasonBounds(seasonID)
-	if err := q.InsertRankSeasonIfAbsent(ctx, sqlcdb.InsertRankSeasonIfAbsentParams{
-		SeasonID: seasonID,
-		StartsAt: startsAt,
-		EndsAt:   endsAt,
-	}); err != nil {
-		return 0, 0, 0, fmt.Errorf("insert rank season %d: %w", seasonID, err)
-	}
 	maxSeason, err := q.GetMaxRankSeasonID(ctx)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("get max rank season: %w", err)
 	}
-	cutoff := maxSeason - (ranked.KeepSeasons - 1)
+	current := ranked.SeasonNumber(nowUnix)
+	if maxSeason > current {
+		current = maxSeason
+	}
+	prev := current - 1
+	if prev < 1 {
+		prev = 1
+	}
+	for id := prev; id <= current; id++ {
+		sAt, eAt := ranked.SeasonBounds(id)
+		if err := q.InsertRankSeasonIfAbsent(ctx, sqlcdb.InsertRankSeasonIfAbsentParams{
+			SeasonID: id,
+			StartsAt: sAt,
+			EndsAt:   eAt,
+		}); err != nil {
+			return 0, 0, 0, fmt.Errorf("insert rank season %d: %w", id, err)
+		}
+	}
+	cutoff := current - (ranked.KeepSeasons - 1)
 	if cutoff > 1 {
 		if err := q.DeleteOldRankSeasons(ctx, cutoff); err != nil {
 			return 0, 0, 0, fmt.Errorf("prune rank seasons < %d: %w", cutoff, err)
 		}
 	}
-	return seasonID, startsAt, endsAt, nil
+	startsAt, endsAt := ranked.SeasonBounds(current)
+	return current, startsAt, endsAt, nil
 }
 
 // SettleSharedMatch atomically commits ranked ELO, profile rewards, ledger entries, and match history
@@ -179,8 +190,14 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 		humans = append(humans, p)
 	}
 	// Canonical ascending lock/update order prevents deadlocks under concurrent shared matches.
-	sort.Slice(humans, func(i, j int) bool {
+	sort.SliceStable(humans, func(i, j int) bool {
 		return humans[i].ProfileID < humans[j].ProfileID
+	})
+	sort.SliceStable(bots, func(i, j int) bool {
+		if bots[i].OwnerProfileID != bots[j].OwnerProfileID {
+			return bots[i].OwnerProfileID < bots[j].OwnerProfileID
+		}
+		return bots[i].AcctID < bots[j].AcctID
 	})
 
 	out := SharedMatchOutcome{
@@ -232,18 +249,22 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 					var parsed MatchHistorySummary
 					if json.Unmarshal(existingMH.Summary, &parsed) == nil {
 						for _, part := range parsed.Participants {
+							if parsed.Ranked && part.NewRating > 0 {
+								sec := ranked.SectionForRating(part.NewRating)
+								if _, exists := out.RankResults[part.AcctID]; !exists {
+									out.RankResults[part.AcctID] = modes.RankDeltaInfo{
+										Old:     int16(part.OldRating),
+										New:     int16(part.NewRating),
+										Section: uint8(sec.ID),
+									}
+								}
+							}
 							if part.ProfileID == h.ProfileID {
 								sec := ranked.SectionForRating(part.NewRating)
 								res.OldRating = part.OldRating
 								res.NewRating = part.NewRating
 								res.Delta = part.Delta
 								res.Section = sec
-								out.RankResults[h.AcctID] = modes.RankDeltaInfo{
-									Old:     int16(part.OldRating),
-									New:     int16(part.NewRating),
-									Section: uint8(sec.ID),
-								}
-								break
 							}
 						}
 					}
@@ -322,7 +343,7 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 				}); err != nil {
 					return fmt.Errorf("ensure rank entry %s: %w", entryKey, err)
 				}
-				entry, err := q.GetRankEntry(ctx, sqlcdb.GetRankEntryParams{
+				entry, err := q.GetRankEntryForUpdate(ctx, sqlcdb.GetRankEntryForUpdateParams{
 					SeasonID: seasonID,
 					EntryKey: entryKey,
 				})
@@ -415,7 +436,7 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 				}); err != nil {
 					return fmt.Errorf("ensure bot rank entry %s: %w", entryKey, err)
 				}
-				entry, err := q.GetRankEntry(ctx, sqlcdb.GetRankEntryParams{
+				entry, err := q.GetRankEntryForUpdate(ctx, sqlcdb.GetRankEntryForUpdateParams{
 					SeasonID: seasonID,
 					EntryKey: entryKey,
 				})

@@ -1,7 +1,9 @@
 package modes_test
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"math/rand"
 	"testing"
 	"time"
@@ -210,5 +212,202 @@ func TestRationalMVPAndSettlementPackets(t *testing.T) {
 	}
 	if !pk.Finished || pk.ElapsedSec != 25 {
 		t.Errorf("pk state not finalized properly: finished=%v elapsed=%d", pk.Finished, pk.ElapsedSec)
+	}
+
+	// Verify exact S1708 settlement row byte layout parity (bytes 106..113).
+	// Header len = 21, rowLen = 126.
+	// Row 0: Alpha (Camp 1, Human, Won, Section 4, Level 5, CampCount 2)
+	row0 := settle.Payload[21 : 21+126]
+	if row0[106] != 0 {
+		t.Errorf("row0[106] = %d, want 0", row0[106])
+	}
+	if row0[107] != 1 {
+		t.Errorf("row0[107] (winner==camp) = %d, want 1", row0[107])
+	}
+	if row0[108] != 0 {
+		t.Errorf("row0[108] (!human) = %d, want 0", row0[108])
+	}
+	if row0[109] != 4 {
+		t.Errorf("row0[109] (section) = %d, want 4", row0[109])
+	}
+	if row0[110] != 5 {
+		t.Errorf("row0[110] (tank_level) = %d, want 5", row0[110])
+	}
+	if row0[111] != 2 {
+		t.Errorf("row0[111] (camp_count) = %d, want 2", row0[111])
+	}
+	if row0[112] != 1 {
+		t.Errorf("row0[112] (camp) = %d, want 1", row0[112])
+	}
+
+	// Row 2: Charlie (Camp 2, Bot, Lost, Level 6, CampCount 1)
+	row2 := settle.Payload[21+2*126 : 21+3*126]
+	if row2[107] != 0 {
+		t.Errorf("row2[107] (winner==camp) = %d, want 0", row2[107])
+	}
+	if row2[108] != 1 {
+		t.Errorf("row2[108] (!human) = %d, want 1", row2[108])
+	}
+	if row2[110] != 6 {
+		t.Errorf("row2[110] (tank_level) = %d, want 6", row2[110])
+	}
+	if row2[111] != 1 {
+		t.Errorf("row2[111] (camp_count) = %d, want 1", row2[111])
+	}
+	if row2[112] != 2 {
+		t.Errorf("row2[112] (camp) = %d, want 2", row2[112])
+	}
+
+	// Losing MVP calculation
+	if losingMVP := pk.ComputeLosingMVPAcctID(a); losingMVP != actors[2].AcctID {
+		t.Fatalf("ComputeLosingMVPAcctID = %d, want %d", losingMVP, actors[2].AcctID)
+	}
+}
+
+func TestSummonDeathIgnoredInPK(t *testing.T) {
+	a, actors := newTestArena(t, 19)
+	pk := modes.NewPKState(a, 1000)
+	alpha := actors[0]
+
+	summon := arena.NewTankActor(arena.TankActorConfig{
+		ID:       99,
+		AcctID:   999,
+		TankID:   20006,
+		Camp:     2,
+		IsSummon: true,
+	})
+	summon.Alive = true
+	summon.MaxHP = pycompat.DecimalFromInt(100)
+	summon.HP = pycompat.DecimalFromInt(100)
+	a.AddActor(summon, 1000)
+
+	pkts := pk.OnDeath(a, summon, alpha, 101001, false, 2000)
+	if len(pkts) != 0 {
+		t.Fatalf("expected 0 packets for summon death in PK, got %d", len(pkts))
+	}
+	if pk.Scores[1] != 0 {
+		t.Errorf("pk.Scores[1] = %d, want 0 (summon death must not award score)", pk.Scores[1])
+	}
+}
+
+func TestScorePacketsEscortAndDeathMode(t *testing.T) {
+	// Escort Map 70: must return only scoreboard packet (no S1710/S1731)
+	a70, _ := newTestArena(t, 70)
+	pk70 := modes.NewPKState(a70, 1000)
+	pkts70 := pk70.ScorePackets(a70)
+	if len(pkts70) != 1 || pkts70[0].MsgID != protocol.MsgSBattleScoreboard {
+		t.Fatalf("Map 70 ScorePackets = %v, want exactly 1 scoreboard packet", pkts70)
+	}
+
+	// Death Mode Map 30: must emit S1733 (MsgSBattleScoreDeath), S1736 (alive count), and S1561 (scoreboard)
+	a30, _ := newTestArena(t, 30)
+	pk30 := modes.NewPKState(a30, 1000)
+	pk30.Scores[1] = 1
+	pk30.Scores[2] = 0
+	pkts30 := pk30.ScorePackets(a30)
+	if len(pkts30) != 3 || pkts30[0].MsgID != protocol.MsgSBattleScoreDeath || pkts30[1].MsgID != 1736 || pkts30[2].MsgID != protocol.MsgSBattleScoreboard {
+		t.Fatalf("Map 30 ScorePackets = %v, want [1733, 1736, 1561]", pkts30)
+	}
+	want1733, _ := hex.DecodeString("0100000000000000")
+	want1736, _ := hex.DecodeString("0200000001000000")
+	if !bytes.Equal(pkts30[0].Payload, want1733) {
+		t.Errorf("S1733 payload = %x, want %x", pkts30[0].Payload, want1733)
+	}
+	if !bytes.Equal(pkts30[1].Payload, want1736) {
+		t.Errorf("S1736 payload = %x, want %x", pkts30[1].Payload, want1736)
+	}
+}
+
+func TestPKGoldenBinaryAndStructureHPFilter(t *testing.T) {
+	// 1. S1561 / S1708 golden byte parity against Python struct.pack
+	bmap := geometry.NewBattleMap(&geometry.MapData{ID: 19, Width: 1600, Height: 1200})
+	a, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "golden-pk",
+		SceneID: 42,
+		Mode:    "pk_robo",
+		MapID:   19,
+		Map:     bmap,
+		Clock:   clock.NewFake(time.UnixMilli(1000)),
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	p1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, AcctID: 101, Name: "P1", TankID: 10000001, TankLevel: 5, Camp: 1, Human: true,
+		Position: geometry.IntPoint{X: 100, Y: 200},
+	})
+	p2 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 201, Name: "P2", TankID: 10000056, TankLevel: 6, Camp: 2, Human: false,
+		Position: geometry.IntPoint{X: 800, Y: 200},
+	})
+	for _, actor := range []*arena.TankActor{p1, p2} {
+		actor.MaxHP = pycompat.DecimalFromInt(1000)
+		actor.HP = pycompat.DecimalFromInt(1000)
+		actor.Alive = true
+		actor.Generation = 1
+		a.AddActor(actor, 1000)
+	}
+	pk := modes.NewPKState(a, 1000)
+	pk.Winner = 1
+	pk.Scores[1] = 25
+	pk.Scores[2] = 10
+	*pk.Stats[1] = [21]int32{1, 4, 5, 2, 0, 0, 9000, 350, 0, 0, 0, 0, 0, 1200}
+	*pk.Stats[3] = [21]int32{2, 1, 1, 0, 0, 0, 2500, 0, 0, 0, 0, 0, 0, 4000}
+
+	sb := pk.EncodeScoreboard(a)
+	want1561, _ := hex.DecodeString("0200650000001500010000000400000005000000020000000000000000000000282300005e0100000000000000000000000000000000000000000000b00400000000000000000000000000000000000000000000000000000000000005c90000001500020000000100000001000000000000000000000000000000c4090000000000000000000000000000000000000000000000000000a00f00000000000000000000000000000000000000000000000000000000000006")
+	if !bytes.Equal(sb.Payload, want1561) {
+		t.Fatalf("S1561 mismatch:\n got: %x\nwant: %x", sb.Payload, want1561)
+	}
+
+	kf := modes.EncodeKillFeed(1, 3, 101001, 800, 200, 2, 3, 1, 1, []int{2})
+	want1566, _ := hex.DecodeString("0100000003000000898a01002003c80002030101010002000000")
+	if !bytes.Equal(kf.Payload, want1566) {
+		t.Fatalf("S1566 mismatch:\n got: %x\nwant: %x", kf.Payload, want1566)
+	}
+
+	settle := pk.Finish(a, "match-uuid-123", true, map[uint32]modes.RankDeltaInfo{
+		101: {Old: 1000, New: 1150, Section: 4},
+		201: {Old: 1200, New: 1050, Section: 3},
+	}, 26000)
+	want1708, _ := hex.DecodeString("2a000000130000001900000009010119000a00020065000000819698001500010000000400000005000000020000000000000000000000282300005e0100000000000000000000000000000000000000000000b0040000000000000000000000000000000000000000000000000000000000000000e8037e040000000000000001000405010100000000000000000000000000c9000000b89698001500020000000100000001000000000000000000000000000000c4090000000000000000000000000000000000000000000000000000a00f0000000000000000000000000000000000000000000000000000000000000000b0041a04000000000000000001030601020000000000000000000000000000000000803f0000803f00000000006500000065000000650000000000000065000000000000000e006d617463682d757569642d313233")
+	if !bytes.Equal(settle.Payload, want1708) {
+		t.Fatalf("S1708 mismatch:\n got: %x\nwant: %x", settle.Payload, want1708)
+	}
+
+	// 2. RecordStructureHP must credit base/map_turret NPCs but NOT wave BaseRobot NPCs.
+	bmapBase := geometry.NewBattleMap(&geometry.MapData{ID: 50, Width: 1600, Height: 1200})
+	aBase, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "base-struct", SceneID: 50, Mode: "pk_robo", MapID: 50, Map: bmapBase,
+		Clock: clock.NewFake(time.UnixMilli(1000)),
+	})
+	if err != nil {
+		t.Fatalf("NewArena base: %v", err)
+	}
+	attacker := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, AcctID: 101, Camp: 1, Human: true, TankID: 10000001, TankLevel: 1,
+	})
+	attacker.Alive = true
+	attacker.Generation = 1
+	waveRobot := arena.NewTankActor(arena.TankActorConfig{
+		ID: 500, Camp: 2, IsNPC: true, Name: "Robot Siêu Cấp",
+	})
+	waveRobot.HP = pycompat.DecimalFromInt(2000)
+	turret := arena.NewTankActor(arena.TankActorConfig{
+		ID: 501, Camp: 2, IsNPC: true, Name: "map_turret",
+	})
+	turret.HP = pycompat.DecimalFromInt(4000)
+	aBase.AddActor(attacker, 1000)
+	aBase.AddActor(waveRobot, 1000)
+	aBase.AddActor(turret, 1000)
+
+	pkBase := modes.NewPKState(aBase, 1000)
+	pkBase.RecordStructureHP(aBase, waveRobot, pycompat.DecimalFromInt(2598), attacker.ID, attacker.Generation)
+	if pkBase.Stats[attacker.ID][modes.StatStructureDamage] != 0 {
+		t.Fatalf("wave robot damage must not count as structure damage, got %d", pkBase.Stats[attacker.ID][modes.StatStructureDamage])
+	}
+	pkBase.RecordStructureHP(aBase, turret, pycompat.DecimalFromInt(4500), attacker.ID, attacker.Generation)
+	if pkBase.Stats[attacker.ID][modes.StatStructureDamage] != 500 {
+		t.Fatalf("turret damage = %d, want 500", pkBase.Stats[attacker.ID][modes.StatStructureDamage])
 	}
 }

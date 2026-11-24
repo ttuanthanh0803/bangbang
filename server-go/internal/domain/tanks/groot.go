@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"slices"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -14,12 +15,15 @@ import (
 var grootSlots = map[int]int{0: 416100, 1: 416201, 2: 416301, 10: 416401}
 
 type grootLoan struct {
-	base       [4]*apd.Decimal
-	values     [4]*apd.Decimal
-	stacks     int
-	end        arena.Deadline
-	armorBuff  int
-	attackBuff int
+	sourceGen        int
+	base             [4]*apd.Decimal
+	values           [4]*apd.Decimal
+	stacks           int
+	end              arena.Deadline
+	armorBuff        int
+	attackBuff       int
+	targetArmorBuff  int
+	targetAttackBuff int
 }
 
 type grootDrain struct {
@@ -53,6 +57,7 @@ type grootField struct {
 // GrootBehavior implements tank 10000002 (Groot).
 type GrootBehavior struct {
 	arena.BaseBehavior
+	self           *arena.TankActor
 	decCtx         *pycompat.DecimalContext
 	passiveReadyAt arena.Deadline
 	drain          *grootDrain
@@ -68,9 +73,31 @@ func NewGrootBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *GrootBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	t.decCtx = a.DecCtx
-	a.RegisterDeadline(&t.passiveReadyAt)
+func (t *GrootBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *GrootBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := grootSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *GrootBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range grootSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 func (t *GrootBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -78,6 +105,10 @@ func (t *GrootBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) 
 }
 
 func (t *GrootBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.self = self
+	t.decCtx = a.DecCtx
+	a.RegisterDeadline(&t.passiveReadyAt)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 416101)
 }
 
@@ -97,10 +128,43 @@ func (t *GrootBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decimal 
 		return pycompat.DecimalFromInt(0)
 	}
 	total := pycompat.DecimalFromInt(0)
-	for _, l := range t.loans {
-		if l.end.AtMS > nowMS && l.values[idx] != nil {
-			total = decAdd(t.decCtx, total, l.values[idx])
+	keys := make([]arena.ActorGenKey, 0, len(t.loans))
+	for k := range t.loans {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b arena.ActorGenKey) int {
+		if a.ID != b.ID {
+			if a.ID < b.ID {
+				return -1
+			}
+			return 1
 		}
+		if a.Generation < b.Generation {
+			return -1
+		}
+		if a.Generation > b.Generation {
+			return 1
+		}
+		return 0
+	})
+	for _, k := range keys {
+		l := t.loans[k]
+		if l.end.AtMS <= nowMS || l.values[idx] == nil {
+			continue
+		}
+		if t.self != nil {
+			if l.sourceGen != t.self.Generation {
+				continue
+			}
+			reqBuff := l.attackBuff
+			if idx == 2 || idx == 3 {
+				reqBuff = l.armorBuff
+			}
+			if !t.self.HasBuff(reqBuff, nowMS) {
+				continue
+			}
+		}
+		total = decAdd(t.decCtx, total, l.values[idx])
 	}
 	return total
 }
@@ -122,6 +186,16 @@ func (t *GrootBehavior) TargetStatLoanDelta(target *arena.TankActor, statKey str
 	}
 	l := t.loans[arena.ActorGenKey{ID: target.ID, Generation: target.Generation}]
 	if l == nil || l.end.AtMS <= nowMS || l.values[idx] == nil {
+		return nil
+	}
+	if t.self != nil && l.sourceGen != t.self.Generation {
+		return nil
+	}
+	reqBuff := l.targetAttackBuff
+	if idx == 2 || idx == 3 {
+		reqBuff = l.targetArmorBuff
+	}
+	if !target.HasBuff(reqBuff, nowMS) {
 		return nil
 	}
 	neg := new(apd.Decimal)
@@ -160,10 +234,16 @@ func (t *GrootBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 	}
 	if t.drain != nil {
 		t.drain = nil
-		startSlotCooldown(a, self, 416401, 10, 8000, nowMS)
+		self.SetCooldown(10, 416401, nowMS+self.SkillCooldown(a, 8000, 10))
+		t.emitCD(a, self, 10)
 	}
-	for _, f := range t.fields {
-		a.RemoveObject(f.id, false)
+	ids := make([]uint32, 0, len(t.fields))
+	for id := range t.fields {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		a.RemoveObject(id, false)
 	}
 	t.fields = make(map[uint32]*grootField)
 }
@@ -171,7 +251,7 @@ func (t *GrootBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 func (t *GrootBehavior) borrow(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
 	old := t.loans[key]
-	continuing := old != nil && old.end.AtMS > nowMS && self.HasBuff(416413, nowMS)
+	continuing := old != nil && old.end.AtMS > nowMS && old.sourceGen == self.Generation && self.HasBuff(416413, nowMS)
 	var base [4]*apd.Decimal
 	stacks := 1
 	if continuing {
@@ -194,11 +274,14 @@ func (t *GrootBehavior) borrow(a *arena.Arena, self, target *arena.TankActor, no
 	applyBuffIDs(a, self, self, nowMS, 416412, 416413)
 	applyBuffIDs(a, self, target, nowMS, 416415, 416416)
 	loan := &grootLoan{
-		base:       base,
-		values:     vals,
-		stacks:     stacks,
-		armorBuff:  416412,
-		attackBuff: 416413,
+		sourceGen:        self.Generation,
+		base:             base,
+		values:           vals,
+		stacks:           stacks,
+		armorBuff:        416412,
+		attackBuff:       416413,
+		targetArmorBuff:  416415,
+		targetAttackBuff: 416416,
 	}
 	loan.end.Set(nowMS + 2000)
 	a.RegisterDeadline(&loan.end)
@@ -215,9 +298,7 @@ func (t *GrootBehavior) fieldTick(a *arena.Arena, self *arena.TankActor, field *
 		if tgt.Camp == self.Camp {
 			applyBuffIDs(a, self, tgt, nowMS, 416321, 416322, 416325)
 		} else {
-			if sd, okS := tgt.Behavior.(interface{ StripDefenses(*arena.Arena, *arena.TankActor, int64) }); okS {
-				sd.StripDefenses(a, tgt, nowMS)
-			}
+			tgt.StripDefenses(a, nowMS)
 			applyBuffIDs(a, self, tgt, nowMS, 416323, 416324)
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			mark := field.marks[key]
@@ -282,9 +363,14 @@ func (t *GrootBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
-	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, true)
 	for _, tgt := range a.ActorsInOrder() {
-		if tgt.Alive && tgt.Camp != self.Camp && a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if tgt.Alive && tgt.Camp != self.Camp && self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
 			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok && (!hasWall || f < wallFrac) {
 				a.UnregisterProjectile(proj.ID)
 				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
@@ -310,9 +396,11 @@ func (t *GrootBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	}
 	a.UnregisterProjectile(proj.ID)
 	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
-	for _, tgt := range areaEnemyTargets(a, self, pos, 168, nowMS) {
-		dealSchoolDamage(a, self, tgt, proj.Raw, combatmath.SchoolEnergy, 416201, nowMS)
-		applyBuffIDs(a, self, tgt, nowMS, 416202, 416203)
+	for _, tgt := range a.ActorsInOrder() {
+		if tgt.Alive && tgt.Camp != self.Camp && geometry.Dist(pos, tgt.PositionAt(nowMS)) <= 168 {
+			dealSchoolDamage(a, self, tgt, proj.Raw, combatmath.SchoolEnergy, 416201, nowMS)
+			applyBuffIDs(a, self, tgt, nowMS, 416202, 416203)
+		}
 	}
 	id := a.AddObject(416204, self.Camp, self.ID, intPoint(pos))
 	a.Queue(nowMS+800, func(ar *arena.Arena, dueMS int64) {
@@ -344,11 +432,11 @@ func (t *GrootBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	case 0:
 		cdMS = self.FireIntervalMS(a, nowMS)
 	case 1:
-		cdMS = skillCooldown(a, 6000)
+		cdMS = self.SkillCooldown(a, 6000, 1)
 	case 2:
-		cdMS = skillCooldown(a, 30000)
+		cdMS = self.SkillCooldown(a, 30000, 2)
 	case 10:
-		cdMS = 5000
+		cdMS = self.SkillCooldown(a, 5000, 10)
 	}
 	self.SetCooldown(slot, skillID, nowMS+cdMS)
 	ownerID := self.ID
@@ -422,9 +510,7 @@ func (t *GrootBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 					applyBuffIDs(ar, cur, tgt, dueMS, 416313)
 				} else {
 					dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, fld.power, "2.47"), combatmath.SchoolEnergy, 416301, dueMS)
-					if sd, okS := tgt.Behavior.(interface{ StripDefenses(*arena.Arena, *arena.TankActor, int64) }); okS {
-						sd.StripDefenses(ar, tgt, dueMS)
-					}
+					tgt.StripDefenses(ar, dueMS)
 					applyBuffIDs(ar, cur, tgt, dueMS, 416315)
 				}
 			}
@@ -446,23 +532,28 @@ func (t *GrootBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				}
 				pos := cur.PositionAt(dueMS)
 				emitSkillScene(ar, cur, 416411, pos, pos, cur.ID)
-				for _, tgt := range areaEnemyTargets(ar, cur, pos, 192, dueMS) {
-					out := dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, drain.power, "0.42"), combatmath.SchoolEnergy, 416401, dueMS)
-					if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
-						t.borrow(ar, cur, tgt, dueMS)
-						_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, drain.power, "0.26"), cur, dueMS)
+				for _, tgt := range ar.ActorsInOrder() {
+					if tgt.Alive && tgt.Camp != cur.Camp && geometry.Dist(pos, tgt.PositionAt(dueMS)) <= 192 {
+						out := dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, drain.power, "0.42"), combatmath.SchoolEnergy, 416401, dueMS)
+						if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
+							t.borrow(ar, cur, tgt, dueMS)
+							_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, drain.power, "0.26"), cur, dueMS)
+						}
 					}
 				}
 				if dueMS == drain.end.AtMS {
 					t.drain = nil
 					removeBuffIDs(ar, cur, dueMS, 416403)
 					applyBuffIDs(ar, cur, cur, dueMS, 416421)
-					startSlotCooldown(ar, cur, 416401, 10, 8000, dueMS)
+					cur.SetCooldown(10, 416401, dueMS+cur.SkillCooldown(ar, 8000, 10))
+					t.emitCD(ar, cur, 10)
 				}
 			})
 		}
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 

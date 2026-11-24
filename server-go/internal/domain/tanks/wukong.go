@@ -23,8 +23,9 @@ type wukongCast struct {
 // WukongBehavior implements tank 10000036 (Wukong).
 type WukongBehavior struct {
 	arena.BaseBehavior
-	ready  *wukongCast
-	vanish *wukongCast
+	borrowed bool
+	ready    *wukongCast
+	vanish   *wukongCast
 }
 
 // NewWukongBehavior constructs a Wukong tank behavior.
@@ -32,20 +33,48 @@ func NewWukongBehavior() arena.TankBehavior {
 	return &WukongBehavior{}
 }
 
+func (t *WukongBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *WukongBehavior) IsReady() bool { return t.ready != nil }
+
+// SetBorrowedMode suppresses Wukong's passive empower when piloted by Kakashi's borrowed E.
+func (t *WukongBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot,
+// overriding slot 0 with 310121 while empower buff 310111 is active.
+func (t *WukongBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := wukongSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && !t.borrowed && self.HasBuff(310111, nowMS) {
+		skill = 310121
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *WukongBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	skill := wukongSlots[slot]
-	if slot == 0 && self.HasBuff(310111, nowMS) {
+	if slot == 0 && !t.borrowed && self.HasBuff(310111, nowMS) {
 		skill = 310121
 	}
 	emitCooldownSlot(a, self, skill, slot, -1, self.CooldownEnd(slot), 0, changed)
 }
 
 func (t *WukongBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.ready = nil
+	t.vanish = nil
 	applyBuffIDs(a, self, self, nowMS, 310101)
 	t.emitCD(a, self, 0, true, nowMS)
 }
 
 func (t *WukongBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	applyBuffIDs(a, self, self, nowMS, 310111, 310112)
 	t.emitCD(a, self, 0, true, nowMS)
 }
@@ -53,7 +82,9 @@ func (t *WukongBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS in
 func (t *WukongBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	if buff != nil && buff.TemplateID == 310111 {
 		removeBuffIDs(a, self, nowMS, 310112)
-		t.emitCD(a, self, 0, true, nowMS)
+		if !t.borrowed {
+			t.emitCD(a, self, 0, true, nowMS)
+		}
 	}
 }
 
@@ -81,7 +112,10 @@ func (t *WukongBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec 
 		return false
 	}
 	src, ok := a.Actor(spec.SourceID)
-	return ok && src.Camp != self.Camp
+	if ok {
+		return src.Camp != self.Camp
+	}
+	return spec.Harmful
 }
 
 func (t *WukongBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow bool, nowMS int64) bool {
@@ -89,14 +123,24 @@ func (t *WukongBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow bo
 }
 
 func (t *WukongBehavior) OnSkillDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
-	if !self.Alive || !hit.Applied || hit.Result.PotentialDamage.Sign() <= 0 || !self.HasBuff(310204, nowMS) {
+	if !self.Alive || !hit.Applied || hit.Result.PotentialDamage == nil || hit.Result.PotentialDamage.Sign() <= 0 || !self.HasBuff(310204, nowMS) {
 		return
 	}
 	removeBuffIDs(a, self, nowMS, 310204)
 	for _, slot := range []int{1, 10} {
 		rem := max64(0, self.CooldownEnd(slot)-nowMS)
-		self.SetCooldown(slot, wukongSlots[slot], nowMS+pycompat.Round(float64(rem)*0.75))
-		t.emitCD(a, self, slot, false, nowMS)
+		skillID := wukongSlots[slot]
+		if t.borrowed {
+			if cs, ok := self.Cooldowns.Get(slot); ok && cs.SkillID != 0 {
+				skillID = cs.SkillID
+			}
+		}
+		self.SetCooldown(slot, skillID, nowMS+pycompat.Round(float64(rem)*0.75))
+		if t.borrowed {
+			a.EmitPacket(self.CooldownPacket(a, slot, nowMS))
+		} else {
+			t.emitCD(a, self, slot, false, nowMS)
+		}
 	}
 	self.AddBuffShield(a, 310223, decMulStr(a.DecCtx, self.MaxHP, "0.25"), self, 0, false, nowMS)
 }
@@ -132,7 +176,8 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if (slot == 0 || slot == 1 || slot == 2) && (start == dest || !a.Map.Inside(dest)) {
 		return false
 	}
-	if self.HasBuff(310211, nowMS) && self.Motion != nil {
+	cancelledE := self.HasBuff(310211, nowMS) && self.Motion != nil
+	if cancelledE {
 		start = ptFromInt(self.MoveDestination(a, self.Motion.Start, self.PositionAt(nowMS), nowMS))
 		self.Position = intPoint(start)
 		self.Motion = nil
@@ -141,9 +186,15 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 20000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
-	t.emitCD(a, self, slot, false, nowMS)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if !t.borrowed && a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	if slot == 0 && !self.HasBuff(310111, nowMS) {
+		if cancelledE {
+			stopPt := intPoint(start)
+			a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(stopPt.X), int16(stopPt.Y)))
+		}
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 310100,
 			School:        combatmath.SchoolPhysical,
@@ -162,26 +213,35 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			delay = 10
 			removeBuffIDs(a, self, nowMS, 310111)
 		}
+		hadForced := self.Motion != nil && (self.Motion.Kind != 0 || (self.ForcedUntil.Active && self.ForcedUntil.AtMS > nowMS)) && self.Motion.End.AtMS > nowMS
 		body := self.PrepareDisplacement(a, nowMS, false, false)
+		if !hadForced || self.Motion != nil {
+			body = intPoint(start)
+		}
 		self.Position = body
 		self.Motion = nil
 		cast := &wukongCast{slot: slot, skill: skill, dest: dest, power: power, generation: self.Generation}
 		t.ready = cast
 		a.Queue(nowMS+delay, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
-			if !ok || t.ready != cast || !cur.Alive {
+			if !ok || t.ready != cast || !cur.Alive || cur.Generation != cast.generation || ar.Finished() {
 				return
 			}
 			t.ready = nil
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, cast.skill, curStart, cast.dest, 0)
-			var targets []*arena.TankActor
-			if cast.slot == 0 {
-				targets = coneEnemyTargets(ar, cur, curStart, cast.dest, 192, 180, dueMS)
-			} else {
-				targets = areaEnemyTargets(ar, cur, curStart, 216, dueMS)
-			}
-			for _, tgt := range targets {
+			candidates := areaEnemyTargets(ar, cur, curStart, -1, dueMS)
+			for _, tgt := range candidates {
+				tgtPos := tgt.PositionAt(dueMS)
+				var inside bool
+				if cast.slot == 0 {
+					inside = inCone(tgtPos, curStart, cast.dest, 192, 180)
+				} else {
+					inside = geometry.Dist(curStart, tgtPos) <= 216
+				}
+				if !inside {
+					continue
+				}
 				mult := "1.77"
 				var ls *apd.Decimal
 				if cast.slot == 0 {
@@ -194,6 +254,9 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 					Basic:     cast.slot == 0,
 					Lifesteal: ls,
 				}, dueMS)
+				if ar.Finished() {
+					break
+				}
 				if cast.slot == 0 {
 					applyBuffIDs(ar, cur, tgt, dueMS, 310122, 310123)
 				} else {
@@ -206,17 +269,33 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			cur.SyncSpeed(ar, dueMS)
 		})
 		emitSkillReadyScene(a, self, skill, start, dest, 0)
+		prevSpeed := self.LastSpeed
 		self.SyncSpeed(a, nowMS)
+		if prevSpeed == 0 {
+			a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(body.X), int16(body.Y)))
+		}
 		return true
 	}
 	if slot == 1 {
 		intended := aimedPoint(start, dest, 384, true)
+		hadForced := self.Motion != nil && (self.Motion.Kind != 0 || (self.ForcedUntil.Active && self.ForcedUntil.AtMS > nowMS)) && self.Motion.End.AtMS > nowMS
 		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
-		dur := self.SetMotion(a, body, intended, 960, 0, 3, nowMS)
+		if !hadForced || self.Motion != nil {
+			body = start
+		}
+		dur := self.SetMotion(a, body, intended, 960, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		if self.Motion != nil {
+			moveDest := intPoint(self.Motion.Dest)
 			emitSkillScene(a, self, 310201, start, self.Motion.Dest, 0)
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 960, 3)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(moveDest.X),
+				Y:         int16(moveDest.Y),
+				Speed:     960,
+				Direction: 8,
+				Kind:      3,
+			})
 		}
 		applyBuffIDs(a, self, self, nowMS, 310202, 310203, 310204)
 		applyBuffDur(a, self, self, 310211, dur, nowMS)
@@ -224,9 +303,11 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		return true
 	}
 	blinkDest := ptFromInt(self.BlinkDestination(a, start, aimedPoint(start, dest, 264, false), nowMS))
-	self.Position = intPoint(blinkDest)
+	blinkDestInt := intPoint(blinkDest)
+	self.Position = blinkDestInt
 	self.Motion = nil
 	cast := &wukongCast{slot: 2, dest: blinkDest, power: power, generation: self.Generation}
+	prevSpeed := self.LastSpeed
 	t.vanish = cast
 	for _, spec := range []struct {
 		tmpl int
@@ -246,13 +327,20 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	a.Queue(nowMS+700, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.vanish != cast || !cur.Alive {
+		if !ok || t.vanish != cast || !cur.Alive || cur.Generation != cast.generation || ar.Finished() {
 			return
 		}
 		t.vanish = nil
 		removeBuffIDs(ar, cur, dueMS, 310302)
-		for _, tgt := range areaEnemyTargets(ar, cur, cast.dest, 192, dueMS) {
+		candidates := areaEnemyTargets(ar, cur, cast.dest, -1, dueMS)
+		for _, tgt := range candidates {
+			if geometry.Dist(cast.dest, tgt.PositionAt(dueMS)) > 192 {
+				continue
+			}
 			dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "4.87"), combatmath.SchoolPhysical, 310301, dueMS)
+			if ar.Finished() {
+				break
+			}
 			applyBuffIDs(ar, cur, tgt, dueMS, 310312)
 		}
 		t.empower(ar, cur, dueMS)
@@ -260,5 +348,8 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	})
 	applyBuffIDs(a, self, self, nowMS, 310302)
 	self.SyncSpeed(a, nowMS)
+	if prevSpeed == 0 {
+		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(blinkDestInt.X), int16(blinkDestInt.Y)))
+	}
 	return true
 }

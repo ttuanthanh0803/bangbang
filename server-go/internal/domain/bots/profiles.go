@@ -185,12 +185,53 @@ func BasicRange(actor *arena.TankActor, nowMS int64) float64 {
 		if actor.HasBuff(317402, nowMS) {
 			return base * 1.25
 		}
-	case 10000052: // Pumpkin
-		return base
-	case 10000055: // Kakashi
-		if actor.HasBuff(331401, nowMS) {
-			return 520
+	case 10000036:
+		if actor.HasBuff(310111, nowMS) {
+			return 192
 		}
+	case 10000075:
+		if actor.HasBuff(349111, nowMS) {
+			return 480
+		}
+	case 10000096:
+		return 408
+	case 10000064:
+		if actor.HasBuff(339111, nowMS) {
+			return 408
+		}
+	case 10000101: // Sniper
+		if actor.HasBuff(376142, nowMS) {
+			return 960
+		}
+	case 10000055: // Kakashi
+		if host, ok := actor.Behavior.(arena.BorrowedKitHost); ok {
+			if _, borrowed := host.BorrowedKitTankID(nowMS); borrowed {
+				return 600
+			}
+		}
+		if actor.HasBuff(330111, nowMS) {
+			return 420
+		}
+	case 10000033: // Pea Shooter gatling
+		if actor.HasBuff(307301, nowMS) {
+			return 720
+		}
+	case 10000038: // Ghost Rider soul
+		if actor.HasBuff(312161, nowMS) {
+			return 168
+		}
+	case 10000062: // Optimus Prime melee form
+		if actor.HasBuff(8190311, nowMS) {
+			return 216
+		}
+	case 10000095: // Kurumi dash-empowered basic
+		if actor.HasBuff(370203, nowMS) || actor.HasBuff(370207, nowMS) || actor.HasBuff(370209, nowMS) {
+			return 600
+		}
+	case 10000097: // Magneto
+		return 480
+	case 10000113: // Time Goddess
+		return 720
 	}
 	return base
 }
@@ -210,15 +251,42 @@ var fixedDesiredRange = map[int]float64{
 	10000048: 220, 10000030: 240, 10000071: 330, 10000114: 220, 10000108: 200, // AI09 (Assassin = 220)
 	10000033: 450, 10000101: 480, 10000052: 330, 10000060: 420, 10000095: 410, // AI14 (Pumpkin = 330)
 	10000054: 400, 10000057: 230, 10000091: 180, 10000115: 320, // AI17 (Noel = 400)
-	10000055: 260, // AI19 (Kakashi = 260)
-	10000084: 380, // AI18 (Zhuge)
-	10000094: 260, 10000097: 380, 10000113: 400, // AI20
+	10000055: 260,                               // AI19 (Kakashi = 260)
+	10000084: 380,                               // AI18 (Zhuge)
+	10000094: 260, 10000097: 400, 10000113: 500, // AI20 (TimeGoddess=500, Magneto=400)
 }
 
 // DesiredRange returns preferred spacing distance matching Python bot_ai.desired_range.
 func DesiredRange(a *arena.Arena, actor *arena.TankActor, nowMS int64) float64 {
 	if actor == nil {
 		return 420
+	}
+	switch actor.TankID {
+	case 10000075:
+		if actor.HasBuff(349204, nowMS) {
+			return 130
+		}
+		return 200
+	case 10000062:
+		if actor.HasBuff(8190311, nowMS) {
+			return 150
+		}
+		return 330
+	case 10000038:
+		if actor.HasBuff(312161, nowMS) {
+			return 140
+		}
+		return 180
+	case 10000057:
+		if actor.HasBuff(332221, nowMS) && ActorHPRatio(actor) > 0.45 {
+			return 100
+		}
+		return 230
+	case 10000094:
+		if actor.HasBuff(387301, nowMS) {
+			return 340
+		}
+		return 180
 	}
 	if r, ok := fixedDesiredRange[actor.TankID]; ok {
 		return r
@@ -231,10 +299,7 @@ func DesiredRange(a *arena.Arena, actor *arena.TankActor, nowMS int64) float64 {
 
 // CanRecover reports whether actor is permitted to peel toward a repair box right now.
 func CanRecover(a *arena.Arena, actor *arena.TankActor, nowMS int64) bool {
-	if actor == nil || !actor.Alive || actor.InStasis(nowMS) {
-		return false
-	}
-	return true
+	return AICanRecover(a, actor, nowMS)
 }
 
 // IsRecastSlot reports whether slot currently exposes an active multi-stage recast window.
@@ -243,12 +308,55 @@ func IsRecastSlot(a *arena.Arena, actor *arena.TankActor, slot int, nowMS int64)
 		return false
 	}
 	switch actor.TankID {
+	case 10000075: // Lu Bu E recast
+		return slot == 1 && actor.HasBuff(349204, nowMS)
+	case 10000106: // Elsa Space channel recast
+		return slot == 2 && actor.HasBuff(381303, nowMS)
 	case 10000079: // Thuy Tinh W/Q wall recast
 		return slot == 1 && actor.HasBuff(353501, nowMS)
+	case 10000112: // Chu Du R channel cancel
+		return slot == 10 && actor.HasBuff(388401, nowMS)
 	case 10000048: // Assassin R recast
 		return slot == 2 && actor.HasBuff(322302, nowMS)
-	case 10000055: // Kakashi
-		return slot == 1 && actor.HasBuff(331102, nowMS)
+	case 10000059: // Phoenix E recast
+		return slot == 1 && actor.HasBuff(334212, nowMS)
+	case 10000070: // Deadpool E mark recast
+		return slot == 1 && actor.HasBuff(344212, nowMS)
+	case 10000064: // Ichigo Bankai recast
+		return slot == 2 && actor.HasBuff(339303, nowMS)
+	case 10000093: // Sasuke Space / R recast
+		return (slot == 2 && actor.HasBuff(368304, nowMS)) || (slot == 10 && actor.HasBuff(368404, nowMS))
+	case 10000033: // Pea Shooter gatling cancel
+		return slot == 2 && actor.HasBuff(307301, nowMS)
+	case 10000087: // Erlang dog E2 recast
+		return slot == 1 && actor.HasBuff(361201, nowMS)
+	case 10000050: // Time Hunter R worm recast
+		return slot == 10 && actor.HasBuff(325502, nowMS)
+	case 10000057: // Dracula bat form recast
+		return slot == 1 && actor.HasBuff(332221, nowMS)
+	case 10000099: // Mulan recast window
+		return (slot == 10 && actor.HasBuff(374401, nowMS)) || slot == 2
+	case 10000110: // Aquaman
+		return slot == 2 && actor.HasBuff(386302, nowMS)
+	case 10000082: // Pikachu
+		return slot == 1 && actor.HasBuff(356201, nowMS)
+	case 10000102: // Thor
+		return slot == 2 && actor.HasBuff(377301, nowMS)
+	case 10000035: // Invi
+		return slot == 1 && actor.HasBuff(309201, nowMS)
+	case 10000109: // Storm
+		return slot == 1 && actor.HasBuff(384201, nowMS)
+	case 10000083: // Shadow
+		return slot == 1 && actor.HasBuff(357201, nowMS)
+	case 10000094: // Saitama
+		return slot == 1 && actor.HasBuff(369201, nowMS)
+	case 10000055: // Kakashi borrowed E recast
+		if slot == 1 {
+			if host, ok := actor.Behavior.(arena.BorrowedKitHost); ok {
+				_, borrowed := host.BorrowedKitTankID(nowMS)
+				return borrowed
+			}
+		}
 	}
 	return false
 }
@@ -310,12 +418,107 @@ func SupportChoices(
 				out = append(out, SkillChoice{Slot: 1, Point: pos, TargetID: actor.ID})
 			}
 		}
-	case 10000055: // Kakashi defensive/clone support
+	case 10000081: // Sword God R cleanses hard CC
+		if actor.Blocked(a, "attack", nowMS) {
+			out = append(out, SkillChoice{Slot: 10, Point: pos, TargetID: actor.ID})
+		}
+	case 10000112: // Chu Du channel cancel / global spell
+		if actor.HasBuff(388401, nowMS) && !actor.SkillSealed(a, 10, nowMS) {
+			closeThreat := false
+			for _, s := range seen {
+				if !s.Barrier && geometry.Dist(pos, s.Pos) <= 480 {
+					closeThreat = true
+					break
+				}
+			}
+			if recovering || !closeThreat || actor.MP < 20 {
+				out = append(out, SkillChoice{Slot: 10, Point: pos, TargetID: actor.ID})
+			}
+		}
+		combatCount := 0
+		lowEnemy := false
+		for _, s := range seen {
+			if !s.Structure && !s.Barrier {
+				combatCount++
+				if s.HP < 0.4 {
+					lowEnemy = true
+				}
+			}
+		}
+		if combatCount >= 2 || lowEnemy {
+			out = append(out, SkillChoice{Slot: 2, Point: pos, TargetID: actor.ID})
+		}
+	case 10000064: // Ichigo Bankai cleanse/shield
+		if !actor.HasBuff(339308, nowMS) {
+			nearEnemy := false
+			for _, s := range seen {
+				if !s.Barrier && geometry.Dist(pos, s.Pos) <= 600 {
+					nearEnemy = true
+					break
+				}
+			}
+			if actor.Blocked(a, "attack", nowMS) || (actor.MP < 70 && nearEnemy) {
+				out = append(out, SkillChoice{Slot: 2, Point: pos, TargetID: actor.ID})
+			}
+		}
+	case 10000115: // Daredevil Space usable in stun
+		if (actor.Blocked(a, "attack", nowMS) || recovering) && hp > 0.18 && !actor.HasBuff(391307, nowMS) {
+			for _, s := range seen {
+				if !s.Objective && !s.Robo && !s.Barrier && geometry.Dist(pos, s.Pos) <= 192 {
+					out = append(out, SkillChoice{Slot: 2, Point: pos, TargetID: actor.ID})
+					break
+				}
+			}
+		}
+	case 10000055: // Kakashi defensive/clone support + donor copy
 		if hp < 0.55 || recovering {
 			out = append(out, SkillChoice{Slot: 10, Point: pos, TargetID: actor.ID})
 		}
+		if cp, ok := aiCopyChoice(a, actor, allies, seen, nowMS); ok {
+			out = append(out, cp)
+		}
+	default:
+		if choices, ok := AISupportChoices(a, actor, allies, seen, nowMS, brain, recovering); ok {
+			return choices
+		}
 	}
 	return out
+}
+
+func blockedAttackSkillChoices(a *arena.Arena, actor *arena.TankActor, allies []*arena.TankActor, target ContactSample, nearby []ContactSample, dest geometry.Point, retreat bool, nowMS int64) []SkillChoice {
+	if actor == nil {
+		return nil
+	}
+	switch actor.TankID {
+	case 10000063, 10000066: // Thach Sanh / Edwina R usable during attack CC
+		var filtered []SkillChoice
+		for _, ch := range CombatChoices(a, actor, nil, allies, target, nearby, dest, retreat, false, nowMS) {
+			if ch.Slot == 10 {
+				filtered = append(filtered, ch)
+			}
+		}
+		return filtered
+	case 10000099: // Mulan ready release during attack CC
+		return CombatChoices(a, actor, nil, allies, target, nearby, dest, retreat, false, nowMS)
+	}
+	return nil
+}
+
+// StructureChoicesWithContext selects skill casts permitted against destructible barriers/turrets
+// using delayed observations and mode travel guards (bot_ai03/11/12/13/14/15).
+func StructureChoicesWithContext(
+	a *arena.Arena,
+	actor *arena.TankActor,
+	brain *Brain,
+	target ContactSample,
+	seen []ContactSample,
+	dest geometry.Point,
+	nowMS int64,
+) []SkillChoice {
+	if choices := AIStructureChoices(a, actor, brain, target, seen, dest, nowMS); len(choices) > 0 {
+		return choices
+	}
+	return StructureChoices(actor, target, dest)
 }
 
 // StructureChoices selects skill casts permitted against destructible barriers/turrets.
@@ -347,6 +550,9 @@ func CombatChoices(
 	blocked bool,
 	nowMS int64,
 ) []SkillChoice {
+	if choices, ok := AICombatChoices(a, actor, brain, allies, target, nearby, dest, retreat, blocked, nowMS); ok {
+		return choices
+	}
 	pos := actor.PositionAt(nowMS)
 	dist := geometry.Dist(pos, target.Pos)
 	hp := ActorHPRatio(actor)
@@ -371,6 +577,36 @@ func CombatChoices(
 			out = append(out, SkillChoice{Slot: 10, Point: dest, TargetID: target.ID})
 		}
 		if dist < 550 && !retreat && len(allies) >= 2 {
+			out = append(out, SkillChoice{Slot: 2, Point: dest, TargetID: target.ID})
+		}
+	case 10000031: // Captain
+		if len(allies) > 0 {
+			weak := allies[0]
+			weakRatio := ActorHPRatio(weak)
+			for _, ally := range allies[1:] {
+				if r := ActorHPRatio(ally); r < weakRatio || (r == weakRatio && ally.ID < weak.ID) {
+					weak = ally
+					weakRatio = r
+				}
+			}
+			if weakRatio < 0.6 {
+				out = append(out, SkillChoice{Slot: 10, Point: dest, TargetID: weak.ID})
+			}
+		}
+		if len(allies) > 1 && (hp < 0.65 || len(nearby) >= 2) {
+			out = append(out, SkillChoice{Slot: 2, Point: dest, TargetID: actor.ID})
+		}
+		if dist < 560 {
+			out = append(out, SkillChoice{Slot: 1, Point: dest, TargetID: target.ID})
+		}
+	case 10000065: // Mermaid
+		if dist < 600 {
+			out = append(out, SkillChoice{Slot: 1, Point: dest, TargetID: target.ID})
+		}
+		if dist < 620 {
+			out = append(out, SkillChoice{Slot: 10, Point: dest, TargetID: target.ID})
+		}
+		if dist < 750 && (len(nearby) >= 2 || retreat) {
 			out = append(out, SkillChoice{Slot: 2, Point: dest, TargetID: target.ID})
 		}
 	case 10000056: // QuanVu
@@ -446,6 +682,9 @@ func CombatChoices(
 			out = append(out, SkillChoice{Slot: 10, Point: dest, TargetID: target.ID})
 		}
 	default:
+		if choices, ok := AICombatChoices(a, actor, brain, allies, target, nearby, dest, retreat, blocked, nowMS); ok {
+			return choices
+		}
 		// Uniform kit-aware fallback across all 20 profiles using LAST_STAND priority + slot reach.
 		desired := DesiredRange(a, actor, nowMS)
 		reach := math.Max(desired+180, BasicRange(actor, nowMS)+80)

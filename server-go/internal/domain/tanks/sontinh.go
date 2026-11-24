@@ -26,7 +26,6 @@ type sontinhForm struct {
 	phase      string
 	savedHP    *apd.Decimal
 	generation int
-	end        arena.Deadline
 }
 
 type sontinhCurse struct {
@@ -43,6 +42,7 @@ type SonTinhBehavior struct {
 	arena.BaseBehavior
 	ready     *sontinhReady
 	form      *sontinhForm
+	formEnd   arena.Deadline
 	rageUntil arena.Deadline
 	curses    map[uint64]*sontinhCurse
 }
@@ -54,11 +54,38 @@ func NewSonTinhBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *SonTinhBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.rageUntil)
+func (t *SonTinhBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *SonTinhBehavior) IsReady() bool { return t.ready != nil }
+
+// ShiftDeadlines shifts active form and rage deadlines when Arena.ShiftAll runs on pause/resume.
+func (t *SonTinhBehavior) ShiftDeadlines(deltaMS int64) {
+	t.rageUntil.Shift(deltaMS)
+	t.formEnd.Shift(deltaMS)
+}
+
+// CooldownPacket returns the active cooldown packet for slot, overriding slot 0
+// with 326331 during active form and slot 2 with 326371 while in form.
+func (t *SonTinhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	baseSkill, ok := sontinhSlots[slot]
+	if !ok {
+		return nil
+	}
+	active := t.form != nil && t.form.phase == "active"
+	skill := baseSkill
+	if slot == 0 && active {
+		skill = 326331
+	} else if slot == 2 && t.form != nil {
+		skill = 326371
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *SonTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	active := t.form != nil && t.form.phase == "active"
 	skill := sontinhSlots[slot]
 	if slot == 0 && active {
@@ -77,6 +104,17 @@ func (t *SonTinhBehavior) emitSlots(a *arena.Arena, self *arena.TankActor) {
 }
 
 func (t *SonTinhBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.formEnd, &t.rageUntil)
+	if self.Cooldowns != nil {
+		for s, sk := range sontinhSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	applyBuffIDs(a, self, self, nowMS, 326101)
 }
 
@@ -96,9 +134,10 @@ func (t *SonTinhBehavior) endRage(a *arena.Arena, self *arena.TankActor, nowMS i
 		return
 	}
 	t.rageUntil.Clear()
-	startSlotCooldown(a, self, 326201, 1, 8000, nowMS)
+	self.SetCooldown(1, 326201, nowMS+self.SkillCooldown(a, 8000, 1))
 	removeBuffIDs(a, self, nowMS, sontinhRage...)
 	applyBuffIDs(a, self, self, nowMS, 326211)
+	t.emitCD(a, self, 1, false)
 }
 
 func (t *SonTinhBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
@@ -113,7 +152,7 @@ func (t *SonTinhBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 	skill := 326331
 	if ready.slot == 2 {
 		skill = 326301
-		self.SetCooldown(2, 326301, nowMS+skillCooldown(a, 30000))
+		self.SetCooldown(2, 326301, nowMS+self.SkillCooldown(a, 30000, 2))
 	}
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(skill)))
 	t.emitCD(a, self, ready.slot, false)
@@ -126,6 +165,7 @@ func (t *SonTinhBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, 
 func (t *SonTinhBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	form := t.form
 	t.form = nil
+	t.formEnd.Clear()
 	if form == nil {
 		return
 	}
@@ -133,7 +173,7 @@ func (t *SonTinhBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS i
 	self.Position = pos
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
-	self.SetCooldown(2, 326301, nowMS+skillCooldown(a, 30000))
+	self.SetCooldown(2, 326301, nowMS+self.SkillCooldown(a, 30000, 2))
 	a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(pos.X), int16(pos.Y)))
 	removeBuffIDs(a, self, nowMS, sontinhFormBuffs...)
 	self.CommitHP(a, form.savedHP, self, false, nowMS)
@@ -263,7 +303,13 @@ func (t *SonTinhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 		targets := []*arena.TankActor{best}
 		if proj.SkillTemplate == 326331 {
-			targets = areaEnemyTargets(a, self, best.PositionAt(nowMS), 120, nowMS)
+			targets = nil
+			bPos := best.PositionAt(nowMS)
+			for _, cand := range a.ActorsInOrder() {
+				if cand.Alive && cand.Camp != self.Camp && geometry.Dist(cand.PositionAt(nowMS), bPos) <= 120 {
+					targets = append(targets, cand)
+				}
+			}
 		}
 		for _, v := range targets {
 			t.hitTarget(a, self, v, proj, nowMS)
@@ -362,8 +408,7 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			}
 			t.ready = nil
 			form := &sontinhForm{phase: "gathering", savedHP: cur.HP, generation: cur.Generation}
-			form.end.Set(dueMS + 14600)
-			ar.RegisterDeadline(&form.end)
+			t.formEnd.Set(dueMS + 14600)
 			t.form = form
 			cur.CommitHP(ar, cur.MaxHP, cur, false, dueMS)
 			curDest := ptFromInt(cur.BlinkDestination(ar, cur.PositionAt(dueMS), ready.dest, dueMS))
@@ -378,7 +423,10 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				if !ok2 || t.form != form {
 					return
 				}
-				for _, tgt := range areaEnemyTargets(a2, c2, curDest, 168, lMS) {
+				for _, tgt := range a2.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == c2.Camp || geometry.Dist(curDest, tgt.PositionAt(lMS)) > 168 {
+						continue
+					}
 					dealSchoolDamage(a2, c2, tgt, decMulStr(a2.DecCtx, ready.power, "3.51"), combatmath.SchoolPhysical, 326301, lMS)
 					applyBuffIDs(a2, c2, tgt, lMS, 326312)
 				}
@@ -411,7 +459,7 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		self.SyncSpeed(a, nowMS)
 		return true
 	}
-	self.SetCooldown(10, 326401, nowMS+skillCooldown(a, 10000))
+	self.SetCooldown(10, 326401, nowMS+self.SkillCooldown(a, 10000, 10))
 	objID := a.AddObject(326401, self.Camp, self.ID, intPoint(dest))
 	gen := self.Generation
 	a.Queue(nowMS+1000, func(ar *arena.Arena, dueMS int64) {
@@ -420,7 +468,10 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if !ok {
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, dest, 168, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(dest, tgt.PositionAt(dueMS)) > 168 {
+				continue
+			}
 			applyBuffIDs(ar, cur, tgt, dueMS, 326402, 326403, 326404)
 			if !tgt.HasBuff(326403, dueMS) {
 				continue

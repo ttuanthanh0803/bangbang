@@ -49,7 +49,46 @@ func newPikachuBehavior(_ *gamedata.Catalog) *PikachuBehavior {
 	return &PikachuBehavior{rCount: 2}
 }
 
+func (p *PikachuBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (p *PikachuBehavior) IsReady() bool {
+	return p.ready != nil
+}
+
+func (p *PikachuBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range pikachuSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = p.rCount
+	if p.rNextCharge.Active {
+		cs.NextCharge.Set(p.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (p *PikachuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	cnt := int8(-1)
 	var nextCharge int64
 	if slot == 10 {
@@ -78,13 +117,14 @@ func (p *PikachuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 	return &pkt
 }
 
-func (p *PikachuBehavior) OnSpawn(a *arena.Arena, _ *arena.TankActor, _ int64) {
+func (p *PikachuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
 	a.RegisterDeadline(&p.rNextCharge)
+	p.syncRCharge(self)
 }
 
 func (p *PikachuBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if p.rNextCharge.Due(nowMS) {
-		cd := skillCooldown(a, 6000)
+		cd := self.SkillCooldown(a, 6000, -1)
 		for p.rCount < 2 && p.rNextCharge.Due(nowMS) {
 			p.rCount++
 			p.rNextCharge.Set(p.rNextCharge.AtMS + cd)
@@ -92,6 +132,7 @@ func (p *PikachuBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 		if p.rCount >= 2 {
 			p.rNextCharge.Clear()
 		}
+		p.syncRCharge(self)
 		p.emitCD(a, self, 10)
 	}
 }
@@ -172,7 +213,7 @@ func (p *PikachuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 	}
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -183,6 +224,7 @@ func (p *PikachuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if self.Alive && self.Generation == proj.SourceGeneration {
 			if p.rNextCharge.Active {
 				p.rNextCharge.Set(max64(nowMS, p.rNextCharge.AtMS-1000))
+				p.syncRCharge(self)
 				p.Update(a, self, nowMS)
 				p.emitCD(a, self, 10)
 			}
@@ -219,7 +261,7 @@ func (p *PikachuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 1000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -233,8 +275,9 @@ func (p *PikachuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if slot == 10 {
 			p.rCount--
 			if !p.rNextCharge.Active {
-				p.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+				p.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 			}
+			p.syncRCharge(self)
 		}
 		cast := &pikachuReady{slot: slot, dest: dest, power: power, generation: self.Generation}
 		p.ready = cast
@@ -337,7 +380,10 @@ func (p *PikachuBehavior) stepDischarge(a *arena.Arena, ownerID int, dis *pikach
 		return
 	}
 	pos := cur.PositionAt(nowMS)
-	for _, tgt := range areaEnemyTargets(a, cur, pos, 240, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 240 {
+			continue
+		}
 		_, _ = cur.Damage(a, tgt, decMulStr(a.DecCtx, dis.power, "0.75"), arena.DamageOptions{
 			School:    combatmath.SchoolEnergy,
 			Lifesteal: pycompatZeroOrStr("0.3"),

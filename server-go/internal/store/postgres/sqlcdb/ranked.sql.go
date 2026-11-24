@@ -138,6 +138,40 @@ func (q *Queries) GetRankEntry(ctx context.Context, arg GetRankEntryParams) (Ran
 	return i, err
 }
 
+const getRankEntryForUpdate = `-- name: GetRankEntryForUpdate :one
+SELECT season_id, entry_key, profile_id, owner_id, is_bot, object_id,
+       rating, played, wins, losses, draws, updated_ms, data
+FROM rank_entries
+WHERE season_id = $1 AND entry_key = $2
+FOR UPDATE
+`
+
+type GetRankEntryForUpdateParams struct {
+	SeasonID int32  `json:"season_id"`
+	EntryKey string `json:"entry_key"`
+}
+
+func (q *Queries) GetRankEntryForUpdate(ctx context.Context, arg GetRankEntryForUpdateParams) (RankEntry, error) {
+	row := q.db.QueryRow(ctx, getRankEntryForUpdate, arg.SeasonID, arg.EntryKey)
+	var i RankEntry
+	err := row.Scan(
+		&i.SeasonID,
+		&i.EntryKey,
+		&i.ProfileID,
+		&i.OwnerID,
+		&i.IsBot,
+		&i.ObjectID,
+		&i.Rating,
+		&i.Played,
+		&i.Wins,
+		&i.Losses,
+		&i.Draws,
+		&i.UpdatedMs,
+		&i.Data,
+	)
+	return i, err
+}
+
 const getRankSeason = `-- name: GetRankSeason :one
 SELECT season_id, starts_at, ends_at
 FROM rank_seasons

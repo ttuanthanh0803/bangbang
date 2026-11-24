@@ -58,6 +58,10 @@ func newThuyTinhBehavior(_ *gamedata.Catalog) *ThuyTinhBehavior {
 	}
 }
 
+func (t *ThuyTinhBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *ThuyTinhBehavior) IsReady() bool { return t.ready != nil }
+
 // SetBorrowedMode suppresses independent passive mark triggers when borrowed by Kakashi.
 func (t *ThuyTinhBehavior) SetBorrowedMode(borrowed bool) {
 	t.borrowed = borrowed
@@ -73,6 +77,22 @@ func (t *ThuyTinhBehavior) WaterWallRects(nowMS int64) []geometry.Rect {
 		rects[i] = b.rect
 	}
 	return rects
+}
+
+// CooldownPacket returns the active cooldown packet for slot, overriding slot 1
+// with 353501 (end=0) while water-wall cancel is available.
+func (t *ThuyTinhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := thuyTinhSlots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 1 && t.waterWall != nil && self.HasBuff(353501, nowMS) {
+		skill = 353501
+		end = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(end), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *ThuyTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
@@ -180,7 +200,7 @@ func (t *ThuyTinhBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (t *ThuyTinhBehavior) mark(a *arena.Arena, self, target *arena.TankActor, count int, nowMS int64) {
-	if !target.Alive || target.HasBuff(353403, nowMS) || target.CCImmune(a, true, nowMS) {
+	if !target.Alive || target.HasBuff(353403, nowMS) || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{SourceID: self.ID, EffectType: 201}, nowMS)) {
 		return
 	}
 	stage := 0
@@ -424,17 +444,17 @@ func (t *ThuyTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if !ok {
 		return false
 	}
-	if self.Blocked(a, "attack", nowMS) {
-		return true
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) {
+		return false
 	}
 	cancel := req.Slot == 1 && t.waterWall != nil && self.HasBuff(353501, nowMS)
 	if !cancel && self.CooldownEnd(req.Slot) > nowMS {
-		return true
+		return false
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
 	if !cancel && (!a.Map.Inside(dest) || ((req.Slot == 0 || req.Slot == 1) && start == dest) || (req.Slot != 0 && geometry.Dist(start, dest) > 600.0)) {
-		return true
+		return false
 	}
 	if cancel {
 		t.endIce(a, self, nowMS)
@@ -452,11 +472,11 @@ func (t *ThuyTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	case 0:
 		cdMS = self.FireIntervalMS(a, nowMS)
 	case 1:
-		cdMS = skillCooldown(a, 10000)
+		cdMS = self.SkillCooldown(a, 10000, 1)
 	case 2:
-		cdMS = skillCooldown(a, 25000)
+		cdMS = self.SkillCooldown(a, 25000, 2)
 	case 10:
-		cdMS = skillCooldown(a, 6000)
+		cdMS = self.SkillCooldown(a, 6000, 10)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 

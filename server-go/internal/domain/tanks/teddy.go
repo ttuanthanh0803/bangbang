@@ -22,6 +22,8 @@ func newTeddyBehavior(_ *gamedata.Catalog) *TeddyBehavior {
 	return &TeddyBehavior{}
 }
 
+func (t *TeddyBehavior) HandlesSlot0Cast() bool { return true }
+
 func (t *TeddyBehavior) OnSpawn(_ *arena.Arena, self *arena.TankActor, _ int64) {
 	self.Cooldowns.Delete(10)
 }
@@ -126,7 +128,7 @@ func (t *TeddyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				allies = append(allies, allyDist{dist: geometry.Dist(start, cand.PositionAt(nowMS)), id: cand.ID, act: cand})
 			}
 		}
-		sort.Slice(allies, func(i, j int) bool {
+		sort.SliceStable(allies, func(i, j int) bool {
 			if allies[i].dist != allies[j].dist {
 				return allies[i].dist < allies[j].dist
 			}
@@ -163,7 +165,6 @@ func (t *TeddyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		proj.Begin.Set(nowMS)
 		proj.Previous.Set(nowMS)
 		proj.Finish.Set(nowMS + pycompat.Round(1000.0/factor))
-		a.RegisterDeadline(&proj.Begin, &proj.Previous, &proj.Finish)
 		a.RegisterProjectile(proj)
 		ownerID := self.ID
 		a.Queue(nowMS+20, func(ar *arena.Arena, dueMS int64) {

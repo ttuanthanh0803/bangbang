@@ -57,8 +57,43 @@ func NewMulanBehavior() arena.TankBehavior {
 	return &MulanBehavior{fields: make(map[uint32]*mulanField)}
 }
 
-func (t *MulanBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.rWindow)
+func (t *MulanBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *MulanBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *MulanBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := mulanSlots[slot]
+	if !ok {
+		return nil
+	}
+	endMS := self.CooldownEnd(slot)
+	if slot == 2 && t.ready != nil {
+		sk = 374321
+		endMS = 0
+	} else if slot == 10 && t.rWindow.Active && t.rWindow.AtMS > nowMS {
+		sk = 374411
+		endMS = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, endMS)), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *MulanBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range mulanSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 func (t *MulanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -75,8 +110,10 @@ func (t *MulanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, 
 }
 
 func (t *MulanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rWindow)
 	t.ready, t.dash = nil, nil
 	t.rWindow.Clear()
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 374101, 374102)
 	t.emitCD(a, self, 2, true, nowMS)
 	t.emitCD(a, self, 10, true, nowMS)
@@ -213,11 +250,15 @@ func (t *MulanBehavior) release(a *arena.Arena, self *arena.TankActor, cast *mul
 	frac := math.Min(1.0, math.Max(0.0, float64(nowMS-cast.begin.AtMS)/3000.0))
 	length := 120.0 + 360.0*frac
 	start := self.PositionAt(nowMS)
-	power := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "2.23"), pycompat.MustDecimal(strconv.FormatFloat(1.0+frac, 'f', -1, 64)))
+	fracDec := pycompat.MustDecimal(strconv.FormatFloat(frac, 'f', -1, 64))
+	power := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "2.23"), decAdd(a.DecCtx, pycompat.MustDecimal("1"), fracDec))
 	t.clearCharge(a, self, nowMS)
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 374301))
 	emitSkillScene(a, self, 374301, start, cast.dest, 0)
-	for _, tgt := range stripEnemyTargets(a, self, start, cast.dest, length, 300, nowMS) {
+	for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+		if !geometry.InStrip(tgt.PositionAt(nowMS), start, cast.dest, length, 300) {
+			continue
+		}
 		t.hit(a, self, tgt, power, self.Generation, false, combatmath.SchoolPhysical, false, nowMS)
 		if a.Finished() {
 			return
@@ -236,7 +277,10 @@ func (t *MulanBehavior) stepDash(a *arena.Arena, ownerID int, cast *mulanCast, a
 		}
 		start := cur.PositionAt(cast.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if cast.hits[key] {
 				continue
@@ -352,7 +396,10 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	var target *arena.TankActor
 	if second {
-		for _, cand := range areaEnemyTargets(a, self, start, 600, nowMS) {
+		for _, cand := range a.ActorsInOrder() {
+			if !cand.Alive || cand.Camp == self.Camp || cand.IsUntargetable(a, nowMS) || geometry.Dist(start, cand.PositionAt(nowMS)) > 600 {
+				continue
+			}
 			if cand.HasBuff(374405, nowMS) && cand.BuffSource(374405) == self.ID && a.TeamVisible(self, cand, nowMS) {
 				if target == nil || cand.HP.Cmp(target.HP) < 0 || (cand.HP.Cmp(target.HP) == 0 && cand.ID < target.ID) {
 					target = cand
@@ -367,7 +414,7 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	power := self.CombatStat(a, "iAttack", nowMS)
 	if !second {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 20000, 10: 6000}[slot]
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -377,7 +424,9 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	ownerID := self.ID
@@ -430,7 +479,9 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			}
 			t.stepField(ar, ownerID, f, dueMS+250)
 		})
-		t.emitCD(a, self, 10, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 10, false, nowMS)
+		}
 		return true
 	}
 	spd := 720.0
@@ -501,6 +552,8 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	if self.Motion != nil {
 		emitMoveScene(a, self, intPoint(self.Motion.Dest), int16(spd), 3)
 	}
-	t.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	return true
 }

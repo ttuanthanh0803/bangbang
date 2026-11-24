@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"sort"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -73,11 +74,12 @@ func newShopError(code, msg string) *shopError {
 }
 
 type shopItemRef struct {
-	Container  int    `json:"container"`
-	UUID       string `json:"uuid"`
-	TemplateID uint32 `json:"template_id"`
-	Count      int    `json:"count"`
-	SlotNo     int    `json:"slot_no"`
+	Container    int    `json:"container"`
+	UUID         string `json:"uuid"`
+	TemplateID   uint32 `json:"template_id"`
+	Count        int    `json:"count"`
+	SlotNo       int    `json:"slot_no"`
+	ConsumeCount int    `json:"consume_count,omitempty"`
 }
 
 type shopProof struct {
@@ -88,12 +90,12 @@ type shopProof struct {
 }
 
 type shopRequest struct {
-	V           int          `json:"v"`
-	RequestID   string       `json:"request_id"`
-	OperationID string       `json:"operation_id"`
-	Action      string       `json:"action"`
-	Intent      any          `json:"intent,omitempty"`
-	Proof       *shopProof   `json:"proof,omitempty"`
+	V           int        `json:"v"`
+	RequestID   string     `json:"request_id"`
+	OperationID string     `json:"operation_id"`
+	Action      string     `json:"action"`
+	Intent      any        `json:"intent,omitempty"`
+	Proof       *shopProof `json:"proof,omitempty"`
 	BuyGoodsID  int
 	BuyPayment  string
 	BuyQty      int
@@ -113,16 +115,22 @@ func decodeShopV1Request(body []byte) (*shopRequest, error) {
 	if err != nil {
 		return nil, newShopError("request_invalid", err.Error())
 	}
-	var env map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &env); err != nil {
+	env, err := parseStrictJSONObject(raw)
+	if err != nil {
 		return nil, newShopError("request_invalid", "JSON shop không hợp lệ.")
 	}
-	var base shopRequest
-	if err := json.Unmarshal(raw, &base); err != nil {
-		return nil, newShopError("request_invalid", "Cấu trúc gói shop không hợp lệ.")
-	}
-	if base.V != shopV1Version || !reShopIdent.MatchString(base.RequestID) || !reShopIdent.MatchString(base.OperationID) {
+	vInt, okV := asStrictIntRange(env["v"], shopV1Version, shopV1Version)
+	reqID, okR := env["request_id"].(string)
+	opID, okO := env["operation_id"].(string)
+	action, okA := env["action"].(string)
+	if !okV || !okR || !okO || !okA || !reShopIdent.MatchString(reqID) || !reShopIdent.MatchString(opID) {
 		return nil, newShopError("request_invalid", "Phiên bản hoặc mã yêu cầu shop không hợp lệ.")
+	}
+	base := shopRequest{
+		V:           int(vInt),
+		RequestID:   reqID,
+		OperationID: opID,
+		Action:      action,
 	}
 	switch base.Action {
 	case "status":
@@ -134,19 +142,33 @@ func decodeShopV1Request(body []byte) (*shopRequest, error) {
 		if base.Action == "apply" {
 			expectedFields = 6
 		}
-		if len(env) != expectedFields {
+		intentVal, hasIntent := env["intent"]
+		if !hasIntent || len(env) != expectedFields {
 			return nil, newShopError("request_invalid", "Gói shop chứa trường ngoài hợp đồng.")
 		}
-		if err := validateCanonicalIntent(env["intent"], &base); err != nil {
+		if err := validateCanonicalIntentValue(intentVal, &base); err != nil {
 			return nil, err
 		}
 		if base.Action == "apply" {
-			if base.Proof == nil ||
-				!reShopGen.MatchString(base.Proof.Generation) ||
-				base.Proof.Expires < 1 ||
-				!reShopHash.MatchString(base.Proof.Revision) ||
-				!reShopHash.MatchString(base.Proof.Token) {
+			proofObj, okP := env["proof"].(map[string]any)
+			if !okP || len(proofObj) != 4 {
 				return nil, newShopError("request_invalid", "Xác nhận mua/mở hộp không hợp lệ.")
+			}
+			gen, okG := proofObj["generation"].(string)
+			rev, okRev := proofObj["revision"].(string)
+			tok, okTok := proofObj["token"].(string)
+			exp, okExp := asStrictIntRange(proofObj["expires"], 1, math.MaxInt64)
+			if !okG || !okRev || !okTok || !okExp ||
+				!reShopGen.MatchString(gen) ||
+				!reShopHash.MatchString(rev) ||
+				!reShopHash.MatchString(tok) {
+				return nil, newShopError("request_invalid", "Xác nhận mua/mở hộp không hợp lệ.")
+			}
+			base.Proof = &shopProof{
+				Generation: gen,
+				Revision:   rev,
+				Expires:    exp,
+				Token:      tok,
 			}
 		}
 	default:
@@ -155,12 +177,9 @@ func decodeShopV1Request(body []byte) (*shopRequest, error) {
 	return &base, nil
 }
 
-func validateCanonicalIntent(raw json.RawMessage, req *shopRequest) error {
-	if len(raw) == 0 {
-		return newShopError("intent_invalid", "Thiếu intent shop.")
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+func validateCanonicalIntentValue(raw any, req *shopRequest) error {
+	m, ok := raw.(map[string]any)
+	if !ok {
 		return newShopError("intent_invalid", "Thao tác shop không hợp lệ.")
 	}
 	kind, _ := m["kind"].(string)
@@ -169,18 +188,16 @@ func validateCanonicalIntent(raw json.RawMessage, req *shopRequest) error {
 		if len(m) != 4 {
 			return newShopError("intent_invalid", "Thao tác mua chứa trường ngoài hợp đồng.")
 		}
-		goodsF, okG := m["goods_id"].(float64)
+		goodsI, okG := asStrictIntRange(m["goods_id"], 1, math.MaxUint32)
 		pay, okP := m["payment"].(string)
-		qtyF, okQ := m["quantity"].(float64)
-		if !okG || goodsF < 1 || goodsF > math.MaxUint32 || goodsF != math.Trunc(goodsF) ||
-			!okP || (pay != "primary" && pay != "alternate") ||
-			!okQ || qtyF < 1 || qtyF > shopV1MaxQty || qtyF != math.Trunc(qtyF) {
+		qtyI, okQ := asStrictIntRange(m["quantity"], 1, shopV1MaxQty)
+		if !okG || !okP || (pay != "primary" && pay != "alternate") || !okQ {
 			return newShopError("intent_invalid", "Mã hàng, cách trả hoặc số lượng mua không hợp lệ.")
 		}
 		req.IntentKind = "buy"
-		req.BuyGoodsID = int(goodsF)
+		req.BuyGoodsID = int(goodsI)
 		req.BuyPayment = pay
-		req.BuyQty = int(qtyF)
+		req.BuyQty = int(qtyI)
 		req.Intent = map[string]any{
 			"kind":     "buy",
 			"goods_id": req.BuyGoodsID,
@@ -192,21 +209,19 @@ func validateCanonicalIntent(raw json.RawMessage, req *shopRequest) error {
 		if len(m) != 2 {
 			return newShopError("intent_invalid", "Thao tác mở hộp chứa trường ngoài hợp đồng.")
 		}
-		itemRaw, err := json.Marshal(m["item"])
+		econRef, err := decodeEconomyItemRef(m["item"], false)
 		if err != nil {
-			return newShopError("target_invalid", "Mục tiêu mở hộp không hợp lệ.")
+			return newShopError("target_invalid", err.Error())
 		}
-		var itemObj map[string]any
-		if err := json.Unmarshal(itemRaw, &itemObj); err != nil || len(itemObj) != 5 {
-			return newShopError("target_invalid", "UUID, ô, loại hoặc số lượng vật phẩm không hợp lệ.")
-		}
-		var ref shopItemRef
-		if err := json.Unmarshal(itemRaw, &ref); err != nil ||
-			ref.UUID == "" || len(ref.UUID) > 128 || ref.TemplateID == 0 || ref.Count < 1 || ref.SlotNo < 0 {
-			return newShopError("target_invalid", "UUID, ô, loại hoặc số lượng vật phẩm không hợp lệ.")
-		}
-		if ref.Container != 2 {
+		if econRef.Container != 2 {
 			return newShopError("container_blocked", "Chỉ mở hộp được hỗ trợ trong ngăn Vật phẩm.")
+		}
+		ref := shopItemRef{
+			Container:  econRef.Container,
+			UUID:       econRef.UUID,
+			TemplateID: econRef.TemplateID,
+			Count:      econRef.Count,
+			SlotNo:     econRef.SlotNo,
 		}
 		req.IntentKind = "open_box"
 		req.OpenItem = &ref
@@ -265,14 +280,18 @@ func HandleShopV1(
 		sess = NewShopSession()
 	}
 
+	if profileID <= 0 {
+		return shopErrorReply(0, "", "", "", newShopError("profile_mismatch", "Phiên shop không khớp nhân vật đã đăng nhập."), true)
+	}
+
 	req, err := decodeShopV1Request(body)
 	if err != nil {
-		return shopErrorReply("", "", "", err, true)
+		return shopErrorReply(profileID, "", "", "", err, true)
 	}
 
 	shopCat, err := LoadNormalShopCatalog(gd)
 	if err != nil {
-		return shopErrorReply(req.RequestID, req.OperationID, req.Action, newShopError("catalog_invalid", err.Error()), true)
+		return shopErrorReply(profileID, req.RequestID, req.OperationID, req.Action, newShopError("catalog_invalid", err.Error()), true)
 	}
 
 	var result ShopV1Result
@@ -365,7 +384,7 @@ func HandleShopV1(
 			return err
 		}
 
-		quote, branches, err := planShopAction(req, shopCat, profile, items, garage)
+		quote, branches, err := planShopAction(req, shopCat, gd, profile, items, garage)
 		if err != nil {
 			return err
 		}
@@ -431,7 +450,7 @@ func HandleShopV1(
 			"committed_at": nowSec,
 			"quote":        quote,
 			"outcome":      chosen.outcome,
-			"rewards":      shopCat.describeGrants(chosen.grants),
+			"rewards":      shopCat.describeGrantsWithGD(chosen.grants, gd),
 		}
 		recBytes, err := json.Marshal(receipt)
 		if err != nil {
@@ -466,7 +485,8 @@ func HandleShopV1(
 	})
 	if txErr != nil {
 		reqID, opID, act := req.RequestID, req.OperationID, req.Action
-		return shopErrorReply(reqID, opID, act, txErr, knownAbsent)
+		var se *shopError
+		return shopErrorReply(profileID, reqID, opID, act, txErr, knownAbsent && errors.As(txErr, &se))
 	}
 	return result
 }
@@ -474,6 +494,7 @@ func HandleShopV1(
 func planShopAction(
 	req *shopRequest,
 	cat *NormalShopCatalog,
+	gd *gamedata.Catalog,
 	profile sqlcdb.Profile,
 	items []sqlcdb.InventoryItem,
 	garage []sqlcdb.GarageTank,
@@ -511,7 +532,7 @@ func planShopAction(
 
 		var rewards []BoxRewardGrant
 		if box, hasBox := cat.Boxes[strconv.Itoa(offer.ItemID)]; hasBox {
-			if err := checkBoxUsableMain(box, items, garage); err != nil {
+			if err := checkBoxUsableMain(box, items, garage, cat, gd); err != nil {
 				return nil, nil, err
 			}
 			if offer.AutoUse {
@@ -519,13 +540,19 @@ func planShopAction(
 					return nil, nil, newShopError("offer_unsupported", "Hộp ngẫu nhiên dùng ngay chưa được hỗ trợ.")
 				}
 				for _, fg := range box.FixedRewards {
+					q64 := int64(fg.Quantity) * count64
+					if q64 < 1 || q64 > math.MaxInt32 {
+						return nil, nil, newShopError("quantity_invalid", "Tổng số lượng phần thưởng vượt giới hạn native; chưa mua.")
+					}
 					rewards = append(rewards, BoxRewardGrant{
 						Kind:     fg.Kind,
 						ID:       fg.ID,
-						Quantity: fg.Quantity * int(count64),
+						Quantity: int(q64),
 					})
 				}
 			}
+		} else if offer.AutoUse {
+			return nil, nil, newShopError("offer_unsupported", "Vật phẩm dùng ngay chưa có cơ chế được hỗ trợ.")
 		}
 		if len(rewards) == 0 {
 			kind := "item"
@@ -542,7 +569,16 @@ func planShopAction(
 			}
 			return nil, nil, newShopError("wallet_overflow", err.Error())
 		}
-		if err := simulateGrants(&sim, rewards, cat); err != nil {
+		if err := simulateGrants(&sim, rewards, cat, gd); err != nil {
+			var se *shopError
+			if errors.As(err, &se) {
+				if se.code == "already_owned" {
+					return nil, nil, newShopError("already_owned", "Bạn đã sở hữu vật phẩm/tank vĩnh viễn này; chưa trừ tiền.")
+				}
+				if se.code == "bag_full" {
+					return nil, nil, newShopError("bag_full", "Túi không đủ chỗ cho số lượng đã chọn; chưa trừ tiền.")
+				}
+			}
 			return nil, nil, err
 		}
 
@@ -564,7 +600,7 @@ func planShopAction(
 			"coin_type":   pay.CoinType,
 			"unit_price":  pay.Price,
 			"total_price": cost64,
-			"rewards":     cat.describeGrants(rewards),
+			"rewards":     cat.describeGrantsWithGD(rewards, gd),
 		}
 		return quote, []plannedBranch{branch}, nil
 	}
@@ -577,29 +613,67 @@ func planShopAction(
 	}
 	foundItem := findInventoryRef(items, ref)
 	if foundItem == nil {
-		return nil, nil, newShopError("target_missing", "Không tìm thấy hộp trong ngăn Vật phẩm.")
+		return nil, nil, newShopError("target_changed", "Vật phẩm đã đổi ô/số lượng hoặc không thuộc túi của bạn. Hãy chọn và xem trước lại.")
 	}
+	flags := uint32(foundItem.ExtFlag)
+	if flags&2 != 0 {
+		return nil, nil, newShopError("item_locked", "Vật phẩm/trợ thủ đang khóa bảo vệ; không bán/tách/tiêu.")
+	}
+	if flags&^uint32(17) != 0 {
+		return nil, nil, newShopError("item_protected", "Vật phẩm đang có cờ bảo vệ/trạng thái chưa hỗ trợ; chưa tiêu vật phẩm.")
+	}
+	if foundItem.LifeTime != 0 {
+		return nil, nil, newShopError("item_timed", "Chưa hỗ trợ bán/tách/tiêu vật phẩm có thời hạn.")
+	}
+
 	var branches []plannedBranch
 	if box.Mode == "fixed" {
 		branches = []plannedBranch{{outcome: "fixed", grants: box.FixedRewards, consume: ref}}
-	} else {
+	} else if box.Mode == "random" && box.MainPercent == 10 && box.MaterialPercent == 90 {
 		for _, g := range box.MainRewards {
 			branches = append(branches, plannedBranch{outcome: "main", grants: []BoxRewardGrant{g}, consume: ref})
 		}
 		for _, g := range box.MaterialRewards {
 			branches = append(branches, plannedBranch{outcome: "material", grants: []BoxRewardGrant{g}, consume: ref})
 		}
+	} else {
+		return nil, nil, newShopError("box_config", "Hộp chưa có cấu hình phần thưởng đã kiểm tra.")
 	}
 	if len(branches) == 0 {
 		return nil, nil, newShopError("box_config", "Hộp chưa có phần thưởng hợp lệ.")
 	}
+
+	// Invariant check: none of the rewards may be in the same container as the grocery box (container 2)
+	for _, br := range branches {
+		for _, g := range br.grants {
+			if g.Kind == "item" {
+				desc := resolveRewardDesc(cat, gd, g.Kind, g.ID)
+				if desc.Container == ref.Container {
+					return nil, nil, newShopError("box_config", "Hộp có phần thưởng cùng ngăn chưa được kiểm tra; chưa mở hộp.")
+				}
+			}
+		}
+	}
+
 	// All-or-nothing preflight across EVERY possible outcome before roll.
 	for _, br := range branches {
 		sim := cloneSimState(profile, items, garage)
 		if err := simulateConsumeBox(&sim, ref); err != nil {
 			return nil, nil, err
 		}
-		if err := simulateGrants(&sim, br.grants, cat); err != nil {
+		if err := simulateGrants(&sim, br.grants, cat, gd); err != nil {
+			var se *shopError
+			if errors.As(err, &se) {
+				if se.code == "already_owned" {
+					return nil, nil, newShopError("already_owned", "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Hộp được giữ nguyên; không quay lại hoặc đổi thành vật phẩm khác.")
+				}
+				if se.code == "bag_full" {
+					return nil, nil, newShopError("bag_full", "Cần đủ chỗ cho mọi phần thưởng có thể nhận. Dọn túi rồi mở lại; hộp được giữ nguyên.")
+				}
+				if se.code == "wallet_overflow" {
+					return nil, nil, newShopError("wallet_overflow", "Ví sẽ vượt giới hạn; hộp được giữ nguyên.")
+				}
+			}
 			return nil, nil, err
 		}
 	}
@@ -615,24 +689,28 @@ func planShopAction(
 	return quote, branches, nil
 }
 
-func checkBoxUsableMain(box ShopBox, items []sqlcdb.InventoryItem, garage []sqlcdb.GarageTank) error {
+func checkBoxUsableMain(box ShopBox, items []sqlcdb.InventoryItem, garage []sqlcdb.GarageTank, cat *NormalShopCatalog, gd *gamedata.Catalog) error {
 	if box.Mode != "random" {
 		return nil
 	}
 	for _, g := range box.MainRewards {
+		desc := resolveRewardDesc(cat, gd, g.Kind, g.ID)
 		switch g.Kind {
 		case "tank":
 			tid, _ := grantIDInt(g.ID)
 			for _, t := range garage {
 				if int(t.TankID) == tid && t.ContType == 0 {
-					return newShopError("already_owned", "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền.")
+					return newShopError("already_owned", "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền. Không quay lại hoặc đổi phần thưởng trùng.")
 				}
 			}
 		case "item":
+			if !desc.Unique {
+				continue
+			}
 			iid, _ := grantIDInt(g.ID)
 			for _, it := range items {
 				if int(it.TemplateID) == iid && it.Count > 0 && it.LifeTime == 0 {
-					return newShopError("already_owned", "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền.")
+					return newShopError("already_owned", "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền. Không quay lại hoặc đổi phần thưởng trùng.")
 				}
 			}
 		}
@@ -641,27 +719,42 @@ func checkBoxUsableMain(box ShopBox, items []sqlcdb.InventoryItem, garage []sqlc
 }
 
 func findInventoryRef(items []sqlcdb.InventoryItem, ref *shopItemRef) *sqlcdb.InventoryItem {
+	uuidMatches := 0
+	slotMatches := 0
+	var matched *sqlcdb.InventoryItem
 	for i := range items {
 		it := &items[i]
-		if int(it.Container) == ref.Container &&
-			it.Uuid == ref.UUID &&
-			uint32(it.TemplateID) == ref.TemplateID &&
-			int(it.Count) == ref.Count &&
-			int(it.SlotNo) == ref.SlotNo {
-			return it
+		if it.Uuid == ref.UUID {
+			uuidMatches++
+			if int(it.Container) == ref.Container &&
+				uint32(it.TemplateID) == ref.TemplateID &&
+				int(it.Count) == ref.Count &&
+				int(it.SlotNo) == ref.SlotNo {
+				matched = it
+			}
+		}
+		if int(it.Container) == ref.Container && int(it.SlotNo) == ref.SlotNo {
+			slotMatches++
 		}
 	}
-	return nil
+	if uuidMatches != 1 || slotMatches != 1 || matched == nil {
+		return nil
+	}
+	return matched
 }
 
 func simulateConsumeBox(sim *simState, ref *shopItemRef) error {
+	consumeQty := int32(1)
+	if ref.ConsumeCount > 0 {
+		consumeQty = int32(ref.ConsumeCount)
+	}
 	for i := range sim.items {
 		it := &sim.items[i]
 		if int(it.Container) == ref.Container && it.Uuid == ref.UUID {
-			if it.Count <= 0 {
+			if it.Count < consumeQty {
 				return newShopError("target_missing", "Số lượng hộp không hợp lệ.")
 			}
-			it.Count--
+			it.Count -= consumeQty
 			if it.Count == 0 {
 				sim.items = append(sim.items[:i], sim.items[i+1:]...)
 			}
@@ -680,6 +773,12 @@ func applySimulatedCurrency(sim *simState, currency string, delta int64) error {
 		ptr = &sim.profile.Silver
 	case CurrencyVoucher:
 		ptr = &sim.profile.Voucher
+	case CurrencyHonor:
+		ptr = &sim.profile.Honor
+	case CurrencyCrystal:
+		ptr = &sim.profile.Crystal
+	case CurrencyPresentPoint:
+		ptr = &sim.profile.PresentPoint
 	default:
 		return fmt.Errorf("unsupported currency %s", currency)
 	}
@@ -707,10 +806,10 @@ func capacityForContainer(container int, profile sqlcdb.Profile) int {
 	return 90
 }
 
-func simulateGrants(sim *simState, grants []BoxRewardGrant, cat *NormalShopCatalog) error {
+func simulateGrants(sim *simState, grants []BoxRewardGrant, cat *NormalShopCatalog, gd *gamedata.Catalog) error {
 	for _, g := range grants {
-		desc, ok := cat.Rewards[rewardKey(g.Kind, g.ID)]
-		if !ok {
+		desc := resolveRewardDesc(cat, gd, g.Kind, g.ID)
+		if desc.Name == "" && desc.Container <= 0 && desc.Category == "" {
 			return newShopError("catalog_mismatch", "Phần thưởng không tồn tại trong danh mục.")
 		}
 		switch g.Kind {
@@ -724,10 +823,32 @@ func simulateGrants(sim *simState, grants []BoxRewardGrant, cat *NormalShopCatal
 			}
 		case "tank":
 			tid, _ := grantIDInt(g.ID)
+			owned := false
 			for _, t := range sim.garage {
 				if int(t.TankID) == tid && t.ContType == 0 {
-					return newShopError("already_owned", "Bạn đã sở hữu tank vĩnh viễn này; giữ nguyên.")
+					owned = true
+					break
 				}
+			}
+			if owned {
+				if gd != nil {
+					if cardID, _, hasCard := gd.FindTankCardItem(tid); hasCard {
+						qty := g.Quantity
+						if qty <= 0 {
+							qty = 1
+						}
+						cardGrant := BoxRewardGrant{
+							Kind:     "item",
+							ID:       cardID,
+							Quantity: qty,
+						}
+						if err := simulateGrants(sim, []BoxRewardGrant{cardGrant}, cat, gd); err != nil {
+							return err
+						}
+						continue
+					}
+				}
+				return newShopError("already_owned", "Bạn đã sở hữu tank vĩnh viễn này; giữ nguyên.")
 			}
 			sim.garage = append(sim.garage, sqlcdb.GarageTank{TankID: int32(tid), ContType: 0})
 		case "item":
@@ -741,6 +862,9 @@ func simulateGrants(sim *simState, grants []BoxRewardGrant, cat *NormalShopCatal
 				stackMax = 1
 			}
 			if desc.Unique {
+				if g.Quantity > 1 {
+					return newShopError("already_owned", "Bạn đã sở hữu vật phẩm vĩnh viễn này; giữ nguyên.")
+				}
 				for _, it := range sim.items {
 					if int(it.TemplateID) == iid && it.Count > 0 && it.LifeTime == 0 {
 						return newShopError("already_owned", "Bạn đã sở hữu vật phẩm vĩnh viễn này; giữ nguyên.")
@@ -754,7 +878,9 @@ func simulateGrants(sim *simState, grants []BoxRewardGrant, cat *NormalShopCatal
 					continue
 				}
 				usedSlots[int(sim.items[i].SlotNo)] = true
-				if remaining > 0 && int(sim.items[i].TemplateID) == iid && int(sim.items[i].Count) < stackMax {
+				if remaining > 0 && int(sim.items[i].TemplateID) == iid && sim.items[i].LifeTime == 0 &&
+					int(sim.items[i].Level) == desc.Level && sim.items[i].UpLevel == 0 && sim.items[i].Rank == 0 &&
+					int(sim.items[i].Count) < stackMax {
 					add := min(remaining, stackMax-int(sim.items[i].Count))
 					sim.items[i].Count += int32(add)
 					remaining -= add
@@ -803,7 +929,7 @@ func selectBranch(kind string, branches []plannedBranch) (plannedBranch, error) 
 		}
 	}
 	if len(pool) == 0 {
-		pool = branches
+		return plannedBranch{}, newShopError("box_config", "Nhánh phần thưởng chưa có cấu hình hợp lệ.")
 	}
 	idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool))))
 	if err != nil {
@@ -828,6 +954,10 @@ func commitShopBranch(
 	touchedContainers := make(map[int]bool)
 	walletChanged := false
 	garageChanged := false
+	deletedSlots := make(map[int][]int16)
+	deletedUUIDs := make(map[int][]string)
+	changedItems := make(map[int][]protocol.InventoryItem)
+	var newTanks []sqlcdb.GarageTank
 
 	if branch.debit.amount > 0 {
 		if err := ApplyCurrencyDeltaTx(
@@ -841,10 +971,16 @@ func commitShopBranch(
 
 	if branch.consume != nil {
 		ref := branch.consume
+		consumeQty := int32(1)
+		if ref.ConsumeCount > 0 {
+			consumeQty = int32(ref.ConsumeCount)
+		}
 		for i := range *items {
 			it := &(*items)[i]
 			if int(it.Container) == ref.Container && it.Uuid == ref.UUID {
-				if it.Count <= 1 {
+				if it.Count <= consumeQty {
+					deletedSlots[ref.Container] = append(deletedSlots[ref.Container], it.SlotNo)
+					deletedUUIDs[ref.Container] = append(deletedUUIDs[ref.Container], it.Uuid)
 					if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
 						ProfileID: profileID,
 						Container: it.Container,
@@ -854,7 +990,7 @@ func commitShopBranch(
 					}
 					*items = append((*items)[:i], (*items)[i+1:]...)
 				} else {
-					it.Count--
+					it.Count -= consumeQty
 					if err := q.UpdateInventoryItemCountAndFlags(ctx, sqlcdb.UpdateInventoryItemCountAndFlagsParams{
 						ProfileID: profileID,
 						Container: it.Container,
@@ -864,6 +1000,7 @@ func commitShopBranch(
 					}); err != nil {
 						return nil, err
 					}
+					changedItems[ref.Container] = append(changedItems[ref.Container], dbItemToWire(*it))
 				}
 				touchedContainers[ref.Container] = true
 				break
@@ -880,7 +1017,30 @@ func commitShopBranch(
 	}
 
 	for gIdx, g := range branch.grants {
-		desc := cat.Rewards[rewardKey(g.Kind, g.ID)]
+		if g.Kind == "tank" {
+			tid, _ := grantIDInt(g.ID)
+			owned := false
+			for _, t := range *garage {
+				if int(t.TankID) == tid && t.ContType == 0 {
+					owned = true
+					break
+				}
+			}
+			if owned && gd != nil {
+				if cardID, _, hasCard := gd.FindTankCardItem(tid); hasCard {
+					qty := g.Quantity
+					if qty <= 0 {
+						qty = 1
+					}
+					g = BoxRewardGrant{
+						Kind:     "item",
+						ID:       cardID,
+						Quantity: qty,
+					}
+				}
+			}
+		}
+		desc := resolveRewardDesc(cat, gd, g.Kind, g.ID)
 		switch g.Kind {
 		case "currency":
 			col, _ := CatalogCurrencyToColumn(fmt.Sprint(g.ID))
@@ -905,7 +1065,11 @@ func commitShopBranch(
 					"nTankId": strconv.Itoa(tid),
 					"nLevel":  strconv.Itoa(int(lvl)),
 				}); err == nil {
-					if v, err := strconv.Atoi(row["nExternalId"]); err == nil {
+					extRaw := row["nExternal"]
+					if extRaw == "" {
+						extRaw = row["nExternalId"]
+					}
+					if v, err := strconv.Atoi(extRaw); err == nil {
 						extID = int32(v)
 					}
 				}
@@ -920,18 +1084,19 @@ func commitShopBranch(
 				OwnTime:    nowSec,
 			}
 			if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
-				ProfileID:       gt.ProfileID,
-				Ordinal:         gt.Ordinal,
-				Uuid:            gt.Uuid,
-				TankID:          gt.TankID,
-				Level:           gt.Level,
-				ExternalID:      gt.ExternalID,
-				OwnTime:         gt.OwnTime,
+				ProfileID:  gt.ProfileID,
+				Ordinal:    gt.Ordinal,
+				Uuid:       gt.Uuid,
+				TankID:     gt.TankID,
+				Level:      gt.Level,
+				ExternalID: gt.ExternalID,
+				OwnTime:    gt.OwnTime,
 			}); err != nil {
 				return nil, err
 			}
 			*garage = append(*garage, gt)
 			garageChanged = true
+			newTanks = append(newTanks, gt)
 		case "item":
 			iid, _ := grantIDInt(g.ID)
 			cont := desc.Container
@@ -951,7 +1116,8 @@ func commitShopBranch(
 					continue
 				}
 				usedSlots[int(it.SlotNo)] = true
-				if remaining > 0 && int(it.TemplateID) == iid && int(it.Count) < stackMax {
+				if remaining > 0 && int(it.TemplateID) == iid && it.LifeTime == 0 &&
+					int(it.Level) == desc.Level && it.UpLevel == 0 && it.Rank == 0 && int(it.Count) < stackMax {
 					add := min(remaining, stackMax-int(it.Count))
 					it.Count += int32(add)
 					remaining -= add
@@ -964,6 +1130,7 @@ func commitShopBranch(
 					}); err != nil {
 						return nil, err
 					}
+					changedItems[cont] = append(changedItems[cont], dbItemToWire(*it))
 				}
 			}
 			capLimit := capacityForContainer(cont, *profile)
@@ -983,7 +1150,9 @@ func commitShopBranch(
 					Container:  int32(cont),
 					Uuid:       itUUID,
 					TemplateID: int32(iid),
+					ExtFlag:    1,
 					Count:      int32(add),
+					Level:      int16(desc.Level),
 					CreateTime: nowSec,
 					SlotNo:     int16(slot),
 				}
@@ -992,22 +1161,58 @@ func commitShopBranch(
 					Container:  newIt.Container,
 					Uuid:       newIt.Uuid,
 					TemplateID: newIt.TemplateID,
+					ExtFlag:    newIt.ExtFlag,
 					Count:      newIt.Count,
+					Level:      newIt.Level,
 					CreateTime: newIt.CreateTime,
 					SlotNo:     newIt.SlotNo,
 				}); err != nil {
 					return nil, err
 				}
 				*items = append(*items, newIt)
+				changedItems[cont] = append(changedItems[cont], dbItemToWire(newIt))
 				remaining -= add
 			}
 		}
 	}
 
 	var frames [][]byte
-	if walletChanged {
-		frames = append(frames, protocol.EncodeCurrencyUpdate(CurrenciesOf(*profile)))
+	// Currency update S1039 is always the first frame matching Python commit_plan.
+	frames = append(frames, protocol.EncodeCurrencyUpdate(CurrenciesOf(*profile)))
+	_ = walletChanged
+
+	// Delta deletions (S1103) for containers that had items removed, matching Python bag_updates.
+	for cont, slots := range deletedSlots {
+		uuids := deletedUUIDs[cont]
+		if len(slots) > 0 && len(uuids) > 0 {
+			frames = append(frames, protocol.EncodeInventoryDelete(uint32(cont), slots, uuids))
+		}
 	}
+
+	// Delta updates/additions (S1100 notifyType=2) for changed/added items.
+	// This dispatches GROCERY_UPDATE / METERIAL_UPDATE in Flash client, updating open windows like OpenEggView.
+	for cont, cItems := range changedItems {
+		if len(cItems) == 0 {
+			continue
+		}
+		dedupMap := make(map[string]protocol.InventoryItem)
+		for _, ci := range cItems {
+			dedupMap[ci.UUID] = ci
+		}
+		dedupList := make([]protocol.InventoryItem, 0, len(dedupMap))
+		for _, ci := range dedupMap {
+			dedupList = append(dedupList, ci)
+		}
+		sort.SliceStable(dedupList, func(i, j int) bool {
+			return dedupList[i].SlotNo < dedupList[j].SlotNo
+		})
+		frames = append(frames, protocol.EncodeFrame(
+			protocol.MsgSInventoryList,
+			protocol.EncodeInventoryList(uint32(cont), dedupList, 2),
+		))
+	}
+
+	// Full snapshot (S1100 notifyType=1) for all touched containers to guarantee state synchronization.
 	for _, cont := range snapshotContainers {
 		if !touchedContainers[cont] {
 			continue
@@ -1018,6 +1223,12 @@ func commitShopBranch(
 				wire = append(wire, dbItemToWire(it))
 			}
 		}
+		sort.SliceStable(wire, func(i, j int) bool {
+			if wire[i].SlotNo != wire[j].SlotNo {
+				return wire[i].SlotNo < wire[j].SlotNo
+			}
+			return wire[i].UUID < wire[j].UUID
+		})
 		frames = append(frames, protocol.EncodeFrame(
 			protocol.MsgSInventoryList,
 			protocol.EncodeInventoryList(uint32(cont), wire, 1),
@@ -1025,8 +1236,54 @@ func commitShopBranch(
 	}
 	if garageChanged {
 		frames = append(frames, encodeGarageFrame(*profile, *garage, gd))
+		// For newly acquired tanks, also emit ADD_TANK (notifyType=2).
+		// Flash ItemManager dispatches GET_NEW_TANK on notifyType=2, which plays onPlayTankAchieveMV!
+		for _, nt := range newTanks {
+			tankWire := garageTankToWire(nt, *profile)
+			frames = append(frames, protocol.EncodeFrame(
+				protocol.MsgSGarageList,
+				protocol.EncodeGaragePayload([]protocol.GarageTank{tankWire}, []byte{2, 0}),
+			))
+		}
 	}
 	return frames, nil
+}
+
+func garageTankToWire(g sqlcdb.GarageTank, profile sqlcdb.Profile) protocol.GarageTank {
+	active := false
+	if profile.SelectedTankUuid != "" {
+		active = g.Uuid == profile.SelectedTankUuid
+	} else {
+		active = g.TankID == profile.TankID
+	}
+	flag := uint32(g.ExtFlag) &^ 2
+	if active {
+		flag |= 2
+	}
+	return protocol.GarageTank{
+		UUID:            g.Uuid,
+		TankID:          uint32(g.TankID),
+		Level:           uint8(g.Level),
+		Exp:             uint32(g.NExp),
+		ExtFlag:         flag,
+		StthLevel:       uint8(g.StthLevel),
+		ExternalID:      uint32(g.ExternalID),
+		WarCount:        uint32(g.WarCount),
+		WeekWarCount:    uint32(g.WeekWarCount),
+		ContType:        uint8(g.ContType),
+		CashHire:        uint8(g.CashHire),
+		CoinHire:        uint8(g.CoinHire),
+		ExistTime:       uint32(g.ExistTime),
+		HaloID:          uint32(g.HaloID),
+		SkinFrameType:   uint8(g.SkinFrameType),
+		OwnTime:         uint32(g.OwnTime),
+		StthCount:       uint8(g.StthCount),
+		ComSkillID:      uint32(g.ComSkillID),
+		CrystalSchemeID: uint8(g.CrystalSchemeID),
+		TalPageUUID:     g.TalPageUuid,
+		ProfVal:         uint32(g.ProfVal),
+		BattleGains:     g.BattleGains,
+	}
 }
 
 func buildSnapshotFrames(profile sqlcdb.Profile, items []sqlcdb.InventoryItem, garage []sqlcdb.GarageTank, gd *gamedata.Catalog) [][]byte {
@@ -1039,6 +1296,12 @@ func buildSnapshotFrames(profile sqlcdb.Profile, items []sqlcdb.InventoryItem, g
 				wire = append(wire, dbItemToWire(it))
 			}
 		}
+		sort.SliceStable(wire, func(i, j int) bool {
+			if wire[i].SlotNo != wire[j].SlotNo {
+				return wire[i].SlotNo < wire[j].SlotNo
+			}
+			return wire[i].UUID < wire[j].UUID
+		})
 		frames = append(frames, protocol.EncodeFrame(
 			protocol.MsgSInventoryList,
 			protocol.EncodeInventoryList(uint32(cont), wire, 1),
@@ -1051,40 +1314,7 @@ func buildSnapshotFrames(profile sqlcdb.Profile, items []sqlcdb.InventoryItem, g
 func encodeGarageFrame(profile sqlcdb.Profile, garage []sqlcdb.GarageTank, gd *gamedata.Catalog) []byte {
 	wire := make([]protocol.GarageTank, 0, len(garage))
 	for _, g := range garage {
-		active := false
-		if profile.SelectedTankUuid != "" {
-			active = g.Uuid == profile.SelectedTankUuid
-		} else {
-			active = g.TankID == profile.TankID
-		}
-		flag := uint32(g.ExtFlag) &^ 2
-		if active {
-			flag |= 2
-		}
-		wire = append(wire, protocol.GarageTank{
-			UUID:            g.Uuid,
-			TankID:          uint32(g.TankID),
-			Level:           uint8(g.Level),
-			Exp:             uint32(g.NExp),
-			ExtFlag:         flag,
-			StthLevel:       uint8(g.StthLevel),
-			ExternalID:      uint32(g.ExternalID),
-			WarCount:        uint32(g.WarCount),
-			WeekWarCount:    uint32(g.WeekWarCount),
-			ContType:        uint8(g.ContType),
-			CashHire:        uint8(g.CashHire),
-			CoinHire:        uint8(g.CoinHire),
-			ExistTime:       uint32(g.ExistTime),
-			HaloID:          uint32(g.HaloID),
-			SkinFrameType:   uint8(g.SkinFrameType),
-			OwnTime:         uint32(g.OwnTime),
-			StthCount:       uint8(g.StthCount),
-			ComSkillID:      uint32(g.ComSkillID),
-			CrystalSchemeID: uint8(g.CrystalSchemeID),
-			TalPageUUID:     g.TalPageUuid,
-			ProfVal:         uint32(g.ProfVal),
-			BattleGains:     g.BattleGains,
-		})
+		wire = append(wire, garageTankToWire(g, profile))
 	}
 	trailer := garageTrailerBytes
 	if gd != nil && len(gd.GarageTrailer()) >= 2 {
@@ -1119,13 +1349,13 @@ func signProof(
 	expires int64,
 ) (string, error) {
 	canon, err := CanonicalJSON(map[string]any{
-		"profile":    profileID,
-		"generation": sess.Generation,
+		"profile":      profileID,
+		"generation":   sess.Generation,
 		"operation_id": opID,
-		"intent":     intentHash,
-		"revision":   revHash,
-		"quote":      quote,
-		"expires":    expires,
+		"intent":       intentHash,
+		"revision":     revHash,
+		"quote":        quote,
+		"expires":      expires,
 	})
 	if err != nil {
 		return "", err
@@ -1135,7 +1365,7 @@ func signProof(
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-func shopErrorReply(reqID, opID, action string, err error, notCommitted bool) ShopV1Result {
+func shopErrorReply(profileID int64, reqID, opID, action string, err error, notCommitted bool) ShopV1Result {
 	code := "shop_invalid"
 	msg := err.Error()
 	var se *shopError
@@ -1143,18 +1373,20 @@ func shopErrorReply(reqID, opID, action string, err error, notCommitted bool) Sh
 		code = se.code
 		msg = se.message
 	}
-	frame, encErr := protocol.EncodeShopV1Reply(map[string]any{
+	replyMap := map[string]any{
 		"v":            shopV1Version,
 		"request_id":   reqID,
 		"operation_id": opID,
 		"action":       action,
 		"ok":           false,
+		"profile_id":   profileID,
 		"error": map[string]any{
 			"code":          code,
 			"message":       msg,
 			"not_committed": notCommitted,
 		},
-	})
+	}
+	frame, encErr := protocol.EncodeShopV1Reply(replyMap)
 	if encErr != nil {
 		return ShopV1Result{ErrorMsg: msg}
 	}

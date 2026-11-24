@@ -15,19 +15,21 @@ import (
 var draculaSlots = map[int]int{0: 332100, 1: 332201, 2: 332301, 10: 332401}
 
 type draculaCast struct {
-	slot       int
-	skill      int
-	dest       geometry.Point
-	power      *apd.Decimal
-	generation int
-	begin      arena.Deadline
-	targetID   int
-	targetGen  int
-	end        arena.Deadline
-	nextTickAt arena.Deadline
-	hasLoans   bool
-	atkLoan    *apd.Decimal
-	armLoan    *apd.Decimal
+	slot        int
+	skill       int
+	dest        geometry.Point
+	power       *apd.Decimal
+	generation  int
+	begin       arena.Deadline
+	targetID    int
+	targetGen   int
+	end         arena.Deadline
+	nextTickAt  arena.Deadline
+	hasLoans    bool
+	atkLoan     *apd.Decimal
+	armLoan     *apd.Decimal
+	hasVersions bool
+	loanVers    [4]int
 }
 
 type draculaDot struct {
@@ -46,22 +48,44 @@ type draculaRegen struct {
 // DraculaBehavior ports server/domain/actions/dracula_actions.py (10000057).
 type DraculaBehavior struct {
 	arena.BaseBehavior
-	cat        *gamedata.Catalog
-	ready      *draculaCast
-	bat        *draculaCast
-	link       *draculaCast
-	regen      *draculaRegen
-	dots       map[arena.ActorGenKey]*draculaDot
-	lastHPLoss bool
-	loanEnd    arena.Deadline
-	loanAtk    *apd.Decimal
-	loanArm    *apd.Decimal
+	cat           *gamedata.Catalog
+	ready         *draculaCast
+	bat           *draculaCast
+	link          *draculaCast
+	regen         *draculaRegen
+	dots          map[arena.ActorGenKey]*draculaDot
+	lastHPLoss    bool
+	loanEnd       arena.Deadline
+	loanAtk       *apd.Decimal
+	loanArm       *apd.Decimal
+	loanTargetID  int
+	loanTargetGen int
 }
 
 func newDraculaBehavior(cat *gamedata.Catalog) *DraculaBehavior {
 	return &DraculaBehavior{
 		cat:  cat,
 		dots: make(map[arena.ActorGenKey]*draculaDot),
+	}
+}
+
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (d *DraculaBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Dracula is in Space ritual windup (332301).
+func (d *DraculaBehavior) IsReady() bool { return d.ready != nil }
+
+func (d *DraculaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range draculaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
 	}
 }
 
@@ -102,12 +126,39 @@ func (d *DraculaBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decima
 	return nil
 }
 
+func (d *DraculaBehavior) TargetStatLoanDelta(target *arena.TankActor, statKey string, nowMS int64) *apd.Decimal {
+	if target == nil || !d.loanEnd.Active || nowMS >= d.loanEnd.AtMS {
+		return nil
+	}
+	if target.ID != d.loanTargetID || target.Generation != d.loanTargetGen {
+		return nil
+	}
+	var val *apd.Decimal
+	if statKey == "iAttack" {
+		val = d.loanAtk
+	} else if statKey == "iArmor" {
+		val = d.loanArm
+	}
+	if val == nil {
+		return nil
+	}
+	neg := new(apd.Decimal)
+	neg.Neg(val)
+	return neg
+}
+
 func (d *DraculaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&d.loanEnd)
 	d.ready = nil
 	d.bat = nil
 	d.link = nil
 	d.regen = nil
+	d.loanEnd.Clear()
+	d.loanAtk = nil
+	d.loanArm = nil
+	d.loanTargetID = 0
+	d.loanTargetGen = 0
+	d.syncCooldownSlots(self)
 	d.emitCD(a, self, 1, true)
 	applyBuffIDs(a, self, self, nowMS, 332101, 332102, 332103)
 }
@@ -143,7 +194,7 @@ func (d *DraculaBehavior) applyDot(a *arena.Arena, self, target *arena.TankActor
 	}
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
 	ver := target.BuffVersion(332111)
-	if mark, ok := d.dots[key]; ok && mark.end.AtMS > nowMS && mark.version == ver-1 {
+	if mark, ok := d.dots[key]; ok && mark.gen == self.Generation && mark.end.AtMS > nowMS && mark.version == ver-1 {
 		mark.end.Set(nowMS + 3000)
 		mark.version = ver
 		return
@@ -219,7 +270,11 @@ func (d *DraculaBehavior) endBat(a *arena.Arena, self *arena.TankActor, burst bo
 	if self.Alive && cast.generation == self.Generation {
 		applyBuffIDs(a, self, self, nowMS, 332221)
 		if burst {
-			for _, tgt := range areaEnemyTargets(a, self, self.PositionAt(nowMS), 120, nowMS) {
+			curPos := self.PositionAt(nowMS)
+			for _, tgt := range a.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(curPos, tgt.PositionAt(nowMS)) > 120 {
+					continue
+				}
 				d.hit(a, self, tgt, decMulStr(a.DecCtx, cast.power, "0.95"), cast.generation, false, nowMS)
 			}
 		}
@@ -234,7 +289,7 @@ func (d *DraculaBehavior) endLink(a *arena.Arena, self *arena.TankActor, immedia
 		return
 	}
 	d.link = nil
-	self.SetCooldown(10, 332401, nowMS+skillCooldown(a, 6000))
+	self.SetCooldown(10, 332401, nowMS+self.SkillCooldown(a, 6000, 10))
 	if self.BuffSource(332401) == self.ID {
 		self.RemoveBuffByTemplate(a, 332401, nowMS)
 	}
@@ -246,6 +301,10 @@ func (d *DraculaBehavior) endLink(a *arena.Arena, self *arena.TankActor, immedia
 	}
 	if immediate {
 		d.loanEnd.Clear()
+		d.loanAtk = nil
+		d.loanArm = nil
+		d.loanTargetID = 0
+		d.loanTargetGen = 0
 		for _, tmpl := range []int{332413, 332415} {
 			if self.BuffSource(tmpl) == self.ID {
 				self.RemoveBuffByTemplate(a, tmpl, nowMS)
@@ -275,16 +334,63 @@ func (d *DraculaBehavior) endLink(a *arena.Arena, self *arena.TankActor, immedia
 	}
 }
 
+// OnTargetCleanse breaks active link and clears temporary stat loans if target is self or Dracula's link victim.
+func (d *DraculaBehavior) OnTargetCleanse(a *arena.Arena, self *arena.TankActor, target *arena.TankActor, nowMS int64) {
+	if target == nil {
+		return
+	}
+	if d.link != nil && (target.ID == self.ID || target.ID == d.link.targetID) {
+		d.endLink(a, self, true, nowMS)
+	}
+	d.clearLoans(a, self, target, nowMS)
+}
+
+func (d *DraculaBehavior) clearLoans(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
+	if d.loanTargetID == 0 {
+		return
+	}
+	if target != nil && (target.ID != d.loanTargetID || target.Generation != d.loanTargetGen) {
+		return
+	}
+	tgtID := d.loanTargetID
+	d.loanEnd.Clear()
+	d.loanAtk = nil
+	d.loanArm = nil
+	d.loanTargetID = 0
+	d.loanTargetGen = 0
+	removeBuffIDs(a, self, nowMS, 332413, 332415)
+	if tgt, ok := a.Actor(tgtID); ok {
+		removeBuffIDs(a, tgt, nowMS, 332414, 332416)
+	}
+}
+
+func (d *DraculaBehavior) unlock(a *arena.Arena, self *arena.TankActor, cast *draculaCast, nowMS int64) {
+	if cast == nil {
+		return
+	}
+	for _, ident := range []int{self.ID, cast.targetID} {
+		act, ok := a.Actor(ident)
+		if !ok || !act.DraculaRitualActive {
+			continue
+		}
+		act.DraculaRitualActive = false
+		removeBuffIDs(a, act, nowMS, 332311, 332312, 332313)
+		act.SyncSpeed(a, nowMS)
+	}
+}
+
 func (d *DraculaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if d.ready != nil {
+		cast := d.ready
 		d.ready = nil
-		self.SetCooldown(2, 332301, nowMS+skillCooldown(a, 6000))
-		removeBuffIDs(a, self, nowMS, 332311, 332312, 332313)
+		self.SetCooldown(2, 332301, nowMS+self.SkillCooldown(a, 6000, 2))
+		d.unlock(a, self, cast, nowMS)
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 332301))
 		d.emitCD(a, self, 2, false)
 	}
 	if !self.Alive {
 		d.endLink(a, self, true, nowMS)
+		d.clearLoans(a, self, nil, nowMS)
 		d.endBat(a, self, false, nowMS)
 	}
 	self.SyncSpeed(a, nowMS)
@@ -303,6 +409,7 @@ func (d *DraculaBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _ *ar
 }
 
 func (d *DraculaBehavior) OnTargetDeath(a *arena.Arena, self *arena.TankActor, victim *arena.TankActor, nowMS int64) {
+	d.clearLoans(a, self, victim, nowMS)
 	if d.link != nil && d.link.targetID == victim.ID {
 		d.endLink(a, self, true, nowMS)
 	}
@@ -353,7 +460,7 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if slot == 10 {
 			maxR = 360.0
 		}
-		if !ok || t == self || !t.Alive || t.IsUntargetable(a, nowMS) || t.IsNPC || geometry.Dist(start, t.PositionAt(nowMS)) > maxR || (slot == 10 && t.Camp == self.Camp) {
+		if !ok || t == self || !t.Alive || t.IsUntargetable(a, nowMS) || t.NPCTemplateID != 0 || t.IsNPC || t.IsSummon || t.IsMapObject || geometry.Dist(start, t.PositionAt(nowMS)) > maxR || (slot == 10 && t.Camp == self.Camp) {
 			return false
 		}
 		if t.Camp != self.Camp && !a.TeamVisible(self, t, nowMS) {
@@ -366,7 +473,7 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 30000, 10: 5000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 332100,
@@ -375,7 +482,9 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		d.emitCD(a, self, 0, false)
+		if a.ActiveCaster != self {
+			d.emitCD(a, self, 0, false)
+		}
 		return true
 	}
 	cast := &draculaCast{
@@ -395,7 +504,10 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	switch slot {
 	case 1:
 		d.bat = cast
-		for _, tgt := range areaEnemyTargets(a, self, start, 120, nowMS) {
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(start, tgt.PositionAt(nowMS)) > 120 {
+				continue
+			}
 			d.hit(a, self, tgt, decMulStr(a.DecCtx, power, "0.68"), self.Generation, false, nowMS)
 		}
 		for tmpl := 332202; tmpl <= 332210; tmpl++ {
@@ -427,6 +539,7 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			pair.act.Position = origin
 			pair.act.Motion = nil
 			applyBuffIDs(a, self, pair.act, nowMS, pair.tmpl)
+			pair.act.DraculaRitualActive = true
 			pair.act.SyncSpeed(a, nowMS)
 		}
 		ownerID := self.ID
@@ -444,10 +557,7 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			cm, tm := cur.MaxHP, tgt.MaxHP
 			vamp := d.vampireRatio(ar, cur)
 			d.ready = nil
-			removeBuffIDs(ar, cur, dueMS, 332311, 332312, 332313)
-			removeBuffIDs(ar, tgt, dueMS, 332311, 332312, 332313)
-			cur.SyncSpeed(ar, dueMS)
-			tgt.SyncSpeed(ar, dueMS)
+			d.unlock(ar, cur, cast, dueMS)
 			emitSkillScene(ar, cur, 332301, cur.PositionAt(dueMS), tgt.PositionAt(dueMS), tgt.ID)
 			var q1, q2 apd.Decimal
 			_ = ar.DecCtx.Quo(&q1, ch, cm)
@@ -508,8 +618,9 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				}
 				cur.CommitHP(ar, curHP, cur, false, dueMS)
 				out, _ := cur.Damage(ar, tgt, decMulStr(ar.DecCtx, cast.power, "3.58"), arena.DamageOptions{
-					School:    combatmath.SchoolPhysical,
-					Lifesteal: vamp,
+					School:     combatmath.SchoolPhysical,
+					Lifesteal:  vamp,
+					HPSwapLoss: loss,
 				}, dueMS)
 				if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
 					d.applyDot(ar, cur, tgt, dueMS)
@@ -517,7 +628,9 @@ func (d *DraculaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			}
 		})
 	}
-	d.emitCD(a, self, slot, slot == 1)
+	if a.ActiveCaster != self || slot == 1 {
+		d.emitCD(a, self, slot, slot == 1)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }
@@ -572,11 +685,21 @@ func (d *DraculaBehavior) queueLink(a *arena.Arena, ownerID int, link *draculaCa
 			d.endLink(ar, cur, true, dueMS)
 			return
 		}
+		if link.hasVersions {
+			if cur.BuffVersion(332413) != link.loanVers[0] ||
+				cur.BuffVersion(332415) != link.loanVers[1] ||
+				tgt.BuffVersion(332414) != link.loanVers[2] ||
+				tgt.BuffVersion(332416) != link.loanVers[3] {
+				d.endLink(ar, cur, true, dueMS)
+				return
+			}
+		}
 		if tgt.IsUntargetable(ar, dueMS) || geometry.Dist(cur.PositionAt(dueMS), tgt.PositionAt(dueMS)) > 360 {
 			d.endLink(ar, cur, false, dueMS)
 			return
 		}
 		if dueMS >= link.nextTickAt.AtMS {
+			raw := cur.CombatStat(ar, "iAttack", dueMS)
 			if !link.hasLoans {
 				atk := decMulStr(ar.DecCtx, tgt.CombatStat(ar, "iAttack", dueMS), "0.1")
 				arm := decMulStr(ar.DecCtx, tgt.CombatStat(ar, "iArmor", dueMS), "0.1")
@@ -588,14 +711,36 @@ func (d *DraculaBehavior) queueLink(a *arena.Arena, ownerID int, link *draculaCa
 				}
 				link.atkLoan = atk
 				link.armLoan = arm
-				link.hasLoans = true
 			}
-			d.loanAtk = link.atkLoan
-			d.loanArm = link.armLoan
-			d.loanEnd.Set(dueMS + 1500)
+			before := [4]int{
+				cur.BuffVersion(332413),
+				cur.BuffVersion(332415),
+				tgt.BuffVersion(332414),
+				tgt.BuffVersion(332416),
+			}
 			applyBuffIDs(ar, cur, cur, dueMS, 332413, 332415)
 			applyBuffIDs(ar, cur, tgt, dueMS, 332414, 332416)
-			raw := cur.CombatStat(ar, "iAttack", dueMS)
+			after := [4]int{
+				cur.BuffVersion(332413),
+				cur.BuffVersion(332415),
+				tgt.BuffVersion(332414),
+				tgt.BuffVersion(332416),
+			}
+			if after[0] == before[0] || !cur.HasBuff(332413, dueMS) || cur.BuffSource(332413) != cur.ID ||
+				after[1] == before[1] || !cur.HasBuff(332415, dueMS) || cur.BuffSource(332415) != cur.ID ||
+				after[2] == before[2] || !tgt.HasBuff(332414, dueMS) || tgt.BuffSource(332414) != cur.ID ||
+				after[3] == before[3] || !tgt.HasBuff(332416, dueMS) || tgt.BuffSource(332416) != cur.ID {
+				d.endLink(ar, cur, true, dueMS)
+				return
+			}
+			link.hasLoans = true
+			link.hasVersions = true
+			link.loanVers = after
+			d.loanAtk = link.atkLoan
+			d.loanArm = link.armLoan
+			d.loanTargetID = tgt.ID
+			d.loanTargetGen = tgt.Generation
+			d.loanEnd.Set(dueMS + 1500)
 			d.hit(ar, cur, tgt, raw, link.generation, false, dueMS)
 			link.nextTickAt.Set(link.nextTickAt.AtMS + 1000)
 		}

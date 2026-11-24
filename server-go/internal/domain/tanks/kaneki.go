@@ -27,6 +27,46 @@ func newKanekiBehavior(_ *gamedata.Catalog) *KanekiBehavior {
 	}
 }
 
+func (k *KanekiBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (k *KanekiBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 10, SkillID: kanekiSlots[10]}
+		self.Cooldowns.Set(10, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = k.rCount
+	if k.rNextCharge.Active {
+		cs.NextCharge.Set(k.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (k *KanekiBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range kanekiSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	k.syncRCharge(self)
+}
+
 func (k *KanekiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	cnt := int8(-1)
 	var nextCharge int64
@@ -60,20 +100,28 @@ func (k *KanekiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	a.RegisterDeadline(&k.rNextCharge, &k.passiveReadyAt)
 	k.hitCaps = make(map[uint32]*apd.Decimal)
 	k.passiveReadyAt.Clear()
+	k.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 350101, SourceID: self.ID}, nowMS)
 }
 
 func (k *KanekiBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, _ *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
-	if !self.HasBuff(350302, nowMS) || opts.BulletID == 0 {
+	if !self.HasBuff(350302, nowMS) {
+		return amount
+	}
+	cap := decMulStr(a.DecCtx, self.MaxHP, "0.05")
+	var q apd.Decimal
+	if err := a.DecCtx.QuantizeMilli(&q, cap); err == nil {
+		cap = &q
+	}
+	if opts.BulletID == 0 {
+		if cap.Cmp(amount) < 0 {
+			return cap
+		}
 		return amount
 	}
 	rem, ok := k.hitCaps[opts.BulletID]
 	if !ok {
-		rem = decMulStr(a.DecCtx, self.MaxHP, "0.05")
-		var q apd.Decimal
-		if err := a.DecCtx.QuantizeMilli(&q, rem); err == nil {
-			rem = &q
-		}
+		rem = cap
 	}
 	allowed := amount
 	if rem.Cmp(allowed) < 0 {
@@ -95,10 +143,11 @@ func (k *KanekiBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	for k.rNextCharge.Active && k.rNextCharge.AtMS <= nowMS {
 		k.rCount = min(2, k.rCount+1)
 		if k.rCount < 2 {
-			k.rNextCharge.Set(k.rNextCharge.AtMS + skillCooldown(a, 10000))
+			k.rNextCharge.Set(k.rNextCharge.AtMS + self.SkillCooldown(a, 10000, -1))
 		} else {
 			k.rNextCharge.Clear()
 		}
+		k.syncRCharge(self)
 		k.emitCD(a, self, 10)
 	}
 }
@@ -122,7 +171,7 @@ func (k *KanekiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 		if current {
 			_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, self.MaxHP, "0.1"), self, nowMS)
-			self.SetCooldown(1, 350201, nowMS+skillCooldown(a, 1500))
+			self.SetCooldown(1, 350201, nowMS+self.SkillCooldown(a, 1500, 1))
 			k.emitCD(a, self, 1)
 		}
 		applyBuffIDs(a, self, target, nowMS, 350215)
@@ -161,7 +210,7 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 20000, 10: 5000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 350100,
@@ -170,7 +219,9 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		k.emitCD(a, self, 0)
+		if a.ActiveCaster != self {
+			k.emitCD(a, self, 0)
+		}
 		return true
 	}
 	emitSkillScene(a, self, skillID, start, dest, 0)
@@ -202,8 +253,9 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 10:
 		k.rCount--
 		if !k.rNextCharge.Active {
-			k.rNextCharge.Set(nowMS + skillCooldown(a, 10000))
+			k.rNextCharge.Set(nowMS + self.SkillCooldown(a, 10000, -1))
 		}
+		k.syncRCharge(self)
 		missing := decSub(a.DecCtx, self.MaxHP, self.HP)
 		raw := decAdd(a.DecCtx, decMulStr(a.DecCtx, power, "1.64"), decMulStr(a.DecCtx, missing, "0.1"))
 		for _, tgt := range coneEnemyTargets(a, self, start, dest, 408, 60, nowMS) {
@@ -219,6 +271,8 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		applyBuffIDs(a, self, self, nowMS, 350301, 350302, 350303)
 		k.queueRegen(a, self, self.Generation, self.BuffVersion(350301), 1, nowMS+500)
 	}
-	k.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		k.emitCD(a, self, slot)
+	}
 	return true
 }

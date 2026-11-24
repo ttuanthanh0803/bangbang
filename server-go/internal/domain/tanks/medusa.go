@@ -47,6 +47,50 @@ func newMedusaBehavior(cat *gamedata.Catalog) *MedusaBehavior {
 	return &MedusaBehavior{cat: cat, eCount: 2}
 }
 
+func (m *MedusaBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (m *MedusaBehavior) IsReady() bool {
+	return m.ready != nil
+}
+
+func (m *MedusaBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: medusaSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = m.eCount
+	if m.eNextCharge.Active {
+		cs.NextCharge.Set(m.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (m *MedusaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range medusaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	m.syncECharge(self)
+}
+
 func (m *MedusaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	cnt := int8(-1)
 	var nextCharge int64
@@ -85,6 +129,7 @@ func (m *MedusaBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int,
 
 func (m *MedusaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&m.eNextCharge)
+	m.syncCooldownSlots(self)
 	if self.MaxMP == 0 {
 		self.MaxMP = rowInt(self.Stats, "iMp", 0)
 	}
@@ -108,11 +153,11 @@ func (m *MedusaBehavior) queueRegen(a *arena.Arena, ownerID, gen int, atMS int64
 	})
 }
 
-func (m *MedusaBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+func (m *MedusaBehavior) SpeedOverride(_ *arena.Arena, _ *arena.TankActor, _ int64) (float64, bool) {
 	if m.ready != nil {
-		return 0
+		return 0, true
 	}
-	return base
+	return 0, false
 }
 
 func (m *MedusaBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _ int64) bool {
@@ -124,7 +169,7 @@ func (m *MedusaBehavior) endChannel(a *arena.Arena, self *arena.TankActor, nowMS
 		return
 	}
 	m.channel = nil
-	self.SetCooldown(2, 333301, nowMS+skillCooldown(a, 15000))
+	self.SetCooldown(2, 333301, nowMS+self.SkillCooldown(a, 15000, 2))
 	removeBuffIDs(a, self, nowMS, 333302, 333303, 333304, 333305)
 	if inst, ok := self.BuffByTemplate(333301, nowMS); ok {
 		rem := min64(500, inst.End.AtMS-nowMS)
@@ -152,7 +197,7 @@ func (m *MedusaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	if m.channel != nil {
 		for _, bk := range self.Buffs.Keys() {
 			b, ok := self.Buffs.Get(bk)
-			if !ok || b.End.AtMS <= nowMS || b.TemplateID == 333304 {
+			if !ok || !b.End.Active || b.End.AtMS <= nowMS || b.TemplateID == 333304 {
 				continue
 			}
 			row := buffRow(m.cat, b.TemplateID)
@@ -167,10 +212,11 @@ func (m *MedusaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	for m.eNextCharge.Active && m.eNextCharge.AtMS <= nowMS {
 		m.eCount = min(2, m.eCount+1)
 		if m.eCount < 2 {
-			m.eNextCharge.Set(m.eNextCharge.AtMS + skillCooldown(a, 8000))
+			m.eNextCharge.Set(m.eNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		} else {
 			m.eNextCharge.Clear()
 		}
+		m.syncECharge(self)
 		m.emitCD(a, self, 1)
 	}
 }
@@ -209,7 +255,11 @@ func (m *MedusaBehavior) curse(a *arena.Arena, self, target *arena.TankActor, no
 		applyBuffDur(a, self, target, 333120+count, 2000, nowMS)
 	}
 	if target.MaxMP > 0 {
-		target.AddMP(a, -5, false)
+		if rp, ok := target.Behavior.(arena.ResourceProvider); ok {
+			rp.AddResource(a, target, -5, nowMS)
+		} else {
+			target.AddMP(a, -5, false)
+		}
 	}
 	m.addMP(a, self, 5, nowMS)
 }
@@ -223,10 +273,15 @@ func (m *MedusaBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 		return
 	}
 	if target.MaxMP > 0 {
-		target.AddMP(a, -10, false)
+		if rp, ok := target.Behavior.(arena.ResourceProvider); ok {
+			rp.AddResource(a, target, -10, nowMS)
+		} else {
+			target.AddMP(a, -10, false)
+		}
 	}
 	if current && m.eNextCharge.Active {
 		m.eNextCharge.Set(max64(nowMS, m.eNextCharge.AtMS-800))
+		m.syncECharge(self)
 		m.emitCD(a, self, 1)
 	}
 	ctx, ok := proj.Context.(*medusaEContext)
@@ -268,7 +323,7 @@ func (m *MedusaBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 		}
 		_ = mult
 		raw := decMul(a.DecCtx, decMulStr(a.DecCtx, ctx.power, "1.51"), pycompat.MustDecimal(multStr))
-		self.Shoot(a, nextTgt.PositionAt(nowMS), arena.ShootOptions{
+		bounced := self.Shoot(a, nextTgt.PositionAt(nowMS), arena.ShootOptions{
 			SkillTemplate: 333211,
 			School:        combatmath.SchoolEnergy,
 			Raw:           raw,
@@ -277,11 +332,17 @@ func (m *MedusaBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 			ThroughWalls:  true,
 			Context:       ctx,
 		}, nowMS)
+		if bounced != nil {
+			bounced.SourceGeneration = ctx.generation
+		}
 	}
 }
 
 func (m *MedusaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
 	if proj.SkillTemplate != 333311 {
+		if ctx, ok := proj.Context.(*medusaEContext); ok {
+			proj.SourceGeneration = ctx.generation
+		}
 		return false
 	}
 	piercingStep(a, self, proj, nowMS, true, 36.0, func(target *arena.TankActor) {
@@ -340,7 +401,7 @@ func (m *MedusaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 3000, 2: 0, 10: 10000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	ownerID := self.ID
 	switch slot {
 	case 0:
@@ -354,8 +415,9 @@ func (m *MedusaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 1:
 		m.eCount--
 		if !m.eNextCharge.Active {
-			m.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			m.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		m.syncECharge(self)
 		ctx := &medusaEContext{hits: make(map[arena.ActorGenKey]bool), power: power, generation: self.Generation}
 		self.Shoot(a, target.PositionAt(nowMS), arena.ShootOptions{
 			SkillTemplate: 333201,
@@ -391,7 +453,10 @@ func (m *MedusaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			m.ready = nil
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, 333401, curStart, cast.dest, 0)
-			for _, tgt := range coneEnemyTargets(ar, cur, curStart, cast.dest, 480, 60, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 480, 60) {
+					continue
+				}
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.87"), combatmath.SchoolEnergy, 333401, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 333402)
 				m.curse(ar, cur, tgt, dueMS)
@@ -401,7 +466,9 @@ func (m *MedusaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		emitSkillReadyScene(a, self, 333401, start, dest, 0)
 		self.SyncSpeed(a, nowMS)
 	}
-	m.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		m.emitCD(a, self, slot)
+	}
 	return true
 }
 

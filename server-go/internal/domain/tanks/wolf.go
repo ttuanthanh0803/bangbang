@@ -13,10 +13,19 @@ import (
 
 var wolfSlots = map[int]int{0: 314100, 1: 314201, 2: 314301, 10: 314401}
 
+type tauntMobileProvider interface {
+	TauntMobile() bool
+}
+
+type tauntAttackProvider interface {
+	TauntAttack(a *arena.Arena, target *arena.TankActor, nowMS int64)
+}
+
 type wolfDash struct {
-	previous arena.Deadline
-	power    *apd.Decimal
-	bullet   uint32
+	previous   arena.Deadline
+	power      *apd.Decimal
+	bullet     uint32
+	generation int
 }
 
 type wolfTaunt struct {
@@ -31,6 +40,7 @@ type wolfTaunt struct {
 // WolfBehavior implements tank 10000040 (Werewolf).
 type WolfBehavior struct {
 	arena.BaseBehavior
+	borrowed       bool
 	rCount         int
 	rNextCharge    arena.Deadline
 	passiveReadyAt arena.Deadline
@@ -47,8 +57,74 @@ func NewWolfBehavior() arena.TankBehavior {
 	}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to BaseBehavior slot 0 on rejection.
+func (t *WolfBehavior) HandlesSlot0Cast() bool { return true }
+
+// SetBorrowedMode marks whether this behavior runs as a borrowed Kakashi E executor (wolf_hit).
+func (t *WolfBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts per-cast dash/taunt deadlines on pause/resume without double-shifting Init deadlines.
+func (t *WolfBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if t.dash != nil {
+		t.dash.previous.Shift(deltaMS)
+	}
+	for _, cast := range t.taunts {
+		if cast != nil {
+			cast.end.Shift(deltaMS)
+		}
+	}
+}
+
+func (t *WolfBehavior) syncRSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 10, SkillID: wolfSlots[10]}
+		self.Cooldowns.Set(10, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = wolfSlots[10]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (t *WolfBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.rNextCharge, &t.passiveReadyAt, &t.counterReadyAt)
+	t.syncRSlot(self)
+}
+
+// CooldownPacket returns the active cooldown packet for slot, preserving charge fields on slot 10.
+func (t *WolfBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := wolfSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		if t.rNextCharge.Active {
+			next = t.rNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), uint64(max64(0, next)), uint32(self.ID))
+	return &pkt
 }
 
 func (t *WolfBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -56,27 +132,43 @@ func (t *WolfBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	var next int64
 	if slot == 10 {
 		cnt = t.rCount
-		next = t.rNextCharge.AtMS
+		if t.rNextCharge.Active {
+			next = t.rNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, wolfSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
 }
 
+func emitWolfMove(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *WolfBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge, &t.passiveReadyAt, &t.counterReadyAt)
 	t.passiveReadyAt.Clear()
 	t.counterReadyAt.Clear()
+	t.syncRSlot(self)
 	applyBuffIDs(a, self, self, nowMS, 314101, 314102, 314103, 314104)
 }
 
 func (t *WolfBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
-		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
+	for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+		if t.rCount < 2 {
 			t.rCount++
-			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 8000))
-			} else {
-				t.rNextCharge.Clear()
-			}
 		}
+		if t.rCount < 2 {
+			t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
+		} else {
+			t.rNextCharge.Clear()
+		}
+		t.syncRSlot(self)
 		t.emitCD(a, self, 10)
 	}
 }
@@ -94,7 +186,7 @@ func (t *WolfBehavior) endDash(a *arena.Arena, self *arena.TankActor, hit bool, 
 	self.Position = intPoint(self.PositionAt(nowMS))
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
-	emitMoveScene(a, self, self.Position, 0, 5)
+	emitWolfMove(a, self, self.Position, 0, 5)
 	if hit {
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, cast.bullet)
 	} else {
@@ -116,7 +208,7 @@ func (t *WolfBehavior) endTaunt(a *arena.Arena, self, target *arena.TankActor, c
 		target.Position = intPoint(target.PositionAt(nowMS))
 		target.Motion = nil
 		target.ForcedUntil.Set(nowMS)
-		emitMoveScene(a, target, target.Position, 0, 5)
+		emitWolfMove(a, target, target.Position, 0, 5)
 	}
 }
 
@@ -133,12 +225,28 @@ func (t *WolfBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string
 
 func (t *WolfBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, ownRatio string, space, basic, current, reflected bool, nowMS int64) {
 	missing := decSub(a.DecCtx, self.MaxHP, self.HP)
+	if t.borrowed {
+		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
+			School:    combatmath.SchoolPhysical,
+			Basic:     basic,
+			Reflected: reflected,
+		}, nowMS)
+		if ownRatio != "" && target.Alive {
+			_, _ = self.Damage(a, target, decMulStr(a.DecCtx, missing, ownRatio), arena.DamageOptions{
+				School:      combatmath.SchoolTrue,
+				SkipPassive: true,
+			}, nowMS)
+		}
+		return
+	}
 	targetHP := target.HP
 	vamp := pycompat.MustDecimal("0.25")
 	if !basic {
+		// Python order: D('.25') + D('.25') * missing / self.max_hp
+		num := decMulStr(a.DecCtx, missing, "0.25")
 		ratio := new(apd.Decimal)
-		_ = a.DecCtx.Quo(ratio, missing, self.MaxHP)
-		vamp = decAdd(a.DecCtx, vamp, decMulStr(a.DecCtx, ratio, "0.25"))
+		_ = a.DecCtx.Quo(ratio, num, self.MaxHP)
+		vamp = decAdd(a.DecCtx, vamp, ratio)
 	}
 	var ls *apd.Decimal
 	if current {
@@ -161,7 +269,8 @@ func (t *WolfBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *a
 			lost = true
 		}
 	}
-	bonus := space || (!basic && lost && current && nowMS >= t.passiveReadyAt.AtMS)
+	ready := !t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS
+	bonus := space || (!basic && lost && current && ready)
 	if bonus {
 		if current {
 			t.passiveReadyAt.Set(nowMS + 250)
@@ -183,13 +292,15 @@ func (t *WolfBehavior) castR(a *arena.Arena, self *arena.TankActor, reflected bo
 	pos := self.PositionAt(nowMS)
 	emitSkillScene(a, self, 314401, pos, pos, 0)
 	power := self.CombatStat(a, "iAttack", nowMS)
-	for _, tgt := range areaEnemyTargets(a, self, pos, 168, nowMS) {
-		t.hit(a, self, tgt, power, "0.05", false, false, true, reflected, nowMS)
+	for _, tgt := range areaEnemyTargets(a, self, pos, -1, nowMS) {
+		if geometry.Dist(self.PositionAt(nowMS), tgt.PositionAt(nowMS)) <= 168 {
+			t.hit(a, self, tgt, power, "0.05", false, false, true, reflected, nowMS)
+		}
 	}
 }
 
 func (t *WolfBehavior) OnBasicDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, nowMS int64) {
-	if !self.Alive || nowMS < t.counterReadyAt.AtMS {
+	if t.borrowed || !self.Alive || (t.counterReadyAt.Active && nowMS < t.counterReadyAt.AtMS) {
 		return
 	}
 	t.counterReadyAt.Set(nowMS + 250)
@@ -212,16 +323,11 @@ func (t *WolfBehavior) taunt(a *arena.Arena, self, target *arena.TankActor, nowM
 		return
 	}
 	applyBuffDur(a, self, target, 314303, 3000, nowMS)
-	if !target.HasBuff(314303, nowMS) {
+	buff303, ok := target.BuffByTemplate(314303, nowMS)
+	if !ok {
 		return
 	}
-	endMS := nowMS + 3000
-	for _, b := range target.Buffs.Values() {
-		if b.TemplateID == 314303 {
-			endMS = b.End.AtMS
-			break
-		}
-	}
+	endMS := buff303.End.AtMS
 	applyBuffDur(a, self, target, 314304, 3000, nowMS)
 	applyBuffDur(a, self, target, 314305, 3000, nowMS)
 	target.PrepareDisplacement(a, nowMS, true, false)
@@ -232,9 +338,33 @@ func (t *WolfBehavior) taunt(a *arena.Arena, self, target *arena.TankActor, nowM
 		version:          target.BuffVersion(314303),
 	}
 	cast.end.Set(endMS)
-	a.RegisterDeadline(&cast.end)
 	t.taunts[target.ID] = cast
 	t.stepTaunt(a, self.ID, cast, nowMS)
+}
+
+func wolfCanForcedBasicAttack(a *arena.Arena, tgt *arena.TankActor, nowMS int64) bool {
+	if !tgt.Alive || tgt.InStasis(nowMS) || tgt.DraculaRitualActive || (tgt.CaoCaoHostageOwnerID != 0 && tgt.CaoCaoHostageEnd.Active && tgt.CaoCaoHostageEnd.AtMS > nowMS) {
+		return false
+	}
+	types := tgt.BuffTypes(a, nowMS)
+	if _, stun := types[30]; stun {
+		return false
+	}
+	if tgt.HasBuff(320311, nowMS) {
+		return false
+	}
+	for _, b := range tgt.Buffs.Values() {
+		if !b.End.Active || b.End.AtMS <= nowMS || b.TemplateID == 314304 {
+			continue
+		}
+		if b.EffectType == 62 {
+			return false
+		}
+	}
+	if tgt.Behavior != nil && tgt.Behavior.Blocked(a, tgt, "attack", nowMS) {
+		return false
+	}
+	return true
 }
 
 func (t *WolfBehavior) stepTaunt(a *arena.Arena, ownerID int, cast *wolfTaunt, nowMS int64) {
@@ -249,39 +379,62 @@ func (t *WolfBehavior) stepTaunt(a *arena.Arena, ownerID int, cast *wolfTaunt, n
 	}
 	pos := tgt.PositionAt(nowMS)
 	dest := cur.PositionAt(nowMS)
-	if !tgt.IsNPC {
+	isNPC := tgt.IsNPC || tgt.IsSummon || tgt.NPCTemplateID != 0
+	canMove := !isNPC
+	if isNPC {
+		if mp, ok := tgt.Behavior.(tauntMobileProvider); ok && mp.TauntMobile() {
+			canMove = true
+		}
+	}
+	if canMove {
 		types := tgt.BuffTypes(a, nowMS)
 		_, ok30 := types[30]
 		_, ok36 := types[36]
 		if !ok30 && !ok36 {
 			if geometry.Dist(pos, dest) > 72 {
 				spd := float64(pycompat.Round(float64(rowInt(tgt.Stats, "iSpeed", 180)) * 0.15))
-			if spd < 1 {
-				spd = 1
-			}
-			origin := ptFromInt(tgt.PrepareDisplacement(a, nowMS, false, false))
-			rem := math.Max(0, geometry.Dist(origin, dest)-72)
-			stepDist := math.Min(rem, spd*float64(min64(100, cast.end.AtMS-nowMS))/1000.0)
-			end := aimedPoint(origin, dest, stepDist, false)
-			dur := tgt.SetMotion(a, origin, end, spd, 0, 1, nowMS)
-			tgt.ForcedUntil.Set(nowMS + dur)
-			cast.motion = tgt.Motion
-			if tgt.Motion != nil {
-				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
-			}
+				if spd < 1 {
+					spd = 1
+				}
+				origin := ptFromInt(tgt.PrepareDisplacement(a, nowMS, false, false))
+				rem := math.Max(0, geometry.Dist(origin, dest)-72)
+				stepDist := math.Min(rem, spd*float64(min64(100, cast.end.AtMS-nowMS))/1000.0)
+				end := aimedPoint(origin, dest, stepDist, false)
+				dur := tgt.SetMotion(a, origin, end, spd, 8, 1, nowMS)
+				tgt.ForcedUntil.Set(nowMS + dur)
+				cast.motion = tgt.Motion
+				if tgt.Motion != nil {
+					emitWolfMove(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
+				}
 			}
 		}
 	}
 	if !cur.IsUntargetable(a, nowMS) && geometry.Dist(pos, dest) <= float64(rowInt(tgt.Stats, "nFireRange", 480)) {
 		if _, hasWall := a.Map.WallContact(pos, dest, 0, nil, false); !hasWall && tgt.Behavior != nil {
+			prevForced := a.ForcedBasicActor
+			prevCaster := a.ActiveCaster
+			prevSlot := a.CurrentSlot
+			prevDmgID := a.DamageContextID
 			a.ForcedBasicActor = tgt.ID
-			tgt.Behavior.Cast(a, tgt, arena.CastRequest{
-				Slot:     0,
-				Start:    intPoint(pos),
-				Dest:     intPoint(dest),
-				TargetID: cur.ID,
-			}, nowMS)
-			a.ForcedBasicActor = 0
+			a.ActiveCaster = tgt
+			a.CurrentSlot = 0
+			a.DamageContextID = 0
+			if isNPC {
+				if ap, ok := tgt.Behavior.(tauntAttackProvider); ok {
+					ap.TauntAttack(a, cur, nowMS)
+				}
+			} else if wolfCanForcedBasicAttack(a, tgt, nowMS) {
+				tgt.Behavior.Cast(a, tgt, arena.CastRequest{
+					Slot:     0,
+					Start:    intPoint(pos),
+					Dest:     intPoint(dest),
+					TargetID: cur.ID,
+				}, nowMS)
+			}
+			a.ForcedBasicActor = prevForced
+			a.ActiveCaster = prevCaster
+			a.CurrentSlot = prevSlot
+			a.DamageContextID = prevDmgID
 		}
 	}
 	a.Queue(min64(nowMS+100, cast.end.AtMS), func(ar *arena.Arena, dueMS int64) {
@@ -304,9 +457,10 @@ func (t *WolfBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	if (slot == 10 && t.rCount == 0) || ((slot == 0 || slot == 1) && start == dest) {
 		return false
 	}
+	emitAfter := !t.borrowed && (a.ActiveCaster != self || a.CurrentSlot != slot || a.DamageContextID == 0)
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 30000, 10: 4000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 314100,
@@ -316,61 +470,77 @@ func (t *WolfBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			Start:         &start,
 			Lifesteal:     pycompat.MustDecimal("0.25"),
 		}, nowMS)
-		t.emitCD(a, self, 0)
+		if emitAfter {
+			t.emitCD(a, self, 0)
+		}
 		return true
 	}
 	if slot == 10 {
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		t.syncRSlot(self)
 		t.castR(a, self, false, nowMS)
-		t.emitCD(a, self, 10)
+		if emitAfter {
+			t.emitCD(a, self, 10)
+		}
 		return true
 	}
 	emitSkillScene(a, self, skillID, start, dest, 0)
 	if slot == 1 {
 		end := aimedPoint(start, dest, 360, true)
-		origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
-		dur := self.SetMotion(a, origin, end, 720, 0, 3, nowMS)
+		oldMotion := self.Motion
+		prep := self.PrepareDisplacement(a, nowMS, false, false)
+		origin := start
+		if oldMotion != nil && self.Motion == nil {
+			origin = ptFromInt(prep)
+		}
+		dur := self.SetMotion(a, origin, end, 720, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		bulletID := a.NewObjectID(2)
-		dash := &wolfDash{power: power, bullet: bulletID}
+		dash := &wolfDash{power: power, bullet: bulletID, generation: self.Generation}
 		dash.previous.Set(nowMS)
-		a.RegisterDeadline(&dash.previous)
 		t.dash = dash
 		applyBuffIDs(a, self, self, nowMS, 314202)
 		if self.Motion != nil {
 			emitFireScene(a, bulletID, self, start, self.Motion.Dest, 720, 314201)
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
+			emitWolfMove(a, self, intPoint(self.Motion.Dest), 720, 3)
 		}
 		t.stepDash(a, self.ID, dash, nowMS+min64(20, dur))
 	} else {
-		for _, tgt := range areaEnemyTargets(a, self, start, 192, nowMS) {
-			t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "2.68"), "0.1", true, false, true, false, nowMS)
-			if a.Finished() {
-				break
-			}
-			if tgt.Alive {
-				t.taunt(a, self, tgt, nowMS)
+		for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+			if geometry.Dist(start, tgt.PositionAt(nowMS)) <= 192 {
+				t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "2.68"), "0.1", true, false, true, false, nowMS)
+				if a.Finished() {
+					break
+				}
+				if tgt.Alive {
+					t.taunt(a, self, tgt, nowMS)
+				}
 			}
 		}
 	}
-	t.emitCD(a, self, slot)
+	if emitAfter {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 
 func (t *WolfBehavior) stepDash(a *arena.Arena, ownerID int, dash *wolfDash, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.dash != dash || !cur.Alive {
+		if !ok || t.dash != dash || !cur.Alive || cur.Generation != dash.generation {
 			return
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
 		var best *arena.TankActor
 		bestF := math.Inf(1)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			if f, okC := arena.ActorContact(start, end, tgt, dash.previous.AtMS, dueMS, geometry.TankContactRadius); okC {
 				if best == nil || f < bestF || (f == bestF && tgt.ID < best.ID) {
 					bestF = f

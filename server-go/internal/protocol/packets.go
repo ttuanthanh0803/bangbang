@@ -64,10 +64,11 @@ func EncodeAuthOK(gameToken, expiresSec, flag, charID uint32) []byte {
 	return EncodeFrame(MsgSAuthOK, w.Bytes())
 }
 
-// EncodeAuthError builds S902 (<I code + pstr message).
+// EncodeAuthError builds S902 (<iI code, openTime + pstr message) matching sixcube_server.py:920.
 func EncodeAuthError(code uint32, message string) []byte {
-	w := NewWriter(8 + len(message))
-	w.WriteU32(code)
+	w := NewWriter(10 + len(message))
+	w.WriteI32(int32(code))
+	w.WriteU32(0)
 	w.WritePString(message)
 	return EncodeFrame(MsgSAuthError, w.Bytes())
 }

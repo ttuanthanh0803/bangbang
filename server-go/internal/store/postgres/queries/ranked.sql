@@ -30,6 +30,13 @@ SELECT season_id, entry_key, profile_id, owner_id, is_bot, object_id,
 FROM rank_entries
 WHERE season_id = $1 AND entry_key = $2;
 
+-- name: GetRankEntryForUpdate :one
+SELECT season_id, entry_key, profile_id, owner_id, is_bot, object_id,
+       rating, played, wins, losses, draws, updated_ms, data
+FROM rank_entries
+WHERE season_id = $1 AND entry_key = $2
+FOR UPDATE;
+
 -- name: UpdateRankEntry :exec
 UPDATE rank_entries
 SET rating = $3,

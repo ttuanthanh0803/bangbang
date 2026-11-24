@@ -57,11 +57,68 @@ func NewShadowbladeBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *ShadowbladeBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *ShadowbladeBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
 func (t *ShadowbladeBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.eNextCharge)
 }
 
+func (t *ShadowbladeBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := shadowbladeSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && self.HasBuff(383203, nowMS) {
+		sk = 383211
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 1 {
+		cnt = int8(t.eCount)
+		next = t.eNextCharge.AtMS
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), uint64(max64(0, next)), uint32(self.ID))
+	return &pkt
+}
+
+func (t *ShadowbladeBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range shadowbladeSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (t *ShadowbladeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	sk := shadowbladeSlots[slot]
 	if slot == 0 && self.HasBuff(383203, nowMS) {
 		sk = 383211
@@ -143,10 +200,13 @@ func (t *ShadowbladeBehavior) BlockHit(a *arena.Arena, self, source *arena.TankA
 }
 
 func (t *ShadowbladeBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eNextCharge)
 	self.MP = 100
 	t.ready, t.dash = nil, nil
+	t.hitting = arena.ActorGenKey{}
 	t.links = make(map[int]*shadowLink)
 	t.assists = make(map[arena.ActorGenKey]int64)
+	t.syncECharge(self)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	t.emitCD(a, self, 0, true, nowMS)
 	for tmpl := 383101; tmpl <= 383107; tmpl++ {
@@ -177,12 +237,18 @@ func (t *ShadowbladeBehavior) Update(a *arena.Arena, self *arena.TankActor, nowM
 		for t.eCount < 2 && nowMS >= t.eNextCharge.AtMS {
 			t.eCount++
 			if t.eCount < 2 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 8000))
+				t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 			} else {
 				t.eNextCharge.Clear()
 			}
 		}
+		t.syncECharge(self)
 		t.emitCD(a, self, 1, false, nowMS)
+	}
+	for k, endMS := range t.assists {
+		if endMS <= nowMS {
+			delete(t.assists, k)
+		}
 	}
 }
 
@@ -209,6 +275,21 @@ func (t *ShadowbladeBehavior) deal(a *arena.Arena, self, tgt *arena.TankActor, r
 	return lost
 }
 
+func roundHalfEvenMul(rem int64, factorStr string) int64 {
+	ctx := &apd.Context{
+		Precision:   60,
+		MaxExponent: apd.MaxExponent,
+		MinExponent: apd.MinExponent,
+		Rounding:    apd.RoundHalfEven,
+	}
+	prod := new(apd.Decimal)
+	_, _ = ctx.Mul(prod, pycompat.DecimalFromInt(rem), pycompat.MustDecimal(factorStr))
+	q := new(apd.Decimal)
+	_, _ = ctx.Quantize(q, prod, 0)
+	v, _ := q.Int64()
+	return v
+}
+
 func (t *ShadowbladeBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
 	markEnd, hasMark := t.assists[key]
@@ -217,21 +298,24 @@ func (t *ShadowbladeBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.
 		return
 	}
 	ratio := "0.05"
-	ratioF := 0.05
+	oneMinusRatio := "0.95"
+	mpGain := 5
 	if t.hitting == key {
 		ratio = "0.15"
-		ratioF = 0.15
+		oneMinusRatio = "0.85"
+		mpGain = 15
 	}
 	_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, self.MaxHP, ratio), self, nowMS)
-	t.resource(a, self, int(100*ratioF), nowMS)
+	t.resource(a, self, mpGain, nowMS)
 	for _, slot := range []int{2, 10} {
 		rem := max64(0, self.CooldownEnd(slot)-nowMS)
-		self.SetCooldown(slot, shadowbladeSlots[slot], nowMS+int64(pycompat.Round(float64(rem)*(1.0-ratioF))))
+		self.SetCooldown(slot, shadowbladeSlots[slot], nowMS+roundHalfEvenMul(rem, oneMinusRatio))
 		t.emitCD(a, self, slot, false, nowMS)
 	}
 	if t.eNextCharge.Active {
 		rem := max64(0, t.eNextCharge.AtMS-nowMS)
-		t.eNextCharge.Set(nowMS + int64(pycompat.Round(float64(rem)*(1.0-ratioF))))
+		t.eNextCharge.Set(nowMS + roundHalfEvenMul(rem, oneMinusRatio))
+		t.syncECharge(self)
 		t.emitCD(a, self, 1, false, nowMS)
 	}
 }
@@ -258,7 +342,10 @@ func (t *ShadowbladeBehavior) bounceHit(a *arena.Arena, self, tgt *arena.TankAct
 		mult = "0.421875"
 	}
 	raw := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "1.97"), pycompat.MustDecimal(mult))
-	for _, en := range areaEnemyTargets(a, self, pos, 96, nowMS) {
+	for _, en := range a.ActorsInOrder() {
+		if !en.Alive || en.Camp == self.Camp || en.IsUntargetable(a, nowMS) || geometry.Dist(pos, en.PositionAt(nowMS)) > 96 {
+			continue
+		}
 		t.deal(a, self, en, raw, cast.generation, true, false, ls, nowMS)
 		applyBuffIDs(a, self, en, nowMS, 383212, 383213)
 	}
@@ -269,11 +356,17 @@ func (t *ShadowbladeBehavior) bounceHit(a *arena.Arena, self, tgt *arena.TankAct
 	if cast.index < 4 {
 		var best *arena.TankActor
 		bestD := math.Inf(1)
-		for _, cand := range areaEnemyTargets(a, self, pos, 300, nowMS) {
+		for _, cand := range a.ActorsInOrder() {
+			if !cand.Alive || cand.Camp == self.Camp || cand.IsUntargetable(a, nowMS) {
+				continue
+			}
 			if cast.hits[arena.ActorGenKey{ID: cand.ID, Generation: cand.Generation}] || !a.TeamVisible(self, cand, nowMS) {
 				continue
 			}
 			d := geometry.Dist(pos, cand.PositionAt(nowMS))
+			if d > 300 {
+				continue
+			}
 			if best == nil || d < bestD || (d == bestD && cand.ID < best.ID) {
 				best = cand
 				bestD = d
@@ -307,6 +400,9 @@ func (t *ShadowbladeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 	if proj.SkillTemplate != 383211 && proj.SkillTemplate != 383221 {
 		return false
 	}
+	if cast, ok := proj.Context.(*shadowCast); ok && cast != nil {
+		proj.SourceGeneration = cast.generation
+	}
 	var start, end geometry.Point
 	var choices []*arena.TankActor
 	if tgt, ok := a.Actor(proj.TargetID); ok && proj.TargetID != 0 {
@@ -330,7 +426,11 @@ func (t *ShadowbladeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 		total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
 		start = geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 		end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
-		choices = areaEnemyTargets(a, self, start, -1, nowMS)
+		for _, cand := range a.ActorsInOrder() {
+			if cand.Alive && cand.Camp != self.Camp && !cand.IsUntargetable(a, nowMS) {
+				choices = append(choices, cand)
+			}
+		}
 	}
 	var best *arena.TankActor
 	bestF := math.Inf(1)
@@ -346,7 +446,7 @@ func (t *ShadowbladeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -478,7 +578,10 @@ func (t *ShadowbladeBehavior) stepField(a *arena.Arena, ownerID int, cast *shado
 			return
 		}
 		cast.index++
-		for _, tgt := range areaEnemyTargets(ar, cur, cast.pos, 216, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) || geometry.Dist(cast.pos, tgt.PositionAt(dueMS)) > 216 {
+				continue
+			}
 			t.fieldHit(ar, cur, tgt, cast, decMulStr(ar.DecCtx, cast.power, "0.18"), true, dueMS)
 			if dueMS < cast.end.AtMS {
 				dur := min64(300, cast.end.AtMS-dueMS)
@@ -513,7 +616,7 @@ func (t *ShadowbladeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	dest := ptFromInt(req.Dest)
 	power := decMul(a.DecCtx, self.CombatStat(a, "iEgAtk", nowMS), t.factor(a, self))
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 3000, 2: 25000, 10: 10000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		if !self.HasBuff(383203, nowMS) {
 			self.Shoot(a, dest, arena.ShootOptions{
@@ -548,8 +651,9 @@ func (t *ShadowbladeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			delay = 100
 			t.eCount--
 			if !t.eNextCharge.Active {
-				t.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+				t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 			}
+			t.syncECharge(self)
 		}
 		pos := aimedPoint(start, dest, dist, false)
 		self.Position = self.PrepareDisplacement(a, nowMS, false, false)
@@ -609,7 +713,10 @@ func (t *ShadowbladeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 				cast.pos = fPos
 				cast.end.Set(aMS + 3000)
 				cast.hits = make(map[arena.ActorGenKey]bool)
-				for _, tgt := range areaEnemyTargets(a2, c2, fPos, 216, aMS) {
+				for _, tgt := range a2.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == c2.Camp || tgt.IsUntargetable(a2, aMS) || geometry.Dist(fPos, tgt.PositionAt(aMS)) > 216 {
+						continue
+					}
 					t.fieldHit(a2, c2, tgt, cast, decMulStr(a2.DecCtx, cast.power, "3.19"), false, aMS)
 					applyBuffIDs(a2, c2, tgt, aMS, 383342, 383343)
 				}
@@ -626,7 +733,10 @@ func (t *ShadowbladeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	}
 	emitSkillScene(a, self, 383401, start, start, 0)
 	lostAny := false
-	for _, tgt := range areaEnemyTargets(a, self, start, 216, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 216 {
+			continue
+		}
 		if t.deal(a, self, tgt, decMulStr(a.DecCtx, power, "1.5"), self.Generation, false, false, nil, nowMS) {
 			lostAny = true
 		}

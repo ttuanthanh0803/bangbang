@@ -84,3 +84,48 @@ func TestCachePutGetAndPushInvalidate(t *testing.T) {
 		t.Fatal("expected cookie-b removed after RevokeUser")
 	}
 }
+
+func TestCachePruneExpired(t *testing.T) {
+	c := session.NewCache()
+	now := time.Unix(1_700_000_000, 0)
+
+	c.PutSession(session.SessionEntry{
+		Token:     "tok-expired",
+		Username:  "alice",
+		Cookie:    "cookie-expired",
+		ExpiresAt: now.Add(-time.Second),
+	})
+	c.PutSession(session.SessionEntry{
+		Token:     "tok-active",
+		Username:  "bob",
+		Cookie:    "cookie-active",
+		ExpiresAt: now.Add(time.Minute),
+	})
+	if _, err := c.MintGameToken(1, "alice", "cookie-expired", now.Add(-time.Second), now); err != nil {
+		t.Fatalf("MintGameToken expired: %v", err)
+	}
+	gtActive, err := c.MintGameToken(2, "bob", "cookie-active", now.Add(time.Minute), now)
+	if err != nil {
+		t.Fatalf("MintGameToken active: %v", err)
+	}
+	// Put another expired session after MintGameToken to exercise PruneExpired directly.
+	c.PutSession(session.SessionEntry{
+		Token:     "tok-expired-2",
+		Username:  "alice",
+		Cookie:    "cookie-expired-2",
+		ExpiresAt: now.Add(-time.Second),
+	})
+
+	if removed := c.PruneExpired(now); removed != 2 {
+		t.Fatalf("expected 2 expired session entries pruned, got %d", removed)
+	}
+	if removed := c.PruneExpired(now); removed != 0 {
+		t.Fatalf("expected 0 entries pruned on second pass, got %d", removed)
+	}
+	if _, ok := c.GetByCookie("cookie-active", now); !ok {
+		t.Fatal("expected active cookie to remain")
+	}
+	if _, ok := c.GetGameToken(gtActive, now); !ok {
+		t.Fatal("expected active game token to remain")
+	}
+}

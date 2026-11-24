@@ -45,7 +45,70 @@ func newNoelBehavior(cat *gamedata.Catalog) *NoelBehavior {
 	}
 }
 
+func (n *NoelBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (n *NoelBehavior) IsReady() bool {
+	return n.ready != nil
+}
+
+func (n *NoelBehavior) syncCharges(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for _, spec := range []struct {
+		slot  int
+		count int
+		dl    arena.Deadline
+	}{
+		{1, n.eCount, n.eNextCharge},
+		{10, n.rCount, n.rNextCharge},
+	} {
+		cs, ok := self.Cooldowns.Get(spec.slot)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: spec.slot, SkillID: noelSlots[spec.slot]}
+			self.Cooldowns.Set(spec.slot, cs)
+		}
+		if cs.Charges == nil {
+			cs.Charges = &combatmath.Charges{Maximum: 3}
+		}
+		cs.Charges.Available = spec.count
+		if spec.dl.Active {
+			cs.NextCharge.Set(spec.dl.AtMS)
+		} else {
+			cs.NextCharge.Clear()
+		}
+	}
+}
+
+func (n *NoelBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := noelSlots[slot]
+	if !ok {
+		return nil
+	}
+	count := int8(-1)
+	var nextCharge int64
+	switch slot {
+	case 1:
+		count = int8(n.eCount)
+		if n.eNextCharge.Active {
+			nextCharge = n.eNextCharge.AtMS
+		}
+	case 10:
+		count = int8(n.rCount)
+		if n.rNextCharge.Active {
+			nextCharge = n.rNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), count, uint64(self.CooldownEnd(slot)), uint64(nextCharge), uint32(self.ID))
+	return &pkt
+}
+
 func (n *NoelBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	count := int8(-1)
 	var nextCharge int64
 	switch slot {
@@ -66,6 +129,17 @@ func (n *NoelBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, c
 func (n *NoelBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&n.eNextCharge, &n.rNextCharge)
 	n.ready = nil
+	if self.Cooldowns != nil {
+		for s, sk := range noelSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
+	n.syncCharges(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 329101, SourceID: self.ID}, nowMS)
 }
 
@@ -96,7 +170,14 @@ func (n *NoelBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _ *arena
 	if n.ready == nil || buff == nil {
 		return
 	}
-	if buff.EffectType == 35 || buff.EffectType == 66 {
+	row := buffRow(a.Catalog, buff.TemplateID)
+	et := rowInt(row, "nEffectType", 0)
+	mask := rowInt(row, "fEffectValB", 0)
+	slotBit := 8
+	if n.ready.slot == 1 {
+		slotBit = 2
+	}
+	if (et == 35 || et == 66) && (mask == 0 || (mask&slotBit) != 0) {
 		n.Interrupt(a, self, "cc", nowMS)
 	}
 }
@@ -105,19 +186,21 @@ func (n *NoelBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 	for n.eNextCharge.Active && n.eNextCharge.AtMS <= nowMS {
 		n.eCount = min(3, n.eCount+1)
 		if n.eCount < 3 {
-			n.eNextCharge.Set(n.eNextCharge.AtMS + skillCooldown(a, 6000))
+			n.eNextCharge.Set(n.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 		} else {
 			n.eNextCharge.Clear()
 		}
+		n.syncCharges(self)
 		n.emitCD(a, self, 1, false)
 	}
 	for n.rNextCharge.Active && n.rNextCharge.AtMS <= nowMS {
 		n.rCount = min(3, n.rCount+1)
 		if n.rCount < 3 {
-			n.rNextCharge.Set(n.rNextCharge.AtMS + skillCooldown(a, 6000))
+			n.rNextCharge.Set(n.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 		} else {
 			n.rNextCharge.Clear()
 		}
+		n.syncCharges(self)
 		n.emitCD(a, self, 10, false)
 	}
 	if n.ready != nil && self.SkillSealed(a, n.ready.slot, nowMS) {
@@ -164,13 +247,21 @@ func (n *NoelBehavior) applyGiftReward(a *arena.Arena, self, target *arena.TankA
 		target.AddBuffShield(a, 329114, decMulStr(a.DecCtx, target.MaxHP, "0.2"), self, 0, false, nowMS)
 	}
 	if self.Alive && self.Generation == gen && !self.InStasis(nowMS) {
-		for _, dl := range []*arena.Deadline{&n.eNextCharge, &n.rNextCharge} {
-			if dl.Active && dl.AtMS > 0 {
-				rem := max64(0, dl.AtMS-nowMS-500)
+		for _, pair := range []struct {
+			slot int
+			dl   *arena.Deadline
+		}{
+			{1, &n.eNextCharge},
+			{10, &n.rNextCharge},
+		} {
+			if pair.dl.Active && pair.dl.AtMS > 0 {
+				rem := max64(0, pair.dl.AtMS-nowMS-500)
 				if tmpl == 329105 {
 					rem = pycompat.Round(float64(rem) * 0.8)
 				}
-				dl.Set(nowMS + rem)
+				pair.dl.Set(nowMS + rem)
+				n.syncCharges(self)
+				n.emitCD(a, self, pair.slot, false)
 			}
 		}
 		if end := self.CooldownEnd(2); end > 0 {
@@ -179,10 +270,8 @@ func (n *NoelBehavior) applyGiftReward(a *arena.Arena, self, target *arena.TankA
 				rem = pycompat.Round(float64(rem) * 0.8)
 			}
 			self.SetCooldown(2, 329301, nowMS+rem)
+			n.emitCD(a, self, 2, false)
 		}
-		n.emitCD(a, self, 1, false)
-		n.emitCD(a, self, 10, false)
-		n.emitCD(a, self, 2, false)
 	}
 }
 
@@ -230,7 +319,7 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			if !tgt.Alive || tgt.IsUntargetable(a, nowMS) || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
 				continue
 			}
-			if tgt.TankID == 20017 || tgt.TankID == 20006 || tgt.TankID == 329303 {
+			if _, isNoelBox := tgt.Behavior.(*NoelBoxBehavior); isNoelBox || tgt.TankID == 20017 || tgt.TankID == 20006 || tgt.TankID == 329303 {
 				continue
 			}
 			if h, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, 84.0); ok {
@@ -245,6 +334,11 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			}
 		}
 		for _, c := range contacts {
+			if c.tgt.Camp != self.Camp && self.ProjectileBlockedInArena(a, c.tgt, proj.Basic, nowMS) {
+				a.UnregisterProjectile(proj.ID)
+				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+				return true
+			}
 			proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.tgt.ID, Generation: c.tgt.Generation})
 			if c.tgt.Camp == self.Camp {
 				_, _ = c.tgt.RestoreHP(a, proj.Raw, self, nowMS)
@@ -275,6 +369,15 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 				a.UnregisterProjectile(proj.ID)
 				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 				return true
+			}
+			for _, tgt := range a.ActorsInOrder() {
+				if tgt.Alive && tgt.Camp != self.Camp && !tgt.IsUntargetable(a, nowMS) {
+					if _, hit := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); hit && self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
+						a.UnregisterProjectile(proj.ID)
+						a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+						return true
+					}
+				}
 			}
 		}
 		if nowMS >= proj.Finish.AtMS {
@@ -377,6 +480,7 @@ func (n *NoelBehavior) spawnBox(a *arena.Arena, owner, target *arena.TankActor, 
 	boxBeh.lastHold.Set(nowMS)
 	a.RegisterDeadline(&boxBeh.lastHold)
 
+	a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(box.ID), 329303, int16(target.Position.X), int16(target.Position.Y), 6000, uint8(box.Camp), 6000, uint32(owner.ID)))
 	box.ApplyBuff(a, arena.BuffSpec{TemplateID: 329303, SourceID: box.ID}, nowMS)
 	for _, tmpl := range []int{329305, 329306, 329304} {
 		target.ApplyBuff(a, arena.BuffSpec{TemplateID: tmpl, SourceID: owner.ID, DurationMS: 8000, HasDuration: true}, nowMS)
@@ -399,30 +503,30 @@ func (n *NoelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	if !ok {
 		return false
 	}
-	if self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
-		return true
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+		return false
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
 	if start == dest {
-		return true
+		return false
 	}
 	if req.Slot == 1 && n.eCount == 0 {
-		return true
+		return false
 	}
 	if req.Slot == 10 && n.rCount == 0 {
-		return true
+		return false
 	}
 
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	var cdMS int64
 	switch req.Slot {
 	case 0:
-		cdMS = self.FireIntervalMS(a, nowMS)
+		cdMS = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
 	case 1, 10:
-		cdMS = skillCooldown(a, 1500)
+		cdMS = self.SkillCooldown(a, 1500, req.Slot)
 	case 2:
-		cdMS = skillCooldown(a, 25000)
+		cdMS = self.SkillCooldown(a, 25000, 2)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 
@@ -454,14 +558,15 @@ func (n *NoelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	if req.Slot == 1 {
 		n.eCount--
 		if !n.eNextCharge.Active {
-			n.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			n.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
 	} else {
 		n.rCount--
 		if !n.rNextCharge.Active {
-			n.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			n.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
 	}
+	n.syncCharges(self)
 
 	castDest := dest
 	if req.Slot == 10 {
@@ -545,6 +650,10 @@ func (b *NoelBoxBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec
 	return false
 }
 
+func (b *NoelBoxBehavior) HealBlocked(*arena.Arena, *arena.TankActor, int64) bool {
+	return true
+}
+
 func (b *NoelBoxBehavior) Cast(*arena.Arena, *arena.TankActor, arena.CastRequest, int64) bool {
 	return true
 }
@@ -559,6 +668,9 @@ func (b *NoelBoxBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, before
 			tgt.NoelBoxID = 0
 			for _, tmpl := range []int{329304, 329305, 329306} {
 				tgt.RemoveBuffByTemplate(a, tmpl, nowMS)
+			}
+			for _, slot := range tgt.Cooldowns.Keys() {
+				a.EmitPacket(tgt.CooldownPacket(a, slot, nowMS))
 			}
 			tgt.SyncSpeed(a, nowMS)
 		}

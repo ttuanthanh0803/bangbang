@@ -46,8 +46,52 @@ func NewLacLongQuanBehavior() arena.TankBehavior {
 	return &LacLongQuanBehavior{}
 }
 
-func (t *LacLongQuanBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.eSecondUntil, &t.eGapUntil, &t.passiveReadyAt)
+func (t *LacLongQuanBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *LacLongQuanBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range lacSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+func (t *LacLongQuanBehavior) CooldownPacket(a *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := lacSlots[slot]
+	if !ok {
+		return nil
+	}
+	endMS := self.CooldownEnd(slot)
+	if slot == 0 && t.form != nil {
+		skill = 387311
+	}
+	if slot == 1 && t.eSecondUntil.Active && nowMS < t.eSecondUntil.AtMS {
+		skill = 387231
+		endMS = t.eGapUntil.AtMS
+	}
+	if slot == 2 && t.form != nil {
+		skill = 387321
+		if self.HasBuff(387313, nowMS) {
+			for _, b := range self.Buffs.Values() {
+				if b.TemplateID == 387313 && b.Stacks >= 4 {
+					skill = 387331
+				}
+			}
+		}
+		if !t.form.used {
+			endMS = 0
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, endMS)), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *LacLongQuanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -77,10 +121,12 @@ func (t *LacLongQuanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot
 }
 
 func (t *LacLongQuanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eSecondUntil, &t.eGapUntil, &t.passiveReadyAt)
 	t.dash, t.form = nil, nil
 	t.eSecondUntil.Clear()
 	t.eGapUntil.Clear()
 	t.passiveReadyAt.Clear()
+	t.syncCooldownSlots(self)
 	self.AddBuffShield(a, 387101, decMulStr(a.DecCtx, self.MaxHP, "0.15"), self, -1, false, nowMS)
 	for _, s := range []int{0, 1, 2} {
 		t.emitCD(a, self, s, true, nowMS)
@@ -115,7 +161,7 @@ func (t *LacLongQuanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _
 		removeBuffIDs(a, self, nowMS, 387201, 387206)
 	}
 	if !self.Alive && t.form != nil {
-		self.SetCooldown(2, 387301, nowMS+skillCooldown(a, 30000))
+		self.SetCooldown(2, 387301, nowMS+self.SkillCooldown(a, 30000, 2))
 		t.form = nil
 	}
 	self.SyncSpeed(a, nowMS)
@@ -243,7 +289,7 @@ func (t *LacLongQuanBehavior) stepDash(a *arena.Arena, ownerID int, cast *lacDas
 				o := ptFromInt(tgt.PrepareDisplacement(ar, dueMS, true, false))
 				d := tgt.MoveDestination(ar, o, aimedPoint(o, geometry.Point{X: o.X + cast.dx, Y: o.Y + cast.dy}, cast.distance, true), dueMS)
 				if d != intPoint(o) {
-					dur := tgt.SetMotion(ar, o, ptFromInt(d), cast.speed, 0, 1, dueMS)
+					dur := tgt.SetMotion(ar, o, ptFromInt(d), cast.speed, 8, 1, dueMS)
 					tgt.ForcedUntil.Set(dueMS + dur)
 					if tgt.Motion != nil {
 						emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), int16(cast.speed), 1)
@@ -326,11 +372,14 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	if slot == 10 {
 		bestD := math.Inf(1)
 		bestNPC := true
-		for _, cand := range areaEnemyTargets(a, self, start, 192, nowMS) {
-			if !a.TeamVisible(self, cand, nowMS) {
+		for _, cand := range a.ActorsInOrder() {
+			if !cand.Alive || cand.Camp == self.Camp || cand.IsUntargetable(a, nowMS) {
 				continue
 			}
 			d := geometry.Dist(start, cand.PositionAt(nowMS))
+			if d > 192 || !a.TeamVisible(self, cand, nowMS) {
+				continue
+			}
 			if rTarget == nil || (!cand.IsNPC && bestNPC) || (cand.IsNPC == bestNPC && (d < bestD || (d == bestD && cand.ID < rTarget.ID))) {
 				rTarget = cand
 				bestD = d
@@ -344,8 +393,10 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	if slot == 0 {
-		self.SetCooldown(0, 387100, nowMS+self.FireIntervalMS(a, nowMS))
-		t.emitCD(a, self, 0, false, nowMS)
+		self.SetCooldown(0, 387100, nowMS+self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0))
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		sk := 387100
 		raw := power
 		if t.form != nil {
@@ -364,7 +415,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	}
 	if !second && !wave {
 		baseCD := map[int]int64{1: 8000, 2: 30000, 10: 6000}[slot]
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	skill := skillID
 	if second {
@@ -394,7 +445,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			spd = 600.0
 		}
 		end := ptFromInt(self.MoveDestination(a, bOrigin, aimedPoint(bOrigin, dest, dist, false), nowMS))
-		dur := self.SetMotion(a, bOrigin, end, spd, 0, 1, nowMS)
+		dur := self.SetMotion(a, bOrigin, end, spd, 8, 1, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		dash := &lacDash{
 			motion:     self.Motion,
@@ -427,7 +478,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		form.end.Set(nowMS + 8000)
 		a.RegisterDeadline(&form.end)
 		t.form = form
-		self.SetCooldown(2, 387301, form.end.AtMS+skillCooldown(a, 30000))
+		self.SetCooldown(2, 387301, form.end.AtMS+self.SkillCooldown(a, 30000, 2))
 		applyBuffIDs(a, self, self, nowMS, 387301, 387302, 387303, 387304)
 		a.Queue(form.end.AtMS, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
@@ -435,7 +486,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 				return
 			}
 			t.form = nil
-			cur.SetCooldown(2, 387301, dueMS+skillCooldown(ar, 30000))
+			cur.SetCooldown(2, 387301, dueMS+cur.SkillCooldown(ar, 30000, 2))
 			removeBuffIDs(ar, cur, dueMS, 387301, 387302, 387303, 387304, 387318)
 			t.emitCD(ar, cur, 0, true, dueMS)
 			t.emitCD(ar, cur, 2, true, dueMS)

@@ -35,6 +35,14 @@ func (g *timeGuardianBehavior) SpeedOverride(a *arena.Arena, self *arena.TankAct
 	return 0, true
 }
 
+func (g *timeGuardianBehavior) RejectBuff(_ *arena.Arena, _ *arena.TankActor, spec arena.BuffSpec, _ int64) bool {
+	return spec.TemplateID == 50353
+}
+
+func (g *timeGuardianBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, _ int64) {
+	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
+}
+
 func (g *timeGuardianBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	applyBuffIDs(a, self, self, nowMS, 389402, 389403)
 	g.step(a, self.ID, nowMS+1000)
@@ -50,7 +58,7 @@ func (g *timeGuardianBehavior) step(a *arena.Arena, selfID int, atMS int64) {
 		if nextHP.Sign() < 0 {
 			nextHP = zeroDecimal()
 		}
-		cur.CommitHP(ar, nextHP, cur, false, dueMS)
+		cur.CommitHP(ar, nextHP, nil, false, dueMS)
 		if !cur.Alive || ar.Finished() {
 			return
 		}
@@ -81,12 +89,21 @@ func NewTimeGoddessBehavior() arena.TankBehavior {
 	return &TimeGoddessBehavior{}
 }
 
-func (t *TimeGoddessBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.combatUntil)
+func (t *TimeGoddessBehavior) HandlesSlot0Cast() bool { return true }
+
+// CooldownPacket builds MsgSBattleCooldown (1572) matching Python _cooldown(slot).
+func (t *TimeGoddessBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := timeGoddessSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
 }
 
-func (t *TimeGoddessBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	emitCooldownSlot(a, self, timeGoddessSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
+// AddResource implements arena.ResourceProvider for TimeGoddess energy.
+func (t *TimeGoddessBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
 }
 
 func (t *TimeGoddessBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
@@ -106,6 +123,7 @@ func (t *TimeGoddessBehavior) resource(a *arena.Arena, self *arena.TankActor, de
 }
 
 func (t *TimeGoddessBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.combatUntil)
 	self.MP = 100
 	t.combatUntil.Set(nowMS)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
@@ -152,10 +170,11 @@ func (t *TimeGoddessBehavior) impact(a *arena.Arena, self, target *arena.TankAct
 			continue
 		}
 		dist := math.Min(720.0, geometry.Dist(proj.Start, en.PositionAt(nowMS)))
-		factor := decAdd(a.DecCtx, pycompat.MustDecimal("0.5"), pycompat.MustDecimal(strconv.FormatFloat(dist/1440.0, 'f', -1, 64)))
+		factor := decAdd(a.DecCtx, pycompat.MustDecimal("0.5"), pycompat.MustDecimal(strconv.FormatFloat(dist/1440.0, 'g', -1, 64)))
 		_, _ = self.Damage(a, en, decMul(a.DecCtx, proj.Power, factor), arena.DamageOptions{
 			School:           combatmath.SchoolEnergy,
 			Basic:            true,
+			IgnoreReductions: dist >= 720.0,
 			SkillID:          389100,
 			SourceGeneration: proj.SourceGeneration,
 			HasSourceGen:     true,
@@ -184,9 +203,10 @@ func (t *TimeGoddessBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 	if proj.SkillTemplate != 389100 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
-	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
-	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	denom := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
+	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/denom)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
+	proj.Pos = end
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, cand := range a.ActorsInOrder() {
@@ -201,7 +221,7 @@ func (t *TimeGoddessBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 		}
 	}
 	if best != nil {
-		if best.Camp != self.Camp && a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if best.Camp != self.Camp && (self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) || a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS)) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -256,11 +276,10 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	cdMS := self.FireIntervalMS(a, nowMS)
 	if slot != 0 {
-		cdMS = skillCooldown(a, map[int]int64{1: 8000, 2: 30000, 10: 8000}[slot])
+		cdMS = self.SkillCooldown(a, map[int]int64{1: 8000, 2: 30000, 10: 8000}[slot], slot)
 	}
 	self.SetCooldown(slot, skillID, nowMS+cdMS)
 	t.combatUntil.Set(nowMS + 4000)
-	t.emitCD(a, self, slot)
 	ownerID := self.ID
 	if slot == 0 || slot == 1 {
 		raw := power
@@ -310,10 +329,15 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 				if nhp.Cmp(a2.MaxHP) > 0 {
 					nhp = a2.MaxHP
 				}
-				a2.CommitHP(ar, nhp, cur, false, dueMS)
+				a2.CommitHP(ar, nhp, nil, false, dueMS)
 				applyBuffIDs(ar, cur, a2, dueMS, 389302)
 			})
 			applyBuffIDs(a, self, ally, nowMS, 389301, 389305)
+			if ally.TankID != 10000104 && ally.TankID != 10000060 {
+				if rp, ok := ally.Behavior.(arena.ResourceProvider); ok {
+					rp.AddResource(a, ally, 100, nowMS)
+				}
+			}
 		}
 		applyBuffIDs(a, self, self, nowMS, 389304)
 		return true
@@ -322,18 +346,30 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		TankID:   self.TankID,
 		Level:    self.TankLevel,
 		Camp:     self.Camp,
+		Name:     "Thủ Hộ Thời Gian",
 		Position: intPoint(dest),
 		IsNPC:    true,
 		Behavior: &timeGuardianBehavior{ownerID: self.ID, ownerGen: self.Generation, egAtk: power},
 	}, nowMS)
 	if err == nil && g != nil {
-		g.RemoveBuffByTemplate(a, 50353, nowMS)
-		for _, s := range []int{0, 1, 2, 10} {
+		for _, s := range g.Cooldowns.Keys() {
 			g.Cooldowns.Delete(s)
 		}
-		g.MaxHP = decMulStr(a.DecCtx, self.MaxHP, "0.5")
-		g.HP = g.MaxHP
+		hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
+		g.MaxHP = hp
+		g.HP = hp
 		g.LastSpeed = 0
+		g.LastInterval = 1000
+		for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+			g.Stats[k] = self.CombatStat(a, k, nowMS).String()
+		}
+		g.Stats["iHp"] = hp.String()
+		g.Stats["iSpeed"] = "0"
+		g.Stats["iFireInterv"] = "1000"
+		g.Stats["nFireRange"] = "0"
+		sp := intPoint(dest)
+		hpCeil, _ := a.DecCtx.CeilInt64(hp)
+		a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(g.ID), 389401, int16(sp.X), int16(sp.Y), int32(hpCeil), uint8(g.Camp), int32(hpCeil), uint32(self.ID)))
 	}
 	return true
 }

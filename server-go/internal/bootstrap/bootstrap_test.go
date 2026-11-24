@@ -73,6 +73,20 @@ func TestBootstrapHealthAndGracefulShutdown(t *testing.T) {
 	if body.UptimeMS != 250 {
 		t.Fatalf("uptime_ms = %d, want 250", body.UptimeMS)
 	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff (WrapWithHardening wired)", got)
+	}
+
+	for _, ep := range []string{"/healthz", "/readyz", "/metrics"} {
+		r2, err := http.Get("http://" + addr + ep)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", ep, err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", ep, r2.StatusCode)
+		}
+	}
 
 	cancel()
 	select {

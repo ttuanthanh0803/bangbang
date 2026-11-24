@@ -26,6 +26,21 @@ func (r *Reader) Remaining() int {
 	return len(r.data) - r.pos
 }
 
+// RemainingBytes returns the unread slice of data.
+func (r *Reader) RemainingBytes() []byte {
+	return r.data[r.pos:]
+}
+
+// AllZeroBytes reports whether every byte in b is 0.
+func AllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Offset returns the current byte offset within the buffer.
 func (r *Reader) Offset() int {
 	return r.pos

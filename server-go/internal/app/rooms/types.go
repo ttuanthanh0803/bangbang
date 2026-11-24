@@ -159,6 +159,7 @@ type RoomConfig struct {
 	Name        string
 	MapID       int
 	Mode        int
+	ModeKey     string
 	RoomType    int // 2=casual shared, 9=ranked
 	Ranked      bool
 	Camp        int // Owner initial camp (1 or 2)
@@ -186,20 +187,20 @@ type SeatView struct {
 
 // RoomView represents the public rooms-v1 room snapshot returned to clients.
 type RoomView struct {
-	RoomID     uint32         `json:"room_id"`
-	Code       string         `json:"code"`
-	OwnerID    int64          `json:"owner_id"`
-	Revision   int            `json:"revision"`
-	Phase      Phase          `json:"phase"`
-	Ranked     bool           `json:"ranked"`
-	MapID      int            `json:"map_id"`
-	Mode       int            `json:"mode"`
-	Name       string         `json:"name"`
-	RoomType   int            `json:"room_type"`
+	RoomID     uint32            `json:"room_id"`
+	Code       string            `json:"code"`
+	OwnerID    int64             `json:"owner_id"`
+	Revision   int               `json:"revision"`
+	Phase      Phase             `json:"phase"`
+	Ranked     bool              `json:"ranked"`
+	MapID      int               `json:"map_id"`
+	Mode       int               `json:"mode"`
+	Name       string            `json:"name"`
+	RoomType   int               `json:"room_type"`
 	BotAICamps map[string]string `json:"bot_ai_camps"`
-	Seats      []SeatView     `json:"seats"`
-	HumanCount int            `json:"human_count"`
-	BotCount   int            `json:"bot_count"`
+	Seats      []SeatView        `json:"seats"`
+	HumanCount int               `json:"human_count"`
+	BotCount   int               `json:"bot_count"`
 }
 
 // MemberData captures one human seat together with frozen PeerProfile and runtime object ID.
@@ -292,13 +293,14 @@ type LoadedRate struct {
 
 // BarrierResult is produced exactly once when a room transitions from loading into active battle.
 type BarrierResult struct {
-	RoomID       uint32
-	SceneID      uint32
-	MatchUUID    string
-	Ranked       bool
-	Room         RoomData
-	HumanIDs     []int64
-	LoadedRates  []LoadedRate
+	RoomID      uint32
+	SceneID     uint32
+	MatchUUID   string
+	Ranked      bool
+	Room        RoomData
+	HumanIDs    []int64
+	LoadedRates []LoadedRate
+	OpenedNow   bool
 }
 
 // PeerEvent notifies the transport bridge of asynchronous control/phase updates for one peer.

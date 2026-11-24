@@ -111,3 +111,33 @@ ON CONFLICT (profile_id, setting_key) DO UPDATE SET
 SELECT profile_id, setting_key, value, updated_at
 FROM profile_settings
 WHERE profile_id = $1;
+
+-- name: CheckProfileNameExists :one
+SELECT EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profile_id != $1 AND LOWER(name) = LOWER($2)
+)::boolean;
+
+-- name: UpdateProfileName :exec
+UPDATE profiles
+SET name = $2, updated_at = NOW()
+WHERE profile_id = $1;
+
+-- name: UpdateProfileSelectedTank :exec
+UPDATE profiles
+SET selected_tank_uuid = $2,
+    tank_id = $3,
+    tank_level = $4,
+    tank_strength = $5,
+    tank_ext = $6,
+    halo_id = $7,
+    skin_frame_type = $8,
+    updated_at = NOW()
+WHERE profile_id = $1;
+
+-- name: ListInventoryItemsByProfileAndContainer :many
+SELECT *
+FROM inventory_items
+WHERE profile_id = $1 AND container = $2
+ORDER BY slot_no ASC;
+

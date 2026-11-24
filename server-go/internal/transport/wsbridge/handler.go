@@ -58,6 +58,7 @@ type Handler struct {
 	logger       *slog.Logger
 
 	mu          sync.Mutex
+	closed      bool
 	activeByIP  map[string]int
 	connectHist map[string][]time.Time
 	sessions    map[*session.ClientSession]struct{}
@@ -110,6 +111,11 @@ func (h *Handler) RegisterCleanup(cs *session.ClientSession, fn func()) {
 		return
 	}
 	h.mu.Lock()
+	if _, ok := h.sessions[cs]; !ok {
+		h.mu.Unlock()
+		fn()
+		return
+	}
 	h.cleanupCbs[cs] = append(h.cleanupCbs[cs], fn)
 	h.mu.Unlock()
 }
@@ -117,6 +123,7 @@ func (h *Handler) RegisterCleanup(cs *session.ClientSession, fn func()) {
 // CloseAll disconnects all active WebSocket client sessions and waits for their goroutines to exit.
 func (h *Handler) CloseAll() {
 	h.mu.Lock()
+	h.closed = true
 	list := make([]*session.ClientSession, 0, len(h.sessions))
 	for cs := range h.sessions {
 		list = append(list, cs)
@@ -186,7 +193,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Username:     entry.Username,
 		Cache:        h.cache,
 	})
-	h.trackSession(cs)
+	if !h.trackSession(cs) {
+		cs.Close(websocket.StatusGoingAway, "Server shutting down")
+		cs.Wait()
+		h.releaseIPSlot(ip)
+		return
+	}
 
 	// Send the Flash CNetConnection 0x0000 header expected by www/html5/sixcube.js on connect.
 	if err := cs.Send(protocol.HandshakeBytes); err != nil {
@@ -198,6 +210,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	guard := NewNativeGuard(role, entry.Username, h.lookup)
 	cs.StartRead(func(payload []byte) (websocket.StatusCode, string, error) {
+		if _, stillActive, resolveErr := h.auth.ResolveCookie(cs.Context(), cookieVal); resolveErr != nil {
+			return websocket.StatusInternalError, "Session service unavailable", resolveErr
+		} else if !stillActive {
+			return websocket.StatusPolicyViolation, "Web session expired", context.Canceled
+		}
 		frames, feedErr := guard.Feed(cs.Context(), payload)
 		if feedErr != nil {
 			if ge, ok := feedErr.(*GuardError); ok {
@@ -260,10 +277,14 @@ func (h *Handler) releaseIPSlot(ip string) {
 	h.mu.Unlock()
 }
 
-func (h *Handler) trackSession(cs *session.ClientSession) {
+func (h *Handler) trackSession(cs *session.ClientSession) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
 	h.sessions[cs] = struct{}{}
-	h.mu.Unlock()
+	return true
 }
 
 func (h *Handler) untrackSession(cs *session.ClientSession, ip string) {

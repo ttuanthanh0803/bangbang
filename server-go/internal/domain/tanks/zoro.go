@@ -53,8 +53,18 @@ func NewZoroBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *ZoroBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.spaceNextCharge)
+func (t *ZoroBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *ZoroBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *ZoroBehavior) syncSpaceCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	if cs, ok := self.Cooldowns.Get(2); ok && cs != nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3, Available: t.spaceCount}
+		cs.NextCharge = t.spaceNextCharge
+	}
 }
 
 func (t *ZoroBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -62,13 +72,35 @@ func (t *ZoroBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	var next int64
 	if slot == 2 {
 		cnt = int8(t.spaceCount)
-		next = t.spaceNextCharge.AtMS
+		if t.spaceNextCharge.Active {
+			next = t.spaceNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, zoroSlots[slot], slot, cnt, self.CooldownEnd(slot), next, false)
 }
 
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including Space charge state on slot 2.
+func (t *ZoroBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := zoroSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 2 {
+		cnt = int8(t.spaceCount)
+		if t.spaceNextCharge.Active {
+			next = uint64(t.spaceNextCharge.AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(self.CooldownEnd(slot)), next, uint32(self.ID))
+	return &pkt
+}
+
 func (t *ZoroBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.spaceNextCharge)
 	t.reflections = nil
+	t.syncSpaceCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 351101)
 }
 
@@ -102,8 +134,13 @@ func (t *ZoroBehavior) basicHit(a *arena.Arena, self, target *arena.TankActor, p
 	mk := t.marks[target.ID]
 	marked := mk != nil && mk.end.AtMS > nowMS && mk.targetGeneration == target.Generation && target.HasBuff(351112, nowMS) && target.BuffSource(351112) == self.ID
 	_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
-		School: combatmath.SchoolPhysical,
-		Basic:  true,
+		School:           combatmath.SchoolPhysical,
+		SkillID:          proj.SkillTemplate,
+		Basic:            true,
+		BulletID:         proj.ID,
+		AttackerAP:       proj.AttackerAP,
+		SourceGeneration: proj.SourceGeneration,
+		HasSourceGen:     true,
 	}, nowMS)
 	if marked && self.Alive && self.Generation == proj.SourceGeneration && self.Generation == mk.generation {
 		t.applyMark(a, self, target, mk.generation, nowMS)
@@ -114,6 +151,7 @@ func (t *ZoroBehavior) basicHit(a *arena.Arena, self, target *arena.TankActor, p
 		}
 		if t.spaceNextCharge.Active {
 			t.spaceNextCharge.Set(max64(nowMS, t.spaceNextCharge.AtMS-500))
+			t.syncSpaceCharge(self)
 			t.emitCD(a, self, 2)
 		}
 	}
@@ -123,8 +161,13 @@ func (t *ZoroBehavior) skillHit(a *arena.Arena, self, target *arena.TankActor, p
 	missing := decSub(a.DecCtx, target.MaxHP, target.HP)
 	t.applyMark(a, self, target, proj.SourceGeneration, nowMS)
 	_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
-		School:    combatmath.SchoolPhysical,
-		Reflected: proj.Reflected,
+		School:           combatmath.SchoolPhysical,
+		SkillID:          proj.SkillTemplate,
+		BulletID:         proj.ID,
+		Reflected:        proj.Reflected,
+		AttackerAP:       proj.AttackerAP,
+		SourceGeneration: proj.SourceGeneration,
+		HasSourceGen:     true,
 	}, nowMS)
 	if proj.SkillTemplate == 351301 {
 		dealSchoolDamage(a, self, target, decMulStr(a.DecCtx, missing, "0.05"), combatmath.SchoolTrue, 351301, nowMS)
@@ -149,9 +192,29 @@ func (t *ZoroBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	return false
 }
 
-func (t *ZoroBehavior) ReflectProjectile(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
-	if proj.Reflected {
+// AbsorbProjectile implements arena.ProjectileAbsorber for Zoro's Space reflect buff (351401).
+func (t *ZoroBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool {
+	if !self.HasBuff(351401, nowMS) || self.IsUntargetable(a, nowMS) {
 		return false
+	}
+	hitFrac, hit := arena.ActorContact(start, end, self, prevMS, nowMS, geometry.TankContactRadius)
+	if !hit {
+		return false
+	}
+	if !proj.ThroughWalls {
+		if wf, ok := a.Map.WallContact(start, end, 0, nil, true); ok && wf <= hitFrac {
+			return false
+		}
+	}
+	if proj.SkillTemplate != 352501 {
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wf, ok := geometry.RectContact(start, end, water, 0); ok && wf <= hitFrac {
+				return false
+			}
+		}
+	}
+	if proj.Reflected {
+		return true
 	}
 	req := &zoroReflect{generation: self.Generation, power: self.CombatStat(a, "iAttack", nowMS)}
 	req.end.Set(nowMS + 2000)
@@ -163,6 +226,9 @@ func (t *ZoroBehavior) ReflectProjectile(a *arena.Arena, self *arena.TankActor, 
 			return
 		}
 		t.reflections = append(t.reflections, req)
+		if cur.Human {
+			ar.EmitPacket(arena.Packet{MsgID: 1590, ViewerID: cur.ID})
+		}
 	})
 	return true
 }
@@ -224,15 +290,21 @@ func (t *ZoroBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 		for t.spaceCount < 3 && nowMS >= t.spaceNextCharge.AtMS {
 			t.spaceCount++
 			if t.spaceCount < 3 {
-				t.spaceNextCharge.Set(t.spaceNextCharge.AtMS + skillCooldown(a, 10000))
+				t.spaceNextCharge.Set(t.spaceNextCharge.AtMS + self.SkillCooldown(a, 10000, -1))
 			} else {
 				t.spaceNextCharge.Clear()
 			}
 		}
+		t.syncSpaceCharge(self)
 		t.emitCD(a, self, 2)
 	}
 	if (t.ready != nil && self.SkillSealed(a, 1, nowMS)) || (self.HasBuff(351401, nowMS) && self.SkillSealed(a, 10, nowMS)) {
 		t.Interrupt(a, self, "sealed", nowMS)
+	}
+	for k, mk := range t.marks {
+		if mk.end.AtMS <= nowMS {
+			delete(t.marks, k)
+		}
 	}
 }
 
@@ -249,14 +321,17 @@ func (t *ZoroBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 10000, 2: 1500, 10: 10000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 2 {
 		t.spaceCount--
 		if !t.spaceNextCharge.Active {
-			t.spaceNextCharge.Set(nowMS + skillCooldown(a, 10000))
+			t.spaceNextCharge.Set(nowMS + self.SkillCooldown(a, 10000, -1))
 		}
+		t.syncSpaceCharge(self)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	if slot == 0 {
 		scatter := self.HasBuff(351204, nowMS) && t.scatterCount > 0
 		if scatter {
@@ -266,8 +341,10 @@ func (t *ZoroBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			}
 		}
 		angles := []float64{0}
+		var sharedHits map[arena.ActorGenKey]struct{}
 		if scatter {
 			angles = []float64{-15, 0, 15}
+			sharedHits = make(map[arena.ActorGenKey]struct{})
 		}
 		for _, off := range angles {
 			aim := angleStepDest(start, dest, off, 336)
@@ -277,6 +354,7 @@ func (t *ZoroBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				Basic:         true,
 				Raw:           power,
 				Start:         &start,
+				SharedHits:    sharedHits,
 			}, nowMS)
 		}
 		return true

@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -46,6 +47,7 @@ type assassinReady struct {
 // AssassinBehavior ports server/domain/actions/assassin_actions.py (10000048).
 type AssassinBehavior struct {
 	arena.BaseBehavior
+	borrowed        bool
 	spaceCount      int
 	spaceNextCharge arena.Deadline
 	ready           *assassinReady
@@ -58,6 +60,79 @@ func newAssassinBehavior(_ *gamedata.Catalog) *AssassinBehavior {
 		spaceCount: 3,
 		marks:      pycompat.NewOrderedMap[int, *assassinMark](4),
 	}
+}
+
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic slot-0 shots when Assassin rejects Cast(0).
+func (*AssassinBehavior) HandlesSlot0Cast() bool { return true }
+
+// SetBorrowedMode isolates borrowed E execution from Assassin passive state when piloted by Kakashi.
+func (as *AssassinBehavior) SetBorrowedMode(borrowed bool) {
+	as.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts active dash and mark deadlines during Arena.ShiftAll pause/resume
+// without double-shifting spaceNextCharge (already registered on Arena.Deadlines).
+func (as *AssassinBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if as.dash != nil {
+		as.dash.previous.Shift(deltaMS)
+	}
+	if as.marks != nil {
+		for _, mark := range as.marks.Values() {
+			if mark != nil {
+				mark.end.Shift(deltaMS)
+			}
+		}
+	}
+}
+
+func (as *AssassinBehavior) syncSpaceSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || as.borrowed {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(2)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 2, SkillID: assassinSlots[2]}
+		self.Cooldowns.Set(2, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = assassinSlots[2]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	cs.Charges.Available = as.spaceCount
+	if as.spaceNextCharge.Active {
+		cs.NextCharge.Set(as.spaceNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, reflecting Space recast (322311)
+// and Space charge count / next recharge timestamp.
+func (as *AssassinBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sid, ok := assassinSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 2 && !as.borrowed && self.HasBuff(322302, nowMS) {
+		pkt := arena.EncodeCooldown(322311, uint8(slot), -1, 0, 0, uint32(self.ID))
+		return &pkt
+	}
+	count := int8(-1)
+	var nextCharge int64
+	if slot == 2 && !as.borrowed {
+		count = int8(as.spaceCount)
+		if as.spaceNextCharge.Active {
+			nextCharge = as.spaceNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), count, uint64(self.CooldownEnd(slot)), uint64(nextCharge), uint32(self.ID))
+	return &pkt
 }
 
 func (as *AssassinBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -78,6 +153,9 @@ func (as *AssassinBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot i
 }
 
 func (as *AssassinBehavior) syncVisibility(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if as.borrowed {
+		return
+	}
 	types := self.BuffTypes(a, nowMS)
 	_, has26 := types[26]
 	_, has32 := types[32]
@@ -87,7 +165,7 @@ func (as *AssassinBehavior) syncVisibility(a *arena.Arena, self *arena.TankActor
 func (as *AssassinBehavior) isolated(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
 	selfPos := self.PositionAt(nowMS)
 	for _, other := range a.ActorsInOrder() {
-		if other.ID != self.ID && other.Alive && other.Camp == self.Camp && !other.IsNPC &&
+		if other.ID != self.ID && other.Alive && other.Camp == self.Camp && !other.IsMapObject &&
 			geometry.Dist(selfPos, other.PositionAt(nowMS)) <= 300.0 {
 			return false
 		}
@@ -96,7 +174,7 @@ func (as *AssassinBehavior) isolated(a *arena.Arena, self *arena.TankActor, nowM
 }
 
 func (as *AssassinBehavior) AttrBonus(_ *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
-	if attr == 1 && self.HasBuff(322101, nowMS) {
+	if !as.borrowed && attr == 1 && self.HasBuff(322101, nowMS) {
 		return pycompat.MustDecimal("-0.25")
 	}
 	return nil
@@ -114,7 +192,11 @@ func (as *AssassinBehavior) Speed(_ *arena.Arena, self *arena.TankActor, base fl
 }
 
 func (as *AssassinBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if as.borrowed {
+		return
+	}
 	a.RegisterDeadline(&as.spaceNextCharge)
+	as.syncSpaceSlot(self)
 	for _, tmpl := range []int{322102, 322103} {
 		self.ApplyBuff(a, arena.BuffSpec{TemplateID: tmpl, SourceID: self.ID}, nowMS)
 	}
@@ -126,6 +208,10 @@ func (as *AssassinBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS
 }
 
 func (as *AssassinBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if as.borrowed {
+		self.SyncSpeed(a, nowMS)
+		return
+	}
 	if as.dash != nil && self.Motion == nil {
 		as.endDash(a, self, nowMS)
 	}
@@ -139,16 +225,20 @@ func (as *AssassinBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS 
 	if as.spaceNextCharge.Active && nowMS >= as.spaceNextCharge.AtMS {
 		for as.spaceCount < 3 && nowMS >= as.spaceNextCharge.AtMS {
 			as.spaceCount++
-			as.spaceNextCharge.Set(as.spaceNextCharge.AtMS + skillCooldown(a, 6000))
+			as.spaceNextCharge.Set(as.spaceNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 		}
 		if as.spaceCount >= 3 {
 			as.spaceNextCharge.Clear()
 		}
+		as.syncSpaceSlot(self)
 		as.emitCD(a, self, 2, false, nowMS)
 	}
 }
 
 func (as *AssassinBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
+	if buff == nil {
+		return
+	}
 	if buff.TemplateID == 322201 {
 		for _, other := range []int{322202, 322203, 322204} {
 			self.RemoveBuffByTemplate(a, other, nowMS)
@@ -166,7 +256,9 @@ func (as *AssassinBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, bu
 	}
 	if buff.TemplateID == 322302 {
 		as.emitCD(a, self, 2, true, nowMS)
-		as.emitCD(a, self, 2, false, nowMS)
+		if a.ActiveCaster != self || a.CurrentSlot != 2 {
+			as.emitCD(a, self, 2, false, nowMS)
+		}
 	}
 	if buff.TemplateID == 322201 || buff.TemplateID == 322202 || buff.TemplateID == 322303 {
 		as.syncVisibility(a, self, nowMS)
@@ -227,8 +319,9 @@ func (as *AssassinBehavior) deal(a *arena.Arena, self, target *arena.TankActor, 
 	_, _ = self.Damage(a, target, decMul(a.DecCtx, raw, mult), arena.DamageOptions{
 		School:          school,
 		Basic:           basic,
-		CanCrit:         !critHandled && basic,
+		CanCrit:         basic,
 		Critical:        false,
+		CriticalHandled: critHandled,
 		CriticalDisplay: critHandled,
 	}, nowMS)
 	if a.Finished() {
@@ -254,7 +347,7 @@ func (as *AssassinBehavior) ownMark(target *arena.TankActor, nowMS int64) *assas
 }
 
 func (as *AssassinBehavior) applyMark(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive {
+	if !target.Alive || target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID, Harmful: target.Camp != self.Camp}, nowMS) {
 		return
 	}
 	for _, tmpl := range []int{322402, 322403, 322404, 322405, 322406, 322407, 322409} {
@@ -345,7 +438,7 @@ func (as *AssassinBehavior) basicHit(a *arena.Arena, self, target *arena.TankAct
 }
 
 func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
-	if proj.Kind == "dash" {
+	if proj.Kind != "bullet" {
 		return false
 	}
 	prevMS := proj.Previous.AtMS
@@ -354,6 +447,12 @@ func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 
 	type contactItem struct {
 		frac float64
@@ -364,21 +463,32 @@ func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 		if !tgt.Alive || tgt.Camp == self.Camp || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
 			continue
 		}
-		if frac, hit := geometry.CircleContact(start, end, tgt.PositionAt(prevMS), tgt.PositionAt(nowMS), geometry.TankContactRadius); hit {
+		if frac, hit := arena.ActorContact(start, end, tgt, prevMS, nowMS, geometry.TankContactRadius); hit {
 			contacts = append(contacts, contactItem{frac: frac, id: tgt.ID})
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].id < contacts[i].id) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
-	var wallFrac float64
-	var hasWall bool
+		return contacts[i].id < contacts[j].id
+	})
+	var staticFrac float64
+	var hasStaticWall bool
 	if proj.SkillTemplate == 322100 {
-		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, true)
+		staticFrac, hasStaticWall = a.Map.WallContact(start, end, 0, nil, true)
+	}
+	var waterFrac float64
+	var hasWaterWall bool
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		waterFrac, hasWaterWall = geometry.RectContact(start, end, water, 0)
+	}
+	hasWall := hasStaticWall || hasWaterWall
+	wallFrac := staticFrac
+	waterStopped := false
+	if hasWaterWall && (!hasStaticWall || waterFrac <= staticFrac) {
+		wallFrac = waterFrac
+		waterStopped = true
 	}
 	for _, c := range contacts {
 		if hasWall && c.frac >= wallFrac {
@@ -389,6 +499,11 @@ func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 			continue
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation})
+		if self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
 		if proj.SkillTemplate == 322100 {
 			as.basicHit(a, self, tgt, proj.Power, proj.SourceGeneration, nowMS, false, proj.Proc)
 			a.UnregisterProjectile(proj.ID)
@@ -401,7 +516,7 @@ func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	if nowMS >= finishMS || hasWall {
 		a.UnregisterProjectile(proj.ID)
 		su := a.QueueSceneUpdate()
-		if hasWall {
+		if hasWall && !waterStopped {
 			su.BlownBullets = append(su.BlownBullets, proj.ID)
 		} else {
 			su.ExpiredBullets = append(su.ExpiredBullets, proj.ID)
@@ -430,6 +545,7 @@ func (as *AssassinBehavior) startDash(a *arena.Arena, self *arena.TankActor, sta
 	as.dash = dash
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 50353, SourceID: self.ID}, nowMS)
 	a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(start.X), int16(start.Y)))
+	emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, kind)
 	actorID := self.ID
 	a.Queue(nowMS+min64(20, dur), func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(actorID)
@@ -460,7 +576,7 @@ func (as *AssassinBehavior) dashStep(a *arena.Arena, self *arena.TankActor, dash
 			if !tgt.Alive || tgt.Camp == self.Camp || hasGenKey(dash.hits, tgt.ID, tgt.Generation) {
 				continue
 			}
-			if _, hit := geometry.CircleContact(start, end, tgt.PositionAt(prevMS), tgt.PositionAt(nowMS), geometry.TankContactRadius); hit {
+			if _, hit := arena.ActorContact(start, end, tgt, prevMS, nowMS, geometry.TankContactRadius); hit {
 				dash.hits = append(dash.hits, arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation})
 				as.basicHit(a, self, tgt, dash.power, dash.generation, nowMS, true, dash.critical)
 				if a.Finished() {
@@ -495,11 +611,13 @@ func (as *AssassinBehavior) dashStep(a *arena.Arena, self *arena.TankActor, dash
 			self.RemoveBuffByTemplate(a, 322312, nowMS)
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: 322332, SourceID: self.ID}, nowMS)
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: 322341, SourceID: self.ID}, nowMS)
+			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 4)
 		} else {
 			tPos := tgt.PositionAt(nowMS)
 			if tPos != self.Motion.Dest {
 				dur := self.SetMotion(a, end, tPos, 720, 8, 3, nowMS)
 				self.ForcedUntil.Set(nowMS + dur)
+				emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
 			}
 		}
 	} else if nowMS >= self.Motion.End.AtMS {
@@ -524,7 +642,7 @@ func (as *AssassinBehavior) stabTarget(a *arena.Arena, self *arena.TankActor, st
 	}
 	var all []cand
 	for _, actor := range a.ActorsInOrder() {
-		if (actor.Camp != 1 && actor.Camp != 2) || actor.Camp == self.Camp || !actor.Alive || actor.IsNPC || actor.IsUntargetable(a, nowMS) {
+		if (actor.Camp != 1 && actor.Camp != 2) || actor.Camp == self.Camp || !actor.Alive || actor.IsNPC || actor.IsSummon || actor.NPCTemplateID != 0 || actor.IsUntargetable(a, nowMS) {
 			continue
 		}
 		types := actor.BuffTypes(a, nowMS)
@@ -598,6 +716,9 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 	if _, ok := assassinSlots[req.Slot]; !ok {
 		return false
 	}
+	if as.borrowed && req.Slot != 1 {
+		return true
+	}
 	recast := req.Slot == 2 && self.HasBuff(322302, nowMS)
 	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || (!recast && self.CooldownEnd(req.Slot) > nowMS) {
 		return true
@@ -609,13 +730,15 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		if self.HasBuff(322201, nowMS) {
 			return true
 		}
-		self.SetCooldown(1, 322201, nowMS+skillCooldown(a, 10000))
+		self.SetCooldown(1, 322201, nowMS+self.SkillCooldown(a, 10000, 1))
 		for _, tmpl := range []int{322201, 322202, 322203, 322204} {
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: tmpl, SourceID: self.ID}, nowMS)
 		}
 		as.scheduleWarn(a, self, self.Generation, self.BuffVersion(322201), nowMS)
 		as.syncVisibility(a, self, nowMS)
-		as.emitCD(a, self, 1, false, nowMS)
+		if a.ActiveCaster != self || a.CurrentSlot != 1 {
+			as.emitCD(a, self, 1, false, nowMS)
+		}
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 			Owner: uint32(self.ID), Target: uint32(self.ID), SkillID: 322201,
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(start.X), DY: int16(start.Y),
@@ -674,7 +797,7 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		return true
 	}
 	if req.Slot == 10 {
-		self.SetCooldown(10, 322401, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(10, 322401, nowMS+self.SkillCooldown(a, 8000, 10))
 		ready := &assassinReady{dest: dest, power: power, generation: self.Generation}
 		as.ready = ready
 		actorID := self.ID
@@ -697,7 +820,9 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		origin := self.PrepareDisplacement(a, nowMS, false, true)
 		self.Position = origin
 		self.Motion = nil
-		as.emitCD(a, self, 10, false, nowMS)
+		if a.ActiveCaster != self || a.CurrentSlot != 10 {
+			as.emitCD(a, self, 10, false, nowMS)
+		}
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 			Owner: uint32(self.ID), SkillID: 322401,
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
@@ -708,9 +833,10 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 	// Slot 2 initial roll.
 	as.spaceCount--
 	if !as.spaceNextCharge.Active {
-		as.spaceNextCharge.Set(nowMS + skillCooldown(a, 6000))
+		as.spaceNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 	}
-	self.SetCooldown(2, 322301, nowMS+skillCooldown(a, 1000))
+	self.SetCooldown(2, 322301, nowMS+self.SkillCooldown(a, 1000, 2))
+	as.syncSpaceSlot(self)
 	rollDest := ptFromInt(self.MoveDestination(a, start, geometry.PointAt(start, dest, 240.0/geometry.Dist(start, dest)), nowMS))
 	for _, tmpl := range []int{322302, 322303, 322304, 322305, 322306, 322307, 322311} {
 		spec := arena.BuffSpec{TemplateID: tmpl, SourceID: self.ID}
@@ -722,7 +848,9 @@ func (as *AssassinBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 	}
 	as.syncVisibility(a, self, nowMS)
 	as.emitCD(a, self, 2, true, nowMS)
-	as.emitCD(a, self, 2, false, nowMS)
+	if a.ActiveCaster != self || a.CurrentSlot != 2 {
+		as.emitCD(a, self, 2, false, nowMS)
+	}
 	ident := a.NewObjectID(arena.ObjectTypeBullet)
 	su := a.QueueSceneUpdate()
 	su.Fires = append(su.Fires, arena.FireEvent{

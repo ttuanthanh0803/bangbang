@@ -1,11 +1,15 @@
 package bots
 
 import (
+	"encoding/binary"
 	"math"
+	"sort"
 	"strconv"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
@@ -34,6 +38,7 @@ type ContactSample struct {
 	Objective          bool
 	Barrier            bool
 	Structure          bool
+	IsSummon           bool
 	BombCart           bool
 	TurretRect         geometry.Rect
 	EliteGuarded       bool
@@ -41,17 +46,39 @@ type ContactSample struct {
 	ControlRemainingMS int64 `arena:"non_deadline"`
 	ProjectileGuardMS  int64 `arena:"non_deadline"`
 	TrackStability     float64
+
+	// Per-tank delayed observation fields (bot_ai03..20.observation)
+	Marks            int
+	Controlled       bool
+	CCImmune         bool
+	NPCTarget        bool
+	HPRaw            float64
+	CopyTankID       int
+	MarkMatch        bool
+	Frozen           bool
+	Airborne         bool
+	TransformerE     bool
+	TransformerR     bool
+	TransformerCombo bool
+	DoraE            bool
+	DoraSpace        bool
+	CaoHeld          bool
+	ZhugeLift        bool
+	ZhugeWind        bool
+	TimeSleep        bool
+	MagnetoLift      bool
 }
 
 // Brain holds per-actor delayed memory, pathing state, and PRO execution state.
 type Brain struct {
 	controller *Controller
 
-	Generation   int
-	NoticeAt     arena.Deadline
-	RepathAt     arena.Deadline
-	AvoidUntil   arena.Deadline
-	RepairCheck  arena.Deadline
+	Generation        int
+	NoticeAt          arena.Deadline
+	RepathAt          arena.Deadline
+	AvoidUntil        arena.Deadline
+	AvoidRepathAt     arena.Deadline
+	RepairCheck       arena.Deadline
 	EliteRetreatUntil arena.Deadline
 
 	HasGoal bool
@@ -86,6 +113,9 @@ type Brain struct {
 
 // SetGoal updates Brain's current movement goal.
 func (b *Brain) SetGoal(pt geometry.Point) {
+	if !b.HasGoal || geometry.Dist(b.Goal, pt) > 96 {
+		b.RepathAt.Set(0)
+	}
 	b.HasGoal = true
 	b.Goal = pt
 }
@@ -125,6 +155,17 @@ func NewController(a *arena.Arena, defPolicy Policy, campPolicy map[int]Policy) 
 		campPolicy: cp,
 		defPolicy:  defPolicy,
 		brains:     make(map[int]*Brain, 10),
+	}
+	if a != nil {
+		a.SetGeometryChangeHook(func(_ *arena.Arena) {
+			if c.nav != nil {
+				c.nav.RemoveObstacles()
+			}
+			for _, br := range c.brains {
+				br.RepathAt.Set(0)
+				br.Path = nil
+			}
+		})
 	}
 	c.shiftAnchor.Set(0)
 	c.lastAnchorMS = 0
@@ -168,7 +209,7 @@ func (c *Controller) ensureBrain(a *arena.Arena, actor *arena.TankActor, nowMS i
 			LastPos:    make(map[int]geometry.Point, 8),
 		}
 		b.NoticeAt.Set(nowMS + int64(180+a.RNG.Intn(171)))
-		a.RegisterDeadline(&b.NoticeAt, &b.RepathAt, &b.AvoidUntil, &b.RepairCheck, &b.EliteRetreatUntil, &b.LastObsAt, &b.FirePlan.ObservedAt, &b.FirePlan.Contact.ObservedAt)
+		a.RegisterDeadline(&b.NoticeAt, &b.RepathAt, &b.AvoidUntil, &b.AvoidRepathAt, &b.RepairCheck, &b.EliteRetreatUntil, &b.LastObsAt, &b.FirePlan.ObservedAt, &b.FirePlan.Contact.ObservedAt)
 		c.brains[actor.ID] = b
 		return b
 	}
@@ -177,18 +218,31 @@ func (c *Controller) ensureBrain(a *arena.Arena, actor *arena.TankActor, nowMS i
 		b.NoticeAt.Set(nowMS + 250)
 		b.RepathAt.Set(0)
 		b.AvoidUntil.Set(0)
+		b.AvoidRepathAt.Set(0)
 		b.RepairCheck.Set(0)
 		b.EliteRetreatUntil.Set(0)
+		b.LastObsAt.Set(0)
 		b.HasGoal = false
 		b.HasRepairGoal = false
+		b.RepairBoxID = 0
 		b.HasTarget = false
 		b.Path = nil
 		b.Observations = nil
 		b.Bullets = nil
 		b.Hazards = nil
+		clear(b.LastPos)
 		b.RouteBlocker = nil
 		b.FirePlan.Active = false
+		b.FirePlan.Generation = 0
+		b.FirePlan.Contacts = nil
+		b.FirePlan.ObservedAt.Clear()
+		b.FirePlan.Contact.ObservedAt.Clear()
+		b.EliteNativeGoal = false
+		b.IsolatedContact = false
 		b.EliteTask = ""
+		b.HasHoldCenter = false
+		b.HoldRadius = 0
+		b.AdvanceIndex = 0
 	}
 	return b
 }
@@ -224,6 +278,17 @@ func (c *Controller) syncDeadlineShift() {
 	c.lastAnchorMS = c.shiftAnchor.AtMS
 }
 
+// SetModeStates updates live game mode states for TeamDirector coordination.
+func (c *Controller) SetModeStates(occupy *modes.OccupyState, base *modes.BaseState, escort *modes.EscortState, cow *modes.CowState, scores [3]int) {
+	if c != nil {
+		c.teamwork.Occupy = occupy
+		c.teamwork.Base = base
+		c.teamwork.Escort = escort
+		c.teamwork.Cow = cow
+		c.teamwork.PKScores = scores
+	}
+}
+
 // Tick executes one simulation-tick pass over all AI-controlled actors in Arena order.
 func (c *Controller) Tick(a *arena.Arena, nowMS int64) {
 	if a == nil || c.nav == nil {
@@ -236,7 +301,9 @@ func (c *Controller) Tick(a *arena.Arena, nowMS int64) {
 			continue
 		}
 		if actor.IsNPC {
-			c.tickRobo(a, actor, nowMS)
+			if _, isRobo := actor.Behavior.(*arena.RoboBehavior); isRobo {
+				c.tickRobo(a, actor, nowMS)
+			}
 			continue
 		}
 		brain := c.ensureBrain(a, actor, nowMS)
@@ -246,16 +313,26 @@ func (c *Controller) Tick(a *arena.Arena, nowMS int64) {
 			seen := brain.Observations
 			if policy == PolicyElite {
 				c.eliteDecide(a, actor, brain, seen, nowMS)
+				if a.Finished() {
+					break
+				}
 				PrepareHeldFire(a, actor, brain, seen, nowMS)
-				c.eliteEvade(a, actor, brain, nowMS)
 			} else {
 				c.legacyDecide(a, actor, brain, seen, nowMS)
+			}
+			_ = GuildDecide(a, actor, brain, seen, nowMS)
+			if policy == PolicyElite {
+				if a.Finished() {
+					break
+				}
+				c.eliteEvade(a, actor, brain, nowMS)
+			} else {
 				c.legacyEvade(a, actor, brain, nowMS)
 			}
 			// Sample new observations strictly AFTER acting on old observations.
 			if policy == PolicyElite {
 				brain.Observations = c.ObserveElite(a, actor, brain, nowMS)
-				brain.Hazards = ObserveHazards(a, actor, nowMS)
+				brain.Hazards = ObserveHazardsWithPrior(a, actor, brain.Hazards, nowMS)
 			} else {
 				brain.Observations = c.Observe(a, actor, brain, nowMS)
 			}
@@ -324,33 +401,83 @@ func MatureContacts(seen []ContactSample, nowMS int64) []ContactSample {
 	return out
 }
 
-// Observe collects hostile actors visible to actor's camp within 960px.
+// Observe collects hostile actors visible to actor's camp within 960px of any allied scout
+// (or within 600px of actor alone when actor is an NPC/robo).
 func (c *Controller) Observe(
 	a *arena.Arena,
 	actor *arena.TankActor,
 	brain *Brain,
 	nowMS int64,
 ) []ContactSample {
-	pos := actor.PositionAt(nowMS)
-	dtSec := float64(nowMS-brain.LastObsAt.AtMS) / 1000.0
-	if dtSec < 0.05 {
-		dtSec = 0.2
+	prevObsAt := make(map[int]int64, len(brain.Observations))
+	prevGen := make(map[int]int, len(brain.Observations))
+	for _, old := range brain.Observations {
+		prevGen[old.ID] = old.Generation
+		prevObsAt[old.ID] = old.ObservedAt.AtMS
 	}
 	nextLast := make(map[int]geometry.Point, 8)
 	var out []ContactSample
+	actorPos := actor.PositionAt(nowMS)
 	for _, other := range a.ActorsInOrder() {
 		if other.Camp == actor.Camp || !other.Alive || other.IsUntargetable(a, nowMS) {
 			continue
 		}
-		tp := other.PositionAt(nowMS)
-		if geometry.Dist(pos, tp) > 960 {
-			continue
+		types := other.BuffTypes(a, nowMS)
+		if _, invis := types[26]; invis {
+			if _, rev := types[32]; !rev {
+				continue
+			}
 		}
-		if !a.TeamVisible(actor, other, nowMS) {
+		var turret, barrier bool
+		var turretRect geometry.Rect
+		if tb, ok := other.Behavior.(*arena.TurretBehavior); ok {
+			if tb.IsLocked(a) {
+				continue
+			}
+			turret = true
+			if r, has := tb.CollisionRect(); has {
+				turretRect = r
+			}
+		} else if mo, ok := other.Behavior.(*arena.MapObjectBehavior); ok {
+			if !mo.OrdinaryObstacle && actor.IsNPC {
+				continue
+			}
+			if !mo.OrdinaryObstacle && !baseMapSet(a.MapID) {
+				continue
+			}
+			if mo.IsLocked(a) {
+				continue
+			}
+			barrier = true
+			if r, has := mo.CollisionRect(); has {
+				turretRect = r
+			}
+		}
+		tp := other.PositionAt(nowMS)
+		if actor.IsNPC {
+			if geometry.Dist(actorPos, tp) > 600.0 {
+				continue
+			}
+			var exclude []geometry.Rect
+			if turretRect != (geometry.Rect{}) {
+				exclude = []geometry.Rect{turretRect}
+			}
+			if _, blocked := a.Map.WallContact(actorPos, tp, 0, exclude, false); blocked {
+				continue
+			}
+		} else if !a.TeamVisible(actor, other, nowMS) {
 			continue
 		}
 		vx, vy := 0.0, 0.0
-		if prev, ok := brain.LastPos[other.ID]; ok {
+		if prev, ok := brain.LastPos[other.ID]; ok && prevGen[other.ID] == other.Generation {
+			dtMS := nowMS - prevObsAt[other.ID]
+			if dtMS < 1 {
+				dtMS = nowMS - brain.LastObsAt.AtMS
+			}
+			if dtMS < 1 {
+				dtMS = 1
+			}
+			dtSec := float64(dtMS) / 1000.0
 			vx = (tp.X - prev.X) / dtSec
 			vy = (tp.Y - prev.Y) / dtSec
 			if sp := math.Hypot(vx, vy); sp > 400 {
@@ -361,7 +488,7 @@ func (c *Controller) Observe(
 		nextLast[other.ID] = tp
 		var obs arena.Deadline
 		obs.Set(nowMS)
-		out = append(out, ContactSample{
+		sample := ContactSample{
 			ID:         other.ID,
 			Generation: other.Generation,
 			Pos:        tp,
@@ -370,20 +497,36 @@ func (c *Controller) Observe(
 			HP:         ActorHPRatio(other),
 			ObservedAt: obs,
 			Robo:       other.IsNPC || other.IsSummon,
-		})
+			Objective:  other.IsNPC || other.IsSummon || turret || barrier,
+			Barrier:    barrier,
+			Structure:  turret,
+			TurretRect: turretRect,
+		}
+		AIObserveContact(a, actor, other, &sample, nowMS)
+		out = append(out, sample)
 	}
 	brain.LastPos = nextLast
 	brain.LastObsAt.Set(nowMS)
 	return out
 }
 
-// ObserveElite enriches delayed observations with shield/guard/CC metadata.
+func baseMapSet(mapID int) bool {
+	return mapID == 12 || mapID == 14 || mapID == 50 || mapID == 169
+}
+
+var eliteProjectileGuards = []int{332206, 386111, 351401, 323401, 382121, 334212, 341401, 318402}
+
+// ObserveElite enriches delayed observations with shield/guard/CC/stability metadata.
 func (c *Controller) ObserveElite(
 	a *arena.Arena,
 	actor *arena.TankActor,
 	brain *Brain,
 	nowMS int64,
 ) []ContactSample {
+	prevByID := make(map[int]ContactSample, len(brain.Observations))
+	for _, old := range brain.Observations {
+		prevByID[old.ID] = old
+	}
 	samples := c.Observe(a, actor, brain, nowMS)
 	for i := range samples {
 		s := &samples[i]
@@ -392,37 +535,103 @@ func (c *Controller) ObserveElite(
 			continue
 		}
 		if maxHP := decimalFloat(target.MaxHP); maxHP > 0 {
-			s.EliteShield = float64(target.ActiveShieldCeil(nowMS)) / maxHP
+			s.EliteShield = math.Min(2.0, float64(target.ActiveShieldCeil(nowMS))/maxHP)
 		}
-		s.EliteGuarded = target.DamageImmune(a, actor, arena.DamageOptions{}, nowMS)
-		if target.Blocked(a, "attack", nowMS) && target.Blocked(a, "move", nowMS) {
-			s.ControlRemainingMS = 250
+		s.EliteGuarded = target.DamageImmune(a, actor, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS) &&
+			target.DamageImmune(a, actor, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
+		var controlMS int64
+		if target.Buffs != nil {
+			for _, b := range target.Buffs.Values() {
+				if b.SourceID == 0 || !b.End.Active || b.End.AtMS <= nowMS {
+					continue
+				}
+				rem := b.End.AtMS - nowMS
+				if rem > 3000 {
+					rem = 3000
+				}
+				isCC := b.EffectType == 30 || b.EffectType == 36 || b.EffectType == 62
+				if !isCC {
+					for _, et := range b.EffectTypes {
+						if et == 30 || et == 36 || et == 62 {
+							isCC = true
+							break
+						}
+					}
+				}
+				if isCC && rem > controlMS {
+					controlMS = rem
+				}
+			}
 		}
-		s.TrackStability = 0.85
+		if controlMS == 0 && target.Blocked(a, "attack", nowMS) && target.Blocked(a, "move", nowMS) {
+			controlMS = 250
+		}
+		s.ControlRemainingMS = controlMS
+		var projGuardMS int64
+		for _, tmpl := range eliteProjectileGuards {
+			if tmpl == 386111 && target.TankID != 10000111 && target.TankID != 10000055 {
+				continue
+			}
+			if b, has := target.BuffByTemplate(tmpl, nowMS); has && b.End.AtMS > nowMS {
+				rem := b.End.AtMS - nowMS
+				if rem > 10000 {
+					rem = 10000
+				}
+				if rem > projGuardMS {
+					projGuardMS = rem
+				}
+			}
+		}
+		s.ProjectileGuardMS = projGuardMS
+		stability := 0.85
+		if old, ok := prevByID[s.ID]; ok && old.Generation == s.Generation {
+			sp := math.Hypot(s.VelX, s.VelY)
+			priorSp := math.Hypot(old.VelX, old.VelY)
+			if sp > 20 && priorSp > 20 {
+				align := (s.VelX*old.VelX + s.VelY*old.VelY) / (sp * priorSp)
+				align = math.Max(-1.0, math.Min(1.0, align))
+				stability = 0.65 + 0.35*math.Max(0, align)
+			} else if sp <= 20 && priorSp <= 20 {
+				stability = 1.0
+			}
+		}
+		s.TrackStability = stability
 	}
 	return samples
 }
 
 // ObserveBullets snapshots in-flight hostile projectiles approaching actor.
 func (c *Controller) ObserveBullets(a *arena.Arena, actor *arena.TankActor, nowMS int64) []BulletSample {
-	if a == nil || actor == nil {
+	if a == nil || actor == nil || actor.IsNPC || actor.IsSummon {
 		return nil
 	}
 	pos := actor.PositionAt(nowMS)
 	projs := a.ActiveProjectiles()
 	var out []BulletSample
 	for _, p := range projs {
-		if p == nil || p.OwnerID == actor.ID {
+		if p == nil || p.Kind != "bullet" || p.OwnerID == actor.ID {
 			continue
 		}
 		if owner, ok := a.Actor(p.OwnerID); ok && owner.Camp == actor.Camp {
 			continue
 		}
-		if geometry.Dist(pos, p.Pos) > 720 {
+		if geometry.Dist(pos, p.Pos) > 600 {
 			continue
 		}
-		dx, dy := p.End.X-p.Start.X, p.End.Y-p.Start.Y
-		d := math.Max(1.0, math.Hypot(dx, dy))
+		if a.Map != nil {
+			if _, blocked := a.Map.WallContact(pos, p.Pos, 0, nil, false); blocked {
+				continue
+			}
+		}
+		dx, dy := p.End.X-p.Pos.X, p.End.Y-p.Pos.Y
+		d := math.Hypot(dx, dy)
+		if d <= 0 {
+			dx, dy = p.End.X-p.Start.X, p.End.Y-p.Start.Y
+			d = math.Hypot(dx, dy)
+		}
+		if d <= 0 {
+			continue
+		}
 		vx := dx / d * p.Speed
 		vy := dy / d * p.Speed
 		var obs arena.Deadline
@@ -448,11 +657,11 @@ func (c *Controller) legacyDecide(
 	nowMS int64,
 ) {
 	pos := actor.PositionAt(nowMS)
-	var nearby []ContactSample
+	var rawNearby []ContactSample
 	var tanks []ContactSample
 	for _, s := range seen {
 		if geometry.Dist(pos, s.Pos) < 960 {
-			nearby = append(nearby, s)
+			rawNearby = append(rawNearby, s)
 			if !s.Objective && !s.Robo && !s.Barrier {
 				tanks = append(tanks, s)
 			}
@@ -469,11 +678,20 @@ func (c *Controller) legacyDecide(
 		brain.RepairBoxID = 0
 	}
 
+	var goalPtr *geometry.Point
+	if brain.HasGoal {
+		g := brain.Goal
+		goalPtr = &g
+	}
+	blocker := SelectedBlocker(brain, rawNearby, goalPtr, pos)
+	nearby := filterRelevantBarriers(a.MapID, rawNearby, tanks, blocker, recovering)
+
 	if len(nearby) == 0 {
 		brain.HasTarget = false
 		if !recovering {
 			brain.SetGoal(advanceGoal(a, actor, brain, nowMS))
 		}
+		AIAdjustGoal(a, actor, brain, seen, nowMS, recovering)
 		for _, ch := range SupportChoices(a, actor, allies, seen, nowMS, brain, recovering) {
 			if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
 				return
@@ -508,6 +726,7 @@ func (c *Controller) legacyDecide(
 			brain.SetGoal(engagementGoal(a, pos, target.Pos, desired, blocked))
 		}
 	}
+	AIAdjustGoal(a, actor, brain, seen, nowMS, recovering)
 
 	c.executeNativeCombat(a, actor, brain, allies, target, nearby, dest, retreat, blocked, recovering, nowMS)
 }
@@ -519,13 +738,14 @@ func (c *Controller) eliteDecide(
 	seen []ContactSample,
 	nowMS int64,
 ) {
+	brain.EliteNativeGoal = false
 	pos := actor.PositionAt(nowMS)
 	mature := MatureContacts(seen, nowMS)
-	var nearby []ContactSample
+	var rawNearby []ContactSample
 	var tanks []ContactSample
 	for _, s := range mature {
 		if geometry.Dist(pos, s.Pos) < 960 {
-			nearby = append(nearby, s)
+			rawNearby = append(rawNearby, s)
 			if !s.Objective && !s.Robo && !s.Barrier {
 				tanks = append(tanks, s)
 			}
@@ -546,6 +766,20 @@ func (c *Controller) eliteDecide(
 	commit := ratio < 0.4 && usefulLastStand(a, actor, allies, tanks, nowMS)
 	canRecover := CanRecover(a, actor, nowMS)
 	recovering := canRecover && ratio < 0.4 && !commit && brain.HasRepairGoal
+	if !recovering {
+		brain.HasRepairGoal = false
+		brain.RepairBoxID = 0
+	}
+	var goalPtr *geometry.Point
+	if order != nil {
+		g := order.Goal
+		goalPtr = &g
+	} else if brain.HasGoal {
+		g := brain.Goal
+		goalPtr = &g
+	}
+	blocker := SelectedBlocker(brain, rawNearby, goalPtr, pos)
+	nearby := filterRelevantBarriers(a.MapID, rawNearby, tanks, blocker, recovering)
 
 	if len(nearby) == 0 {
 		brain.HasTarget = false
@@ -556,11 +790,14 @@ func (c *Controller) eliteDecide(
 				brain.SetGoal(advanceGoal(a, actor, brain, nowMS))
 			}
 		}
+		beforeGoal := brain.Goal
 		for _, ch := range SupportChoices(a, actor, allies, mature, nowMS, brain, recovering) {
 			if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
+				brain.EliteNativeGoal = brain.Goal != beforeGoal
 				return
 			}
 		}
+		brain.EliteNativeGoal = brain.Goal != beforeGoal
 		return
 	}
 
@@ -580,24 +817,58 @@ func (c *Controller) eliteDecide(
 	_, blocked := a.Map.WallContact(pos, target.Pos, 0, exclude, false)
 
 	outnumbered := len(tanks) > len(allies)+1
-	retreat := recovering || (!commit && (ratio < 0.28 || (outnumbered && ratio < 0.55)))
+	retreatNow := !commit && len(tanks) > 0 && (ratio < 0.28 || (outnumbered && ratio < 0.55))
+	if retreatNow {
+		brain.EliteRetreatUntil.Set(nowMS + 700)
+	}
+	retreat := recovering || retreatNow || (!commit && len(tanks) > 0 && nowMS < brain.EliteRetreatUntil.AtMS)
 	retreat = PrepareEngagement(a, actor, brain, mature, &target, retreat, recovering, nowMS, PolicyElite)
 
 	desired := DesiredRange(a, actor, nowMS)
 	desired = SpacingRange(a, actor, target, order, desired, nowMS, PolicyElite)
 	if !recovering && !brain.IsolatedContact {
 		if retreat {
-			brain.SetGoal(RetreatGoal(a, actor, pos, seen, nowMS))
+			brain.SetGoal(eliteRetreatGoal(a, actor, allies, tanks, order, nowMS))
 		} else if order != nil && order.Task == "regroup" {
 			brain.SetGoal(order.Goal)
 		} else {
 			brain.SetGoal(engagementGoal(a, pos, target.Pos, desired, blocked))
 		}
 	}
+	AIAdjustGoal(a, actor, brain, mature, nowMS, recovering)
 
 	beforeGoal := brain.Goal
 	c.executeNativeCombat(a, actor, brain, allies, target, nearby, dest, retreat, blocked, recovering, nowMS)
 	brain.EliteNativeGoal = brain.Goal != beforeGoal
+}
+
+type botChannelAimer interface {
+	AimBotChannel(a *arena.Arena, self *arena.TankActor, dest geometry.IntPoint, nowMS int64)
+}
+
+func encodeAimInput(sceneID uint32, dest geometry.Point) []byte {
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[0:4], sceneID)
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(int16(pycompat.Round(dest.X))))
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(int16(pycompat.Round(dest.Y))))
+	return buf[:]
+}
+
+func filterRelevantBarriers(mapID int, raw []ContactSample, tanks []ContactSample, blocker *ContactSample, recovering bool) []ContactSample {
+	if len(raw) == 0 {
+		return raw
+	}
+	out := make([]ContactSample, 0, len(raw))
+	for _, s := range raw {
+		if !s.Barrier {
+			out = append(out, s)
+			continue
+		}
+		if (len(tanks) == 0 || baseMapSet(mapID)) && !recovering && blocker != nil && s.ID == blocker.ID && s.Generation == blocker.Generation {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (c *Controller) executeNativeCombat(
@@ -614,19 +885,91 @@ func (c *Controller) executeNativeCombat(
 	nowMS int64,
 ) {
 	pos := actor.PositionAt(nowMS)
+
+	// Steer active channels / dashes / combos matching bot_ai05/07/08.steer & bot_ai.py:1550-1569.
+	switch actor.TankID {
+	case 10000001: // IronMan Space beam channel
+		if actor.HasBuff(363301, nowMS) {
+			if aimer, ok := actor.Behavior.(botChannelAimer); ok {
+				aimer.AimBotChannel(a, actor, geometry.IntPoint{
+					X: int(pycompat.Round(dest.X)),
+					Y: int(pycompat.Round(dest.Y)),
+				}, nowMS)
+				return
+			}
+		}
+	case 10000058: // Medusa Space channel
+		if actor.Behavior != nil && actor.Behavior.HandleInput(a, actor, protocol.MsgCBattleAim, encodeAimInput(a.SceneID, dest), nowMS) {
+			return
+		}
+	case 10000112: // ChuDu R channel
+		if actor.Behavior != nil {
+			_ = actor.Behavior.HandleInput(a, actor, protocol.MsgCBattleAim, encodeAimInput(a.SceneID, dest), nowMS)
+		}
+	case 10000096, 10000100, 10000111: // Kirito vanish / Panther R combo / Tsubasa E dash
+		steerDest := dest
+		if actor.TankID == 10000111 && retreat && brain != nil && brain.HasGoal {
+			steerDest = brain.Goal
+		}
+		if actor.Behavior != nil {
+			_ = actor.Behavior.HandleInput(a, actor, protocol.MsgCBattleAim, encodeAimInput(a.SceneID, steerDest), nowMS)
+		}
+	case 10000077: // Zoro Space reflect reply
+		if actor.HasBuff(351401, nowMS) {
+			payload := arena.EncodeAttackInput(arena.AttackInput{
+				SceneID: a.SceneID,
+				SX:      int16(pycompat.Round(pos.X)),
+				SY:      int16(pycompat.Round(pos.Y)),
+				DX:      int16(pycompat.Round(dest.X)),
+				DY:      int16(pycompat.Round(dest.Y)),
+			})
+			actor.HandleInput(a, protocol.MsgCBattleAttack, payload, nowMS)
+		}
+	case 10000109: // TimeHunter channel skips steering (bot_ai.py:1557-1558)
+		if chk, ok := actor.Behavior.(channelChecker); ok && chk.IsChanneling() {
+			return
+		}
+	default:
+		// General channel dest steering (bot_ai.py:1561-1569) for tanks outside 04/06/07/09/10.
+		switch ProfileForTank(actor.TankID) {
+		case ProfileAI04, ProfileAI06, ProfileAI07, ProfileAI09, ProfileAI10:
+		default:
+			if actor.Behavior != nil && actor.Behavior.HandleInput(a, actor, protocol.MsgCBattleAim, encodeAimInput(a.SceneID, dest), nowMS) {
+				return
+			}
+		}
+	}
+
 	for _, ch := range SupportChoices(a, actor, allies, nearby, nowMS, brain, recovering) {
 		if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
 			return
 		}
 	}
+	if actor.Blocked(a, "attack", nowMS) {
+		for _, ch := range blockedAttackSkillChoices(a, actor, allies, target, nearby, dest, retreat, nowMS) {
+			if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
+				return
+			}
+		}
+		return
+	}
+	if HoldSuppressed(a, actor, target, retreat, nowMS) {
+		return
+	}
+	var exclude []geometry.Rect
+	if target.TurretRect != (geometry.Rect{}) {
+		exclude = []geometry.Rect{target.TurretRect}
+	}
 	if target.Barrier || target.Structure {
 		if geometry.Dist(pos, target.Pos) <= BasicRange(actor, nowMS) {
-			for _, ch := range StructureChoices(actor, target, dest) {
-				if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
-					return
+			if _, wallHit := a.Map.WallContact(pos, dest, 0, exclude, false); !wallHit {
+				for _, ch := range StructureChoicesWithContext(a, actor, brain, target, nearby, dest, nowMS) {
+					if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
+						return
+					}
 				}
+				Perform(a, actor, 0, dest, target.ID, nowMS)
 			}
-			Perform(a, actor, 0, dest, target.ID, nowMS)
 		}
 		return
 	}
@@ -634,10 +977,6 @@ func (c *Controller) executeNativeCombat(
 		if Perform(a, actor, ch.Slot, ch.Point, ch.TargetID, nowMS) {
 			return
 		}
-	}
-	var exclude []geometry.Rect
-	if target.TurretRect != (geometry.Rect{}) {
-		exclude = []geometry.Rect{target.TurretRect}
 	}
 	if geometry.Dist(pos, target.Pos) <= BasicRange(actor, nowMS) {
 		if _, wallHit := a.Map.WallContact(pos, dest, 0, exclude, false); !wallHit {
@@ -647,7 +986,10 @@ func (c *Controller) executeNativeCombat(
 }
 
 func (c *Controller) legacyEvade(a *arena.Arena, actor *arena.TankActor, brain *Brain, nowMS int64) {
-	if len(brain.Bullets) == 0 || actor.Blocked(a, "move", nowMS) {
+	if len(brain.Bullets) == 0 || actor.Blocked(a, "move", nowMS) || actor.InStasis(nowMS) || nowMS < actor.ForcedUntil.AtMS {
+		return
+	}
+	if actor.Motion != nil && actor.Motion.Kind != 0 && actor.Motion.End.AtMS > nowMS {
 		return
 	}
 	pos := actor.PositionAt(nowMS)
@@ -694,7 +1036,10 @@ func (c *Controller) legacyEvade(a *arena.Arena, actor *arena.TankActor, brain *
 }
 
 func (c *Controller) eliteEvade(a *arena.Arena, actor *arena.TankActor, brain *Brain, nowMS int64) {
-	if actor.Blocked(a, "move", nowMS) || brain.EliteNativeGoal {
+	if actor.Blocked(a, "move", nowMS) || actor.InStasis(nowMS) || nowMS < actor.ForcedUntil.AtMS || brain.EliteNativeGoal || brain.HasRepairGoal {
+		return
+	}
+	if actor.Motion != nil && actor.Motion.Kind != 0 && actor.Motion.End.AtMS > nowMS {
 		return
 	}
 	friends := c.livingAllyPositions(a, actor, nowMS)
@@ -712,6 +1057,13 @@ func (c *Controller) eliteEvade(a *arena.Arena, actor *arena.TankActor, brain *B
 	c.legacyEvade(a, actor, brain, nowMS)
 }
 
+func stopActor(a *arena.Arena, actor *arena.TankActor, nowMS int64) {
+	if actor.Motion == nil || actor.Motion.Kind != 0 {
+		return
+	}
+	actor.StopPosition(a, nowMS, true)
+}
+
 func (c *Controller) walk(
 	a *arena.Arena,
 	actor *arena.TankActor,
@@ -719,21 +1071,34 @@ func (c *Controller) walk(
 	goal geometry.Point,
 	nowMS int64,
 ) {
-	if actor.Blocked(a, "move", nowMS) || actor.InStasis(nowMS) || nowMS < actor.ForcedUntil.AtMS {
+	if actor.Blocked(a, "move", nowMS) || actor.Speed(a, nowMS) <= 0 || actor.InStasis(nowMS) || nowMS < actor.ForcedUntil.AtMS {
 		return
 	}
-	if actor.Motion != nil && actor.Motion.Kind != 0 && actor.Motion.End.AtMS > nowMS {
+	if actor.Motion != nil && actor.Motion.End.AtMS > nowMS {
 		return
 	}
 	pos := actor.PositionAt(nowMS)
-	if geometry.Dist(pos, goal) <= 18 {
+	if geometry.Dist(pos, goal) < 20 {
 		brain.Path = nil
-		if actor.Motion != nil {
-			actor.StopPosition(a, nowMS, true)
-		}
+		stopActor(a, actor, nowMS)
 		return
 	}
 	friends := c.livingAllyPositions(a, actor, nowMS)
+	var nearby []geometry.Point
+	for _, p := range friends {
+		if geometry.Dist(pos, p) < 240 {
+			nearby = append(nearby, p)
+		}
+	}
+
+	if a.Map != nil && a.Map.ID == 70 && len(brain.Path) > 0 &&
+		brain.RepathAt.Active && brain.RepathAt.AtMS > 0 && brain.RepathAt.AtMS <= nowMS &&
+		nowMS >= brain.AvoidUntil.AtMS && !brain.HasRepairGoal &&
+		geometry.Dist(pos, ptF(brain.Path[0])) <= 48 &&
+		geometry.Dist(goal, ptF(brain.Path[len(brain.Path)-1])) <= 72 {
+		brain.RepathAt.Set(nowMS + 500)
+	}
+
 	if nowMS >= brain.RepathAt.AtMS || len(brain.Path) == 0 {
 		var danger []geometry.Point
 		for _, s := range brain.Observations {
@@ -743,52 +1108,109 @@ func (c *Controller) walk(
 		}
 		var avoid []geometry.Point
 		if nowMS < brain.AvoidUntil.AtMS {
-			avoid = friends
+			avoid = nearby
 		}
-		brain.Path = ProPath(a, actor, c.nav, goal, danger, avoid, nowMS)
-		brain.RepathAt.Set(nowMS + 420)
+		if c.PolicyFor(actor) == PolicyElite {
+			brain.Path = ProPath(a, actor, c.nav, goal, danger, avoid, nowMS)
+		} else {
+			brain.Path = c.nav.Path(pos, goal, danger, avoid)
+		}
+		brain.RepathAt.Set(nowMS + 1000)
 	}
-	if len(brain.Path) == 0 {
-		return
-	}
-	for len(brain.Path) > 0 && geometry.Dist(pos, ptF(brain.Path[0])) <= 16 {
+
+	for len(brain.Path) > 0 && geometry.Dist(pos, ptF(brain.Path[0])) < 18 {
 		brain.Path = brain.Path[1:]
 	}
 	if len(brain.Path) == 0 {
+		NoteBlockage(a, actor, brain, goal, goal, nowMS)
 		return
 	}
-	nextPt := ptF(brain.Path[0])
+
 	water := a.WaterWallRects(nowMS)
-	if !WalkStep(a.Map, pos, nextPt, water) {
-		NoteBlockage(a, actor, brain, nextPt, goal, nowMS)
-		if esc, ok := NativeEscape(a, actor, goal, friends, water, nowMS); ok {
-			nextPt = ptF(esc)
-		} else {
-			brain.RepathAt.Set(0)
-			return
+
+	type candStep struct {
+		dist float64
+		dir  int
+		dest geometry.Point
+	}
+
+	forwardStep := func(waypoint geometry.Point) (candStep, bool) {
+		var candidates [8]candStep
+		for i, d := range dirs8 {
+			destPt := geometry.Point{
+				X: pos.X + 24.0*float64(d.X),
+				Y: pos.Y + 24.0*float64(d.Y),
+			}
+			candidates[i] = candStep{
+				dist: geometry.Dist(destPt, waypoint),
+				dir:  i,
+				dest: destPt,
+			}
+		}
+		sort.SliceStable(candidates[:], func(i, j int) bool {
+			if candidates[i].dist != candidates[j].dist {
+				return candidates[i].dist < candidates[j].dist
+			}
+			return candidates[i].dir < candidates[j].dir
+		})
+		curDist := geometry.Dist(pos, waypoint)
+		for _, s := range candidates {
+			if s.dist < curDist {
+				destInt := geometry.IntPoint{X: int(pycompat.Round(s.dest.X)), Y: int(pycompat.Round(s.dest.Y))}
+				if a.Map.WalkEnd(pos, s.dest, water) == destInt {
+					return s, true
+				}
+			}
+		}
+		return candStep{}, false
+	}
+
+	step, ok := forwardStep(ptF(brain.Path[0]))
+	if !ok && len(brain.Path) > 1 && geometry.Dist(pos, ptF(brain.Path[0])) < 24 {
+		step, ok = forwardStep(ptF(brain.Path[1]))
+		if ok {
+			brain.Path = brain.Path[1:]
 		}
 	}
-	if AllyBlocked(nextPt, friends) {
-		brain.AvoidUntil.Set(nowMS + 600)
-		brain.RepathAt.Set(0)
-	}
-	if actor.Motion != nil && geometry.Dist(actor.Motion.Dest, nextPt) <= 8 && actor.Motion.End.AtMS > nowMS {
+	if !ok {
+		NoteBlockage(a, actor, brain, ptF(brain.Path[0]), goal, nowMS)
+		brain.Path = nil
+		brain.RepathAt.Set(nowMS + 500)
+		stopActor(a, actor, nowMS)
 		return
 	}
+
+	dest := step.dest
+	direction := uint8(step.dir)
+	distToFriends := false
+	for _, p := range friends {
+		if geometry.Dist(dest, p) < 64 && geometry.Dist(dest, p) < geometry.Dist(pos, p)-1 {
+			distToFriends = true
+			break
+		}
+	}
+	if distToFriends {
+		brain.AvoidUntil.Set(nowMS + 2000)
+		if nowMS >= brain.AvoidRepathAt.AtMS {
+			var danger []geometry.Point
+			for _, s := range brain.Observations {
+				if !s.Objective && !s.Barrier {
+					danger = append(danger, s.Pos)
+				}
+			}
+			brain.Path = c.nav.Path(pos, goal, danger, nearby)
+			brain.RepathAt.Set(nowMS + 1000)
+			brain.AvoidRepathAt.Set(nowMS + 1000)
+		}
+		stopActor(a, actor, nowMS)
+		return
+	}
+
 	speed := actor.Speed(a, nowMS)
 	if speed <= 0 {
 		return
 	}
-	dx, dy := nextPt.X-pos.X, nextPt.Y-pos.Y
-	dir := uint8(0)
-	if dx > 0 {
-		dir = 2
-	} else if dx < 0 {
-		dir = 6
-	} else if dy > 0 {
-		dir = 4
-	}
-	actor.SetMotion(a, pos, nextPt, speed, dir, 0, nowMS)
+	actor.SetMotion(a, pos, dest, speed, direction, 0, nowMS)
 }
 
 func (c *Controller) nearbyAllies(a *arena.Arena, actor *arena.TankActor, radius float64, nowMS int64) []*arena.TankActor {
@@ -886,7 +1308,11 @@ func BasicAim(a *arena.Arena, actor *arena.TankActor, sample ContactSample, nowM
 	if stab < 0.65 || stab > 1.0 {
 		stab = 0.85
 	}
-	vx, vy := sample.VelX*stab, sample.VelY*stab
+	vx, vy := sample.VelX, sample.VelY
+	if spd := math.Hypot(vx, vy); spd > 400 {
+		vx, vy = vx*400/spd, vy*400/spd
+	}
+	vx, vy = vx*stab, vy*stab
 	horizon := math.Min(1.0, ageSec+0.22)
 	if ctrlSec := float64(sample.ControlRemainingMS) / 1000.0; ctrlSec > 0 {
 		horizon = math.Max(0, horizon-ctrlSec) * 0.5
@@ -915,7 +1341,142 @@ func BasicAim(a *arena.Arena, actor *arena.TankActor, sample ContactSample, nowM
 
 // BasicTargetOpen checks if target sample is not visibly invulnerable/in-stasis.
 func BasicTargetOpen(sample ContactSample, nowMS int64) bool {
+	return basicTargetOpenForActor(nil, sample, nowMS)
+}
+
+func basicTargetOpenForActor(actor *arena.TankActor, sample ContactSample, nowMS int64) bool {
+	if sample.ObservedAt.Active {
+		age := nowMS - sample.ObservedAt.AtMS
+		if age < 180 || age > 1000 {
+			return false
+		}
+		if sample.ProjectileGuardMS > 0 && projectileBasicActor(actor, nowMS) {
+			return sample.ProjectileGuardMS <= age
+		}
+	}
 	return !sample.EliteGuarded
+}
+
+func projectileBasicActor(actor *arena.TankActor, nowMS int64) bool {
+	if actor == nil {
+		return true
+	}
+	switch actor.TankID {
+	case 10000019, 10000001, 10000031, 10000065, 10000003, 10000029, 10000032,
+		10000041, 10000039, 10000037, 10000085, 10000088, 10000107, 10000106,
+		10000079, 10000081, 10000054, 10000091, 10000111, 10000077, 10000030,
+		10000109, 10000099, 10000063, 10000008, 10000101, 10000058:
+		return true
+	case 10000095:
+		return !(actor.HasBuff(370203, nowMS) || actor.HasBuff(370207, nowMS) || actor.HasBuff(370209, nowMS))
+	}
+	return false
+}
+
+func safeEndpoint(a *arena.Arena, actor *arena.TankActor, seen []ContactSample, end geometry.Point, nowMS int64) bool {
+	if actor == nil {
+		return false
+	}
+	if ActorHPRatio(actor) < 0.45 {
+		return false
+	}
+	friends := 0
+	if a != nil {
+		for _, other := range a.ActorsInOrder() {
+			if other.Alive && other.Camp == actor.Camp && !other.IsNPC && !other.IsSummon {
+				if geometry.Dist(end, other.PositionAt(nowMS)) <= 480 {
+					friends++
+				}
+			}
+		}
+	}
+	threats := 0
+	for _, s := range seen {
+		if !s.Barrier && geometry.Dist(end, s.Pos) <= 360 {
+			threats++
+		}
+	}
+	return threats <= friends+1
+}
+
+func eliteRetreatGoal(
+	a *arena.Arena,
+	actor *arena.TankActor,
+	allies []*arena.TankActor,
+	tanks []ContactSample,
+	order *TeamOrder,
+	nowMS int64,
+) geometry.Point {
+	pos := actor.PositionAt(nowMS)
+	var healthy []*arena.TankActor
+	for _, ally := range allies {
+		if ally.ID != actor.ID && ally.Alive && ActorHPRatio(ally) > 0.38 {
+			healthy = append(healthy, ally)
+		}
+	}
+	if len(healthy) > 0 {
+		bestAlly := healthy[0]
+		bestScore := math.Inf(1)
+		for _, ally := range healthy {
+			pt := ally.PositionAt(nowMS)
+			danger := 0.0
+			for _, t := range tanks {
+				if d := 360.0 - geometry.Dist(pt, t.Pos); d > 0 {
+					danger += d
+				}
+			}
+			sc := geometry.Dist(pos, pt) + danger*1.3 - ActorHPRatio(ally)*180.0
+			if sc < bestScore || (sc == bestScore && ally.ID < bestAlly.ID) {
+				bestScore = sc
+				bestAlly = ally
+			}
+		}
+		goal := bestAlly.PositionAt(nowMS)
+		if len(tanks) > 0 {
+			nearest := tanks[0]
+			nearDist := geometry.Dist(goal, nearest.Pos)
+			for _, t := range tanks[1:] {
+				if d := geometry.Dist(goal, t.Pos); d < nearDist || (d == nearDist && t.ID < nearest.ID) {
+					nearDist = d
+					nearest = t
+				}
+			}
+			dist := math.Max(1.0, nearDist)
+			goal = geometry.PointAt(goal, nearest.Pos, -144.0/dist)
+		}
+		if a != nil && a.Map != nil {
+			clamped := ptF(a.Map.ClampTankPosition(goal))
+			if a.Map.CanWalkTo(clamped) {
+				return clamped
+			}
+		}
+		return bestAlly.PositionAt(nowMS)
+	}
+	if len(tanks) > 0 {
+		threat := tanks[0]
+		threatDist := geometry.Dist(pos, threat.Pos)
+		for _, t := range tanks[1:] {
+			if d := geometry.Dist(pos, t.Pos); d < threatDist || (d == threatDist && t.ID < threat.ID) {
+				threatDist = d
+				threat = t
+			}
+		}
+		dist := math.Max(1.0, threatDist)
+		pt := geometry.PointAt(pos, threat.Pos, -216.0/dist)
+		if a != nil && a.Map != nil {
+			clamped := ptF(a.Map.ClampTankPosition(pt))
+			if a.Map.CanWalkTo(clamped) {
+				return clamped
+			}
+		}
+	}
+	if order != nil {
+		return order.Goal
+	}
+	if a != nil && a.Map != nil {
+		return ptF(a.Map.Spawn(actor.Camp, 0, true))
+	}
+	return pos
 }
 
 // ActorHPRatio safely converts actor.HP / actor.MaxHP to [0, 1].
@@ -956,9 +1517,46 @@ func atoiSafe(s string) int {
 	return v
 }
 
+func dir8ForDelta(dx, dy float64) uint8 {
+	if dx == 0 && dy == 0 {
+		return 0
+	}
+	bestDir := uint8(0)
+	bestDot := math.Inf(-1)
+	for i, d := range dirs8 {
+		norm := math.Hypot(float64(d.X), float64(d.Y))
+		dot := (dx*float64(d.X) + dy*float64(d.Y)) / norm
+		if dot > bestDot {
+			bestDot = dot
+			bestDir = uint8(i)
+		}
+	}
+	return bestDir
+}
+
 func usefulLastStand(a *arena.Arena, actor *arena.TankActor, allies []*arena.TankActor, tanks []ContactSample, nowMS int64) bool {
-	if len(tanks) == 0 || len(allies) < 2 {
+	pos := actor.PositionAt(nowMS)
+	closeCount := 0
+	lowEnemy := false
+	for _, s := range tanks {
+		if geometry.Dist(pos, s.Pos) <= 360 {
+			closeCount++
+			if s.HP < 0.25 {
+				lowEnemy = true
+			}
+		}
+	}
+	supportCount := 0
+	for _, ally := range allies {
+		if ally.ID != actor.ID && geometry.Dist(pos, ally.PositionAt(nowMS)) <= 450 {
+			supportCount++
+		}
+	}
+	if closeCount == 0 || supportCount == 0 || closeCount > supportCount+1 {
 		return false
+	}
+	if lowEnemy {
+		return true
 	}
 	for _, slot := range LastStandSlots(actor.TankID) {
 		if actor.CooldownEnd(slot) <= nowMS && !actor.SkillSealed(a, slot, nowMS) {
@@ -969,15 +1567,29 @@ func usefulLastStand(a *arena.Arena, actor *arena.TankActor, allies []*arena.Tan
 }
 
 func advanceGoal(a *arena.Arena, actor *arena.TankActor, brain *Brain, nowMS int64) geometry.Point {
-	spawnEnemy := ptF(a.Map.Spawn(3-actor.Camp, 0, false))
-	mid := geometry.Point{
-		X: float64(a.Map.Width) / 2.0,
-		Y: float64(a.Map.Height) / 2.0,
+	start := ptF(a.Map.Spawn(actor.Camp, 0, false))
+	end := ptF(a.Map.Spawn(3-actor.Camp, 0, false))
+	stage := 0
+	if brain != nil && brain.AdvanceIndex == 1 {
+		stage = 1
 	}
-	if geometry.Dist(actor.PositionAt(nowMS), mid) < 180 {
-		return spawnEnemy
+	fraction := 0.5
+	if stage == 1 {
+		fraction = 0.7
 	}
-	return mid
+	x := start.X + (end.X-start.X)*fraction
+	y := start.Y + (end.Y-start.Y)*fraction
+	dx, dy := end.X-start.X, end.Y-start.Y
+	length := math.Max(1.0, math.Hypot(dx, dy))
+	lane := float64(actor.ID%3-1) * 96.0
+	goal := ptF(a.Map.ClampTankPosition(geometry.Point{
+		X: x - dy/length*lane,
+		Y: y + dx/length*lane,
+	}))
+	if brain != nil && geometry.Dist(actor.PositionAt(nowMS), goal) < 120 {
+		brain.AdvanceIndex = 1 - stage
+	}
+	return goal
 }
 
 // RetreatGoal picks a fallback position away from hostile threats toward home spawn.
@@ -1013,6 +1625,9 @@ func engagementGoal(a *arena.Arena, pos, target geometry.Point, desired float64,
 		return target
 	}
 	dist := geometry.Dist(pos, target)
+	if dist < desired && desired <= 200 {
+		return pos
+	}
 	if math.Abs(dist-desired) <= 45 {
 		return pos
 	}

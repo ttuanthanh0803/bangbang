@@ -199,6 +199,18 @@ func EnsureProfileInTx(ctx context.Context, q *sqlcdb.Queries, catalog *gamedata
 			return sqlcdb.Profile{}, fmt.Errorf("insert starter silver ledger: %w", err)
 		}
 	}
+	if starter.Currency.Voucher > 0 {
+		if _, err := q.InsertLedgerEntry(ctx, sqlcdb.InsertLedgerEntryParams{
+			ProfileID:    profileID,
+			Currency:     "voucher",
+			Delta:        starter.Currency.Voucher,
+			BalanceAfter: starter.Currency.Voucher,
+			Reason:       "starter_grant",
+			RefID:        fmt.Sprintf("starter:%d:voucher", profileID),
+		}); err != nil {
+			return sqlcdb.Profile{}, fmt.Errorf("insert starter voucher ledger: %w", err)
+		}
+	}
 
 	return profile, nil
 }
@@ -252,7 +264,7 @@ func BuffProfileAll91Tanks(ctx context.Context, pool *pgxpool.Pool, catalog *gam
 
 	nowSec := int32(clk.Now().Unix())
 	err := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
-		profile, err := q.GetProfileByID(ctx, profileID)
+		profile, err := q.GetProfileForUpdate(ctx, profileID)
 		if err != nil {
 			return err
 		}

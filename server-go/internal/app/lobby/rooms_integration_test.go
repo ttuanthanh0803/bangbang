@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -453,6 +454,261 @@ func TestTwoAccountsRankedMatchmakingPairAndELOInvariantViaWS(t *testing.T) {
 	if rd.View.BotAICamps["1"] != bots.PolicyElite || rd.View.BotAICamps["2"] != bots.PolicyLegacy {
 		t.Fatalf("ranked AI policy invariant violated: %+v", rd.View.BotAICamps)
 	}
+}
+
+func TestRoomLeaveOnCloseButtonViaWS(t *testing.T) {
+	t.Parallel()
+	_, _, lobbySvc, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	user := fmt.Sprintf("leave_test_%d", time.Now().UnixNano()%1000000)
+	client := connectGateAccount(t, ctx, srv.URL, user, "pass123")
+	defer client.ws.Close(websocket.StatusNormalClosure, "done")
+
+	// 1. Create casual room via C60006.
+	createFrame, err := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "create", "request_id": "create-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ws.Write(ctx, websocket.MessageBinary, createFrame); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	if _, ok := lobbySvc.RoomHub().RoomFor(client.profileID); !ok {
+		t.Fatal("expected player to be in room")
+	}
+
+	// 2. Click "x" button: Flash client sends C602 op=1 with target=0xFFFFFFFF (uint.MAX_VALUE).
+	wLeave := protocol.NewWriter(5)
+	wLeave.WriteU8(1)
+	wLeave.WriteU32(0xFFFFFFFF)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeave.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Must receive S1701 (MsgSRoomOp op=1) and must NOT receive S1017 (MsgSReturnLobby).
+	leaveReplies := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSRoomOp)
+	foundOp1 := false
+	for _, fr := range leaveReplies {
+		if fr.MsgID == protocol.MsgSRoomOp && len(fr.Payload) >= 9 {
+			op := fr.Payload[0]
+			target := binary.LittleEndian.Uint32(fr.Payload[5:9])
+			if op == 1 && target == uint32(client.profileID) {
+				foundOp1 = true
+			}
+		}
+		if fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatalf("unexpected S1017 MsgSReturnLobby when leaving room; client expects to remain in room game hall")
+		}
+	}
+	if !foundOp1 {
+		t.Fatalf("expected S1701 op=1 target=%d, replies=%+v", client.profileID, leaveReplies)
+	}
+
+	if _, ok := lobbySvc.RoomHub().RoomFor(client.profileID); ok {
+		t.Fatal("expected player to have left the room")
+	}
+
+	// 4. Also test Solo PvE waiting room leave:
+	// C600 with room_type=4 and map=201 enters solo PvE waiting room.
+	wSoloPvE := protocol.NewWriter(16)
+	wSoloPvE.WriteU8(4)    // roomType
+	wSoloPvE.WriteU8(1)    // mode
+	wSoloPvE.WriteU32(201) // mapID
+	wSoloPvE.WriteU32(0)
+	wSoloPvE.WritePString("PvE Room")
+	wSoloPvE.WriteU32(0)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wSoloPvE.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	// Send C602 op=1 with target=0xFFFFFFFF and 5 bytes of Blowfish TCP padding (10 bytes total).
+	wLeavePadded := protocol.NewWriter(10)
+	wLeavePadded.WriteU8(1)
+	wLeavePadded.WriteU32(0xFFFFFFFF)
+	wLeavePadded.WriteBytes([]byte{0, 0, 0, 0, 0})
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeavePadded.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	pveLeaveReplies := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSRoomOp)
+	foundPveOp1 := false
+	for _, fr := range pveLeaveReplies {
+		if fr.MsgID == protocol.MsgSRoomOp && len(fr.Payload) >= 9 {
+			op := fr.Payload[0]
+			target := binary.LittleEndian.Uint32(fr.Payload[5:9])
+			if op == 1 && target == uint32(client.profileID) {
+				foundPveOp1 = true
+			}
+		}
+		if fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatalf("unexpected S1017 MsgSReturnLobby on solo PvE room leave; client expects to remain in PvE/chapter hall")
+		}
+	}
+	if !foundPveOp1 {
+		t.Fatalf("expected S1701 op=1 on solo PvE room leave, got %+v", pveLeaveReplies)
+	}
+
+	// 5. Test C602 op=20 (kick bot or player) via C602:
+	// Create custom room with bots.
+	wCustom := protocol.NewWriter(16)
+	wCustom.WriteU8(1) // roomType = custom
+	wCustom.WriteU8(1)
+	wCustom.WriteU32(19) // mapID
+	wCustom.WriteU32(0)
+	wCustom.WritePString("Kick Test Room")
+	wCustom.WriteU32(0)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCustom.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	rdCustom, ok := lobbySvc.RoomHub().RoomFor(client.profileID)
+	if !ok {
+		t.Fatal("expected player to be in custom room")
+	}
+	var botID int64
+	for _, seat := range rdCustom.View.Seats {
+		if seat.Kind == rooms.SeatBot {
+			botID = seat.AccountID
+			break
+		}
+	}
+	if botID == 0 {
+		t.Fatal("expected at least one bot in custom room")
+	}
+
+	// Send C602 op=20 targeting bot with 5 bytes zero padding (10 bytes total)
+	wKickBot := protocol.NewWriter(10)
+	wKickBot.WriteU8(20)
+	wKickBot.WriteU32(uint32(botID))
+	wKickBot.WriteBytes([]byte{0, 0, 0, 0, 0})
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wKickBot.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	// Prior to fix, this caused SIGSEGV nil pointer dereference!
+	// With fix, it receives S1700 room snapshot with bot removed.
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+	rdAfterKick, ok := lobbySvc.RoomHub().RoomFor(client.profileID)
+	if !ok {
+		t.Fatal("expected room to still exist")
+	}
+	for _, seat := range rdAfterKick.View.Seats {
+		if seat.AccountID == botID {
+			t.Fatalf("expected bot %d to be removed from room", botID)
+		}
+	}
+}
+
+func TestRoomLeaveAfterBattleExitS1707(t *testing.T) {
+	_, _, lobbySvc, _, ts, _ := setupRoomsTestServer(t)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	user := fmt.Sprintf("exit_test_%d", time.Now().UnixNano()%1000000)
+	client := connectGateAccount(t, ctx, ts.URL, user, "pass123")
+	defer client.ws.Close(websocket.StatusNormalClosure, "done")
+
+	// 1. Create a custom room.
+	wCreate := protocol.NewWriter(16)
+	wCreate.WriteU8(1)
+	wCreate.WriteU8(1)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Battle Exit Test Room")
+	wCreate.WriteU32(0)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	rd, ok := lobbySvc.RoomHub().RoomFor(client.profileID)
+	if !ok {
+		t.Fatal("expected room to exist")
+	}
+
+	// 2. Test C613 with BE_T_BACK (2) -> must return S1707 + S1700, NOT S1017, and keep player in room.
+	wC613Back := []byte{2}
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, wC613Back)); err != nil {
+		t.Fatal(err)
+	}
+	frames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+	var saw1707 bool
+	for _, f := range frames {
+		if f.MsgID == protocol.MsgSLeaveBattle {
+			saw1707 = true
+		}
+		if f.MsgID == protocol.MsgSReturnLobby {
+			t.Fatal("unexpected S1017 on C613 BE_T_BACK; player should return to waiting room, not main")
+		}
+	}
+	if !saw1707 {
+		t.Fatal("expected S1707 MsgSLeaveBattle on C613 BE_T_BACK to clear Flash's isInBattle")
+	}
+
+	// Player is still in room.
+	if _, stillInRoom := lobbySvc.RoomHub().RoomFor(client.profileID); !stillInRoom {
+		t.Fatal("expected player to remain in room after C613 BE_T_BACK")
+	}
+
+	// 3. Test leaving room via C602 op=1 after match -> must receive S1707 + S1702, NOT S1017.
+	wLeave := protocol.NewWriter(5)
+	wLeave.WriteU8(1) // Leave
+	wLeave.WriteU32(uint32(client.profileID))
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeave.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	leaveFrames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSRoomOp)
+	saw1707OnLeave := false
+	for _, f := range leaveFrames {
+		if f.MsgID == protocol.MsgSLeaveBattle {
+			saw1707OnLeave = true
+		}
+		if f.MsgID == protocol.MsgSReturnLobby {
+			t.Fatal("unexpected S1017 on C602 op=1; client expects to return to room hall")
+		}
+	}
+	if !saw1707OnLeave {
+		t.Fatal("expected S1707 MsgSLeaveBattle on room leave to ensure Flash clears isInBattle")
+	}
+
+	// Player has left room.
+	if _, inRoomAfter := lobbySvc.RoomHub().RoomFor(client.profileID); inRoomAfter {
+		t.Fatal("expected player to have left room")
+	}
+
+	// 4. Test C613 with BE_T_EXIT_HALL (3) -> player wants to exit to hall, must get S1707 + S1017.
+	// Create another room first.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	wC613Hall := []byte{3}
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, wC613Hall)); err != nil {
+		t.Fatal(err)
+	}
+	hallFrames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSReturnLobby)
+	saw1707Hall := false
+	for _, f := range hallFrames {
+		if f.MsgID == protocol.MsgSLeaveBattle {
+			saw1707Hall = true
+		}
+	}
+	if !saw1707Hall {
+		t.Fatal("expected S1707 on C613 BE_T_EXIT_HALL")
+	}
+	if _, inRoomAfterHall := lobbySvc.RoomHub().RoomFor(client.profileID); inRoomAfterHall {
+		t.Fatal("expected player to have left room after BE_T_EXIT_HALL")
+	}
+	_ = rd
 }
 
 func jsonNumber(v int64) string {

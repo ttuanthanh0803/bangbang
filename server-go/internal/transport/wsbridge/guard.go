@@ -205,7 +205,7 @@ func (g *NativeGuard) validateBody(ctx context.Context, mid uint16, body []byte)
 	}
 
 	if g.role == protocol.RoleCHAT && mid == protocol.MsgCChatHeartbeat {
-		if len(body) != 8 {
+		if len(body) < 8 || !protocol.AllZeroBytes(body[8:]) {
 			return &GuardError{Code: websocket.StatusPolicyViolation, Message: "C60 requires its native u64 clock"}
 		}
 		return nil
@@ -248,13 +248,18 @@ func (g *NativeGuard) validateBody(ctx context.Context, mid uint16, body []byte)
 }
 
 func validateM4(mid uint16, body []byte) error {
-	lengths := map[uint16]int{501: 9, 503: 13, 510: 12, 514: 8, 613: 0}
-	wantLen, ok := lengths[mid]
-	if !ok || len(body) != wantLen {
-		return errors.New("M4 payload length")
-	}
 	if mid == 613 {
+		// AS3 RequestExitBattleEnd has 1-byte m_type (BE_T_PAIR=1, BE_T_BACK=2, BE_T_EXIT_HALL=3) with optional zero-padding.
+		// Native HTML5 legacy client sent 0 bytes.
+		if len(body) > 1 && !protocol.AllZeroBytes(body[1:]) {
+			return errors.New("M4 payload length")
+		}
 		return nil
+	}
+	lengths := map[uint16]int{501: 9, 503: 13, 510: 12, 514: 8}
+	wantLen, ok := lengths[mid]
+	if !ok || len(body) < wantLen || !protocol.AllZeroBytes(body[wantLen:]) {
+		return errors.New("M4 payload length")
 	}
 	r := protocol.NewReader(body)
 	var scene uint32
@@ -309,7 +314,7 @@ func validateM4(mid uint16, body []byte) error {
 func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 	lengths := map[uint16]int{
 		215: 13, 509: 4, 512: 4, 552: 4,
-		601: 18, 602: 5, 605: 16, 607: 5,
+		601: 18, 603: 4, 605: 16, 607: 5,
 		610: 1, 611: 0, 614: 4,
 	}
 	r := protocol.NewReader(body)
@@ -320,14 +325,20 @@ func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 		if _, err := r.ReadPString(); err != nil {
 			return err
 		}
-		if r.Remaining() != 4 {
+		if r.Remaining() < 4 || !protocol.AllZeroBytes(r.RemainingBytes()[4:]) {
 			return errors.New("C600 length")
 		}
 		return nil
 	}
-	wantLen, ok := lengths[mid]
-	if !ok || len(body) != wantLen {
-		return errors.New("M3 payload length")
+	if mid == 602 {
+		if len(body) < 1 {
+			return errors.New("C602 length")
+		}
+	} else {
+		wantLen, ok := lengths[mid]
+		if !ok || len(body) < wantLen || !protocol.AllZeroBytes(body[wantLen:]) {
+			return errors.New("M3 payload length")
+		}
 	}
 	switch mid {
 	case 215:
@@ -345,13 +356,16 @@ func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 		}
 	case 602:
 		op, _ := r.ReadU8()
-		target, _ := r.ReadU32()
+		target := uint32(0)
+		if len(body) >= 5 {
+			target, _ = r.ReadU32()
+		}
 		switch op {
-		case 1, 2, 3, 4, 24:
+		case 1, 2, 3, 4, 20, 24:
 		default:
 			return errors.New("C602 operation")
 		}
-		if target != 0 && int64(target) != g.boundProfile {
+		if op != 20 && target != 0 && target != 0xFFFFFFFF && int64(target) != g.boundProfile {
 			return errors.New("C602 target")
 		}
 	case 605:
@@ -395,19 +409,40 @@ var validPveMaps = map[uint32]struct{}{
 func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 	switch mid {
 	case 350, 556, 557:
-		if len(body) != 0 {
+		if !protocol.AllZeroBytes(body) {
 			return errors.New("world boss request must have an empty body")
 		}
+		return nil
+	case 70, 71, 671, 673, 674, 675, 676:
+		// Deferred guild branches (guilds.py REQUESTS / DEFERRED):
+		// ApplyGuildOp ignores payload and returns the friendly deferred tip frame.
 		return nil
 	case 60006:
 		if _, err := protocol.DecodeRoomsV1Payload(body, protocol.RoomsV1MaxRequestBytes); err != nil {
 			return errors.New("invalid C60006 rooms-v1 payload")
 		}
 		return nil
-	case 60000, 60002, 60004, 60008:
+	case 60000:
+		raw, err := protocol.DecodeMailV1Payload(body)
+		if err != nil || !json.Valid(raw) {
+			return errors.New("invalid C60000 mail-v1 payload")
+		}
+		return nil
+	case 60008:
+		raw, err := protocol.DecodeShopV1Payload(body)
+		if err != nil || !json.Valid(raw) {
+			return errors.New("invalid C60008 shop-v1 payload")
+		}
+		return nil
+	case 60002:
+		if len(body) < 1 || body[0] != 1 || !protocol.AllZeroBytes(body[1:]) {
+			return errors.New("invalid C60002 world boss meta payload")
+		}
+		return nil
+	case 60004:
 		if len(body) >= 2 {
 			declared := int(binary.LittleEndian.Uint16(body[:2]))
-			if declared > 0 && declared <= 65536 && len(body) == declared+2 && json.Valid(body[2:]) {
+			if declared > 0 && declared <= 65536 && len(body) >= declared+2 && protocol.AllZeroBytes(body[declared+2:]) && json.Valid(body[2:declared+2]) {
 				return nil
 			}
 		}
@@ -610,12 +645,12 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		for _, k := range []string{"skillSlot", "keyBoardSet"} {
 			if val, exists := opts[k]; exists {
 				var arr []any
-				if err := json.Unmarshal(val, &arr); err != nil {
+				if err := json.Unmarshal(val, &arr); err != nil || arr == nil {
 					return errors.New("M8 native character options")
 				}
 			}
 		}
-	case 423, 652, 657, 660, 666:
+	case 423, 652, 657, 660, 666, 667:
 	case 424:
 		if _, err := readBoard(); err != nil {
 			return err
@@ -673,9 +708,18 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 				return errors.New("M8 crystal exchange amount")
 			}
 		}
-		tail, err := r.ReadU16()
-		if err != nil || tail != 0 {
-			return errors.New("M8 crystal exchange uses fragments")
+		coinCnt, err := r.ReadU16()
+		if err != nil || coinCnt > 10 {
+			return errors.New("M8 crystal exchange coin count")
+		}
+		for i := 0; i < int(coinCnt); i++ {
+			if _, err := r.ReadU32(); err != nil {
+				return err
+			}
+			val, err := r.ReadI32()
+			if err != nil || val < 0 {
+				return errors.New("M8 crystal exchange coin value")
+			}
 		}
 	case 75:
 		name, err := r.ReadString(96, false)
@@ -735,7 +779,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if !ok {
 			return errors.New("M8 Guild recruitment setting")
 		}
-	case 665:
+	case 664, 665:
 		teamID, err := r.ReadU32()
 		if err != nil || teamID == 0 {
 			return errors.New("M8 Guild team")
@@ -802,7 +846,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 				return err
 			}
 		}
-	case 662, 663:
+	case 661, 662, 663:
 		if _, err := r.ReadString(1000, true); err != nil {
 			return err
 		}
@@ -822,7 +866,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		return fmt.Errorf("unreviewed M8 request %d", mid)
 	}
 
-	if r.Remaining() != 0 {
+	if !protocol.AllZeroBytes(r.RemainingBytes()) {
 		return errors.New("M8 payload length")
 	}
 	return nil

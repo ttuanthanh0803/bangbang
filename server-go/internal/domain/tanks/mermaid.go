@@ -29,11 +29,43 @@ func NewMermaidBehavior() arena.TankBehavior {
 	return &MermaidBehavior{}
 }
 
+func (t *MermaidBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *MermaidBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *MermaidBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := mermaidSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *MermaidBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range mermaidSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *MermaidBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, mermaidSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
 func (t *MermaidBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 340101)
 }
 
@@ -105,7 +137,7 @@ func (t *MermaidBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	}
 	var contacts []contact
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || proj.HasHit(tgt.ID) {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
 			continue
 		}
 		if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, rad); ok {
@@ -120,7 +152,7 @@ func (t *MermaidBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 	}
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -132,7 +164,7 @@ func (t *MermaidBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			return true
 		}
-		proj.RecordHit(c.a.ID)
+		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.a.ID, Generation: c.a.Generation})
 		t.hit(a, self, c.a, proj.Raw, nowMS)
 		applyBuffIDs(a, self, c.a, nowMS, 340302)
 	}
@@ -171,7 +203,7 @@ func (t *MermaidBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 6000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	ownerID := self.ID
 	switch slot {
 	case 0, 10:
@@ -234,6 +266,8 @@ func (t *MermaidBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		emitSkillReadyScene(a, self, 340301, start, dest, 0)
 		self.SyncSpeed(a, nowMS)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }

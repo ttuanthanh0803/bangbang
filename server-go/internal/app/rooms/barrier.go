@@ -2,6 +2,7 @@ package rooms
 
 import (
 	"sort"
+	"time"
 )
 
 // ReportLoadProgress records C605 load progress (0..100) for one connected human in PhaseLoading.
@@ -118,7 +119,7 @@ func (h *Hub) buildBarrierResultLocked(room *roomRecord) BarrierResult {
 	for _, m := range data.Members {
 		humanIDs = append(humanIDs, m.ProfileID)
 	}
-	sort.Slice(humanIDs, func(i, j int) bool { return humanIDs[i] < humanIDs[j] })
+	sort.SliceStable(humanIDs, func(i, j int) bool { return humanIDs[i] < humanIDs[j] })
 
 	rates := make([]LoadedRate, 0, len(data.Members)+len(data.Bots))
 	for _, pid := range humanIDs {
@@ -149,6 +150,7 @@ func (h *Hub) EndBattle(roomID uint32) (*RoomView, error) {
 		return nil, nil
 	}
 	room.phase = PhaseWaiting
+	room.selectionDeadline = time.Time{}
 	room.selectionID = ""
 	room.locked = make(map[int64]bool)
 	room.runtimeIDs = nil
@@ -164,6 +166,8 @@ func (h *Hub) EndBattle(roomID uint32) (*RoomView, error) {
 			if h.rooms[roomID] == nil {
 				return nil, nil
 			}
+		} else {
+			h.restorePeerPrimaryLocked(s.accountID)
 		}
 	}
 	h.changedLocked(room, "battle_ended", 0, true)

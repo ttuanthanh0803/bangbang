@@ -149,4 +149,24 @@ func TestBotsEndpointsAuthValidationAndPersistence(t *testing.T) {
 	if rankedEff := bots.EffectiveRoomSetup(bots.RoomScopeRanked, 1000, getResp.Setup); rankedEff.BotGuild || rankedEff.Mode != "pk_robo" || rankedEff.BotAI != bots.PolicyLegacy {
 		t.Fatalf("saved custom setup leaked into Ranked room: %+v", rankedEff)
 	}
+
+	// 6. Empty allies/enemies slices must serialize as JSON [] and NEVER null (www/bots.html reads .length).
+	emptySlicePayload := `{"mode":"pk_robo","allies":[],"enemies":[5],"bot_ai":"legacy"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/bots/save", bytes.NewBufferString(emptySlicePayload))
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty allies /api/bots/save status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"allies":[]`)) {
+		t.Fatalf("expected non-null empty JSON array \"allies\":[], got: %s", rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/bots/get", nil)
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"allies":[]`)) {
+		t.Fatalf("expected /api/bots/get to return \"allies\":[], got status=%d body=%s", rec.Code, rec.Body.String())
+	}
 }

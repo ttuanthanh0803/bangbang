@@ -46,6 +46,40 @@ func NewDarkKnightBehavior() arena.TankBehavior {
 	}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *DarkKnightBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether DarkKnight is channeling R (305401).
+func (t *DarkKnightBehavior) IsReady() bool { return t.channel != nil }
+
+func (t *DarkKnightBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range darkKnightSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *DarkKnightBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := darkKnightSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *DarkKnightBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
+	t.syncCooldownSlots(self)
+}
+
 func (t *DarkKnightBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, darkKnightSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
@@ -80,7 +114,8 @@ func (t *DarkKnightBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActo
 func (t *DarkKnightBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	if buff != nil && buff.TemplateID == 305202 {
 		removeBuffIDs(a, self, nowMS, 305201, 305203, 305204, 305205)
-		startSlotCooldown(a, self, 305201, 1, 8000, nowMS)
+		self.SetCooldown(1, 305201, nowMS+self.SkillCooldown(a, 8000, 1))
+		t.emitCD(a, self, 1)
 	}
 }
 
@@ -227,7 +262,7 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		t.stepWarning(a, ownerID, gen, 1, nowMS+1000)
 	} else {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 2: 25000, 10: 6000}[slot]
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	switch slot {
 	case 0:
@@ -257,8 +292,9 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 			}
 		})
 	case 2:
-		for _, tgt := range coneEnemyTargets(a, self, start, dest, 240, 90, nowMS) {
-			if tgt.TankID == 20006 || tgt.TankID == 20017 {
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || tgt.NPCTemplateID == 20006 || tgt.NPCTemplateID == 20017 ||
+				!geometry.InCone(tgt.PositionAt(nowMS), start, dest, 240, 90) {
 				continue
 			}
 			applyBuffIDs(a, self, tgt, nowMS, 305301)
@@ -270,7 +306,12 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 			t.poison(a, self, tgt, self.Generation, pen, nowMS)
 		}
 		back := aimedPoint(start, geometry.Point{X: 2*start.X - dest.X, Y: 2*start.Y - dest.Y}, 192, true)
-		origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		wasMoving := self.Motion != nil
+		stoppedPos := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		origin := start
+		if wasMoving && self.Motion == nil {
+			origin = stoppedPos
+		}
 		dur := self.SetMotion(a, origin, back, 960, 0, 4, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		if self.Motion != nil {
@@ -280,7 +321,9 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 	if slot != 0 {
 		emitSkillScene(a, self, skillID, start, dest, 0)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 
@@ -292,8 +335,13 @@ func (t *DarkKnightBehavior) stepWarning(a *arena.Arena, ownerID, gen, idx int, 
 		}
 		pos := cur.PositionAt(dueMS)
 		emitSkillScene(ar, cur, 305221, pos, pos, 0)
-		for _, tgt := range areaEnemyTargets(ar, cur, pos, 480, dueMS) {
-			applyBuffIDs(ar, cur, tgt, dueMS, 305221)
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
+			if geometry.Dist(pos, tgt.PositionAt(dueMS)) <= 480 {
+				applyBuffIDs(ar, cur, tgt, dueMS, 305221)
+			}
 		}
 		if idx < 4 {
 			t.stepWarning(ar, ownerID, gen, idx+1, dueMS+1000)

@@ -8,6 +8,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var sasukeSlots = map[int]int{0: 368100, 1: 368201, 2: 368301, 10: 368401}
@@ -56,14 +57,18 @@ func (s *sasukeShadowBehavior) SpeedOverride(a *arena.Arena, self *arena.TankAct
 
 func (s *sasukeShadowBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	id := self.ID
+	gen := self.Generation
 	a.Queue(nowMS+3000, func(ar *arena.Arena, dueMS int64) {
-		if cl, ok := ar.Actor(id); ok && cl.Alive {
-			pos := cl.PositionAt(dueMS)
-			emitSkillScene(ar, cl, 368421, pos, pos, 0)
+		if cl, ok := ar.Actor(id); ok && cl.Generation == gen && cl.Alive {
 			cl.CommitHP(ar, zeroDecimal(), cl, false, dueMS)
-			ar.QueueSceneUpdate().Removed = append(ar.QueueSceneUpdate().Removed, uint32(cl.ID))
 		}
 	})
+}
+
+func (s *sasukeShadowBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, nowMS int64) {
+	pos := self.PositionAt(nowMS)
+	emitSkillScene(a, self, 368421, pos, pos, 0)
+	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
 }
 
 // SasukeBehavior implements tank 10000093 (Sasuke).
@@ -81,6 +86,27 @@ func NewSasukeBehavior() arena.TankBehavior {
 	return &SasukeBehavior{dots: make(map[arena.ActorGenKey]*sasukeDot)}
 }
 
+func (t *SasukeBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *SasukeBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *SasukeBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	if _, ok := sasukeSlots[slot]; !ok {
+		return nil
+	}
+	sk := t.skill(self, slot, nowMS)
+	endMS := self.CooldownEnd(slot)
+	if sk == 368320 || sk == 368410 {
+		endMS = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, endMS)), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *SasukeBehavior) skill(self *arena.TankActor, slot int, nowMS int64) int {
 	if slot == 0 && self.HasBuff(368301, nowMS) {
 		return 368310
@@ -95,6 +121,9 @@ func (t *SasukeBehavior) skill(self *arena.TankActor, slot int, nowMS int64) int
 }
 
 func (t *SasukeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	sk := t.skill(self, slot, nowMS)
 	endMS := self.CooldownEnd(slot)
 	if sk == 368320 || sk == 368410 {
@@ -124,6 +153,16 @@ func (t *SasukeBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	t.ready, t.dash, t.counter = nil, nil, nil
 	t.wardCount = 0
 	t.dots = make(map[arena.ActorGenKey]*sasukeDot)
+	if self.Cooldowns != nil {
+		for s, sk := range sasukeSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	applyBuffIDs(a, self, self, nowMS, 368101)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	for _, s := range []int{0, 1, 2, 10} {
@@ -187,7 +226,7 @@ func (t *SasukeBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor,
 		applyBuffIDs(a, self, self, nowMS, 368403, 368404)
 		applyBuffIDs(a, self, source, nowMS, 368405)
 		rem := max64(0, self.CooldownEnd(1)-nowMS)
-		self.SetCooldown(1, 368201, nowMS+int64(math.Round(float64(rem)*0.25)))
+		self.SetCooldown(1, 368201, nowMS+int64(pycompat.Round(float64(rem)*0.25)))
 		if cl, err := a.SpawnSummon(self, arena.SummonConfig{
 			TankID:     self.TankID,
 			Level:      self.TankLevel,
@@ -195,11 +234,21 @@ func (t *SasukeBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor,
 			Position:   intPoint(pos),
 			DurationMS: 3000,
 			IsNPC:      true,
+			Name:       self.Name,
 			Behavior:   &sasukeShadowBehavior{},
 		}, nowMS); err == nil && cl != nil {
-			cl.MaxHP = decMulStr(a.DecCtx, self.MaxHP, "0.00001")
+			hpDec := decMulStr(a.DecCtx, self.MaxHP, "0.00001")
+			if q, errQ := a.Calc.Quantize(hpDec); errQ == nil {
+				hpDec = q
+			}
+			minHP := apd.New(1, -3)
+			if hpDec.Cmp(minHP) < 0 {
+				hpDec = minHP
+			}
+			cl.MaxHP = hpDec
 			cl.HP = cl.MaxHP
 			cl.LastSpeed = 0
+			cl.RespawnDelayMS = 0
 		}
 		t.emitCD(a, self, 1, false, nowMS)
 		t.emitCD(a, self, 10, true, nowMS)
@@ -258,6 +307,11 @@ func (t *SasukeBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor
 }
 
 func (t *SasukeBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	for k, d := range t.dots {
+		if d.end.AtMS <= nowMS {
+			delete(t.dots, k)
+		}
+	}
 	if t.ready != nil && self.SkillSealed(a, t.ready.slot, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
@@ -350,7 +404,10 @@ func (t *SasukeBehavior) stepSpread(a *arena.Arena, ownerID int, dot *sasukeDot,
 			return
 		}
 		pos := tgt.PositionAt(dueMS)
-		for _, en := range areaEnemyTargets(ar, cur, pos, 144, dueMS) {
+		for _, en := range ar.ActorsInOrder() {
+			if !en.Alive || en.Camp == cur.Camp || en.IsUntargetable(ar, dueMS) || geometry.Dist(pos, en.PositionAt(dueMS)) > 144 {
+				continue
+			}
 			if en.IsNPC && !dot.form {
 				continue
 			}
@@ -362,8 +419,8 @@ func (t *SasukeBehavior) stepSpread(a *arena.Arena, ownerID int, dot *sasukeDot,
 	})
 }
 
-func (t *SasukeBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw, power *apd.Decimal, gen int, nowMS int64) {
-	dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, 368201, nowMS)
+func (t *SasukeBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw, power *apd.Decimal, gen, skillID int, nowMS int64) {
+	dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, skillID, nowMS)
 	t.ignite(a, self, target, power, gen, 0, nil, false, nowMS)
 }
 
@@ -381,7 +438,10 @@ func (t *SasukeBehavior) stepDash(a *arena.Arena, ownerID int, cast *sasukeCast,
 		}
 		start := cur.PositionAt(cast.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if cast.hits[key] {
 				continue
@@ -390,7 +450,7 @@ func (t *SasukeBehavior) stepDash(a *arena.Arena, ownerID int, cast *sasukeCast,
 				continue
 			}
 			cast.hits[key] = true
-			t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.06"), cast.power, cast.generation, dueMS)
+			t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.06"), cast.power, cast.generation, 368201, dueMS)
 			applyBuffIDs(ar, cur, tgt, dueMS, 368203)
 			if tgt.HasBuff(368305, dueMS) {
 				applyBuffIDs(ar, cur, tgt, dueMS, 368204)
@@ -403,7 +463,7 @@ func (t *SasukeBehavior) stepDash(a *arena.Arena, ownerID int, cast *sasukeCast,
 			removeBuffIDs(ar, cur, dueMS, 368201)
 		} else {
 			cast.previous.Set(dueMS)
-			t.stepDash(ar, ownerID, cast, min64(dueMS+20, cur.Motion.End.AtMS))
+			t.stepDash(ar, ownerID, cast, min64(dueMS+20, min64(cast.end.AtMS, cur.Motion.End.AtMS)))
 		}
 	})
 }
@@ -439,7 +499,7 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	if skill != 368320 && skill != 368410 {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 20000, 10: 8000}[slot]
-		self.SetCooldown(slot, skill, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -513,8 +573,11 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 					if !ok2 {
 						return
 					}
-					for _, tgt := range areaEnemyTargets(a2, c2, cast.dest, 192, hMS) {
-						t.hit(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "3.87"), cast.power, cast.generation, hMS)
+					for _, tgt := range a2.ActorsInOrder() {
+						if !tgt.Alive || tgt.Camp == c2.Camp || tgt.IsUntargetable(a2, hMS) || geometry.Dist(cast.dest, tgt.PositionAt(hMS)) > 192 {
+							continue
+						}
+						t.hit(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "3.87"), cast.power, cast.generation, 368320, hMS)
 					}
 				})
 			default:
@@ -524,12 +587,15 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				}
 				tPos := tgt.PositionAt(dueMS)
 				l := math.Hypot(cast.vx, cast.vy)
-				bDest := cur.BlinkDestination(ar, cStart, geometry.Point{X: tPos.X - 72*cast.vx/l, Y: tPos.Y - 72*cast.vy/l}, dueMS)
+				bDest := cur.BlinkDestination(ar, cStart, geometry.Point{
+					X: float64(pycompat.Round(tPos.X - 72*cast.vx/l)),
+					Y: float64(pycompat.Round(tPos.Y - 72*cast.vy/l)),
+				}, dueMS)
 				cur.Position = bDest
 				cur.Motion = nil
 				cur.ForcedUntil.Set(dueMS)
 				emitMoveScene(ar, cur, bDest, 0, 5)
-				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2"), cast.power, cast.generation, dueMS)
+				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2"), cast.power, cast.generation, 368410, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 368412, 368415)
 				applyBuffIDs(ar, cur, cur, dueMS, 368413)
 				t.resource(ar, cur, 30, dueMS)
@@ -546,8 +612,11 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	} else {
 		t.resource(a, self, -100, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 368301, 368302, 368304)
-		for _, tgt := range areaEnemyTargets(a, self, start, 192, nowMS) {
-			t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "2.46"), power, self.Generation, nowMS)
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
+				continue
+			}
+			t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "2.46"), power, self.Generation, 368301, nowMS)
 			applyBuffIDs(a, self, tgt, nowMS, 368305, 368306)
 		}
 		t.emitCD(a, self, 0, true, nowMS)

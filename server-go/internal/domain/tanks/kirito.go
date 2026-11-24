@@ -8,6 +8,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
@@ -42,8 +43,38 @@ func NewKiritoBehavior() arena.TankBehavior {
 	return &KiritoBehavior{}
 }
 
-func (t *KiritoBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.passiveReadyAt)
+func (t *KiritoBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *KiritoBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *KiritoBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := kiritoSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && self.HasBuff(371121, nowMS) {
+		skill = 371131
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *KiritoBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range kiritoSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 func (t *KiritoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -55,8 +86,9 @@ func (t *KiritoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int,
 }
 
 func (t *KiritoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.passiveReadyAt)
 	t.ready, t.dash, t.vanish = nil, nil, nil
-	t.passiveReadyAt.Clear()
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 371101, 371102)
 	t.emitCD(a, self, 0, true, nowMS)
 }
@@ -174,6 +206,17 @@ func (t *KiritoBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	}
 }
 
+func (t *KiritoBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
+	if msgID == protocol.MsgCBattleAim && len(payload) >= 8 && t.vanish != nil && t.vanish.slot == 2 {
+		in, err := arena.DecodeAimInput(payload)
+		if err == nil && in.SceneID == a.SceneID {
+			t.vanish.dest = geometry.Point{X: float64(in.X), Y: float64(in.Y)}
+		}
+		return true
+	}
+	return false
+}
+
 func (t *KiritoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
 	if proj.SkillTemplate != 371100 && proj.SkillTemplate != 371131 {
 		return false
@@ -209,13 +252,15 @@ func (t *KiritoBehavior) carry(a *arena.Arena, self, tgt *arena.TankActor, cast 
 		dest = geometry.PointAt(start, dest, math.Max(0, frac-0.0001))
 		hitWall = true
 	}
+	if start != curPos {
+		tgt.Position = intPoint(start)
+		tgt.Motion = nil
+	}
 	if tgt.Behavior != nil {
 		tgt.Behavior.Interrupt(a, tgt, "carry", nowMS)
 	}
 	if start != curPos {
-		tgt.Position = intPoint(start)
-		tgt.Motion = nil
-		emitMoveScene(a, tgt, tgt.Position, 0, 5)
+		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(tgt.ID), int16(tgt.Position.X), int16(tgt.Position.Y)))
 	}
 	dur := tgt.SetMotion(a, start, dest, 1200, 0, 1, nowMS)
 	tgt.ForcedUntil.Set(nowMS + dur)
@@ -270,7 +315,10 @@ func (t *KiritoBehavior) stepDash(a *arena.Arena, ownerID int, cast *kiritoCast,
 			cast.dest = cur.Motion.Dest
 			cast.wall = true
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if cast.hits[key] {
 				continue
@@ -308,7 +356,7 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		enh := self.HasBuff(371121, nowMS)
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -333,7 +381,9 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			}
 			self.RemoveBuffByTemplate(a, 371121, nowMS)
 		}
-		t.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	ownerID := self.ID
@@ -366,7 +416,9 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		t.stepDash(a, ownerID, cast, nowMS+min64(20, dur))
 		applyBuffDur(a, self, self, 371201, dur, nowMS)
 		emitMoveScene(a, self, intPoint(fDest), 1200, 3)
-		t.emitCD(a, self, 1, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 1, false, nowMS)
+		}
 		return true
 	}
 	if slot == 2 {
@@ -428,7 +480,9 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			obj := ar.AddObject(371308, cur.Camp, cur.ID, intPoint(cast.start))
 			ar.Queue(dueMS+100, func(a2 *arena.Arena, _ int64) { a2.RemoveObject(obj, false) })
 		})
-		t.emitCD(a, self, 2, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 2, false, nowMS)
+		}
 		self.SyncSpeed(a, nowMS)
 		return true
 	}
@@ -440,7 +494,8 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	cast.visObj = vID
 	t.ready = cast
 	a.Queue(nowMS+450, func(ar *arena.Arena, _ int64) {
-		ar.RemoveObject(cast.visObj, t.vanish == cast)
+		cur, ok := ar.Actor(ownerID)
+		ar.RemoveObject(cast.visObj, ok && t.vanish == cast && cur.Alive)
 	})
 	a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
@@ -475,7 +530,9 @@ func (t *KiritoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		})
 	})
 	emitSkillReadyScene(a, self, 371401, start, dest, 0)
-	t.emitCD(a, self, 10, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, 10, false, nowMS)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

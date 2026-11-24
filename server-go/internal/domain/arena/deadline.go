@@ -4,6 +4,7 @@ package arena
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"time"
@@ -58,11 +59,25 @@ func (d Deadline) Remaining(nowMS int64) int64 {
 	return d.AtMS - nowMS
 }
 
-// Shift advances or rewinds AtMS by deltaMS when active.
+// Shift advances or rewinds AtMS by deltaMS when active, clamping against int64 overflow
+// so permanent math.MaxInt64 deadlines never wrap negative.
 func (d *Deadline) Shift(deltaMS int64) {
 	if d.Active {
-		d.AtMS += deltaMS
+		d.AtMS = shiftTimestamp(d.AtMS, deltaMS)
 	}
+}
+
+func shiftTimestamp(ts, deltaMS int64) int64 {
+	if ts == math.MaxInt64 || deltaMS == 0 {
+		return ts
+	}
+	if deltaMS > 0 && ts > math.MaxInt64-deltaMS {
+		return math.MaxInt64
+	}
+	if deltaMS < 0 && ts < math.MinInt64-deltaMS {
+		return math.MinInt64
+	}
+	return ts + deltaMS
 }
 
 // DeadlineRegistry collects registered *Deadline handles across an Arena and its actors/modes.
@@ -78,7 +93,17 @@ func NewDeadlineRegistry() *DeadlineRegistry {
 // Register registers one or more Deadline pointers so ShiftAll shifts them automatically.
 func (r *DeadlineRegistry) Register(deadlines ...*Deadline) {
 	for _, d := range deadlines {
-		if d != nil {
+		if d == nil {
+			continue
+		}
+		found := false
+		for _, existing := range r.items {
+			if existing == d {
+				found = true
+				break
+			}
+		}
+		if !found {
 			r.items = append(r.items, d)
 		}
 	}

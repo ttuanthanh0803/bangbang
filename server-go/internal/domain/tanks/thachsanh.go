@@ -29,6 +29,20 @@ func NewThachSanhBehavior() arena.TankBehavior {
 	return &ThachSanhBehavior{}
 }
 
+func (t *ThachSanhBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *ThachSanhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := thachSanhSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && self.HasBuff(338302, nowMS) {
+		skill = 338311
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *ThachSanhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	skill := thachSanhSlots[slot]
 	if slot == 0 && self.HasBuff(338302, nowMS) {
@@ -38,7 +52,9 @@ func (t *ThachSanhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot i
 }
 
 func (t *ThachSanhBehavior) emitBasicSlot(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	t.emitCD(a, self, 0, true, nowMS)
+	if self.ID == 1 {
+		t.emitCD(a, self, 0, true, nowMS)
+	}
 	t.emitCD(a, self, 0, false, nowMS)
 }
 
@@ -118,9 +134,10 @@ func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankAc
 			ls = proj.Lifesteal
 		}
 		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
-			School:    combatmath.SchoolPhysical,
-			Basic:     proj.Basic,
-			Lifesteal: ls,
+			School:          combatmath.SchoolPhysical,
+			Basic:           proj.Basic,
+			Lifesteal:       ls,
+			CriticalDisplay: proj.CriticalDisplay,
 		}, nowMS)
 		if wasAlive && !target.Alive {
 			t.reward(a, self, proj.SourceGeneration, nowMS)
@@ -146,7 +163,7 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	}
 	var contacts []contact
 	for _, tgt := range a.ActorsInOrder() {
-		if tgt.Alive && tgt.Camp != self.Camp && !proj.HasHit(tgt.ID) {
+		if tgt.Alive && tgt.Camp != self.Camp && !hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
 			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
 				contacts = append(contacts, contact{f: f, a: tgt})
 			}
@@ -164,8 +181,8 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 		if hasWall && c.f >= wallFrac {
 			break
 		}
-		proj.RecordHit(c.a.ID)
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.a.ID, Generation: c.a.Generation})
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -219,7 +236,7 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 	case 2:
 		baseCD = 30000
 	}
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	t.emitCD(a, self, slot, false, nowMS)
 	power := self.CombatStat(a, "iAttack", nowMS)
 	switch slot {
@@ -249,6 +266,7 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 			Power:           power,
 			SpeedMultiplier: 1.5,
 			Lifesteal:       self.AttrBonus(a, []int{28}, nowMS),
+			CriticalDisplay: critical,
 		}, nowMS)
 	case 1:
 		budget := make(map[arena.ActorGenKey]*apd.Decimal)

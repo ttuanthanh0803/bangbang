@@ -24,6 +24,7 @@ const (
 type assetConfig struct {
 	WWWDir           string
 	R2URL            string
+	PreferR2         bool
 	FallbackURL      string
 	CacheFallback    bool
 	HTTPClient       *http.Client
@@ -37,6 +38,7 @@ type assetConfig struct {
 type assetServer struct {
 	wwwDir           string
 	r2URL            string
+	preferR2         bool
 	fallbackURL      string
 	cacheFallback    bool
 	client           *http.Client
@@ -78,6 +80,7 @@ func newAssetServer(cfg assetConfig) *assetServer {
 	return &assetServer{
 		wwwDir:           cfg.WWWDir,
 		r2URL:            strings.TrimRight(cfg.R2URL, "/"),
+		preferR2:         cfg.PreferR2,
 		fallbackURL:      strings.TrimRight(cfg.FallbackURL, "/"),
 		cacheFallback:    cfg.CacheFallback,
 		client:           client,
@@ -105,6 +108,12 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.preferR2 && s.r2URL != "" && isR2AssetPath(cleaned) {
+		if s.serveFromR2(w, r, cleaned) {
+			return
+		}
+	}
+
 	var absRoot string
 	var target string
 	if s.wwwDir != "" {
@@ -123,18 +132,32 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if info, err := os.Stat(target); err == nil {
 			if info.IsDir() {
 				index := filepath.Join(target, "index.html")
-				if _, err := os.Stat(index); err != nil {
+				indexInfo, idxErr := os.Stat(index)
+				if idxErr != nil {
 					http.NotFound(w, r)
 					return
 				}
 				target = index
+				info = indexInfo
+			}
+			// Avoid Go's http.ServeFile 301 redirect when URL ends with /index.html;
+			// Python's SimpleHTTPRequestHandler serves /index.html directly with 200 OK.
+			if strings.HasSuffix(r.URL.Path, "/index.html") {
+				f, openErr := os.Open(target)
+				if openErr != nil {
+					http.NotFound(w, r)
+					return
+				}
+				defer func() { _ = f.Close() }()
+				http.ServeContent(w, r, "index.html", info.ModTime(), f)
+				return
 			}
 			http.ServeFile(w, r, target)
 			return
 		}
 	}
 
-	if s.r2URL != "" && isR2AssetPath(cleaned) {
+	if !s.preferR2 && s.r2URL != "" && isR2AssetPath(cleaned) {
 		if s.serveFromR2(w, r, cleaned) {
 			return
 		}
@@ -147,8 +170,14 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(strings.ToLower(cleaned), ".xml") {
-		writeRaw(w, http.StatusOK, "application/xml; charset=utf-8",
-			[]byte(`<?xml version="1.0" encoding="utf-8"?><config><localDatas></localDatas></config>`))
+		emptyXML := []byte(`<?xml version="1.0" encoding="utf-8"?><config><localDatas></localDatas></config>`)
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(emptyXML)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(emptyXML)
+		}
 		return
 	}
 

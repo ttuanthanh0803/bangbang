@@ -48,12 +48,14 @@ func RegisterBotSetupRoutes(mux *http.ServeMux, authSvc *auth.Service, pool *pgx
 				}
 			}
 		}
+		normalizeSetupSlices(&setup)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"success":  true,
 			"setup":    setup,
 			"modes":    bots.ModeMaps,
 			"ai_tanks": bots.AITankNames(),
+			"tanks":    bots.AITankNames(),
 		})
 	})
 
@@ -90,6 +92,7 @@ func RegisterBotSetupRoutes(mux *http.ServeMux, authSvc *auth.Service, pool *pgx
 			})
 			return
 		}
+		normalizeSetupSlices(&valid)
 		encoded, err := json.Marshal(valid)
 		if err != nil {
 			logger.Error("marshal validated bot setup failed", slog.Any("err", err))
@@ -116,6 +119,7 @@ func RegisterBotSetupRoutes(mux *http.ServeMux, authSvc *auth.Service, pool *pgx
 			"ok":      true,
 			"success": true,
 			"setup":   valid,
+			"tanks":   bots.AITankNames(),
 		})
 	})
 }
@@ -172,4 +176,13 @@ func authenticateProfile(
 		return sqlcdb.Profile{}, false
 	}
 	return prof, true
+}
+
+func normalizeSetupSlices(s *bots.Setup) {
+	if s.Allies == nil {
+		s.Allies = []int{}
+	}
+	if s.Enemies == nil {
+		s.Enemies = []int{}
+	}
 }

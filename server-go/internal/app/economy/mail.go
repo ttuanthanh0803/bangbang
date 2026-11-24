@@ -14,11 +14,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/tanks"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
@@ -41,8 +44,9 @@ var (
 
 // MailError carries a structured error code and Vietnamese message for mail operations.
 type MailError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 func (e *MailError) Error() string { return e.Message }
@@ -62,6 +66,8 @@ type MailReward struct {
 	Kind     string `json:"kind"`
 	ID       any    `json:"id"`
 	Quantity int    `json:"quantity"`
+	Category string `json:"category,omitempty"`
+	Name     string `json:"name,omitempty"`
 }
 
 // MailSendRequest is the input for SendOfflineMail.
@@ -81,6 +87,7 @@ type MailSendResult struct {
 	Status    string        `json:"status"`
 	Duplicate bool          `json:"duplicate"`
 	CreatedAt int64         `json:"created_at"`
+	Removed   bool          `json:"removed,omitempty"`
 }
 
 // MailV1Result holds native frames + S60001 reply for C60000.
@@ -111,7 +118,7 @@ func MailUnreadCount(ctx context.Context, pool *pgxpool.Pool, profileID int64) i
 	return int32(cnt.Unread)
 }
 
-func normalizeMailRewards(rewards []MailReward, shopCat *NormalShopCatalog) ([]MailReward, error) {
+func normalizeMailRewards(rewards []MailReward, effCat *NormalShopCatalog) ([]MailReward, error) {
 	if len(rewards) < 1 || len(rewards) > MailMaxRows {
 		return nil, newMailError("rewards_invalid", "Mỗi thư cần từ 1 đến 16 dòng quà.")
 	}
@@ -126,6 +133,8 @@ func normalizeMailRewards(rewards []MailReward, shopCat *NormalShopCatalog) ([]M
 		}
 		var key string
 		var normID any
+		var category string
+		var name string
 		if r.Kind == "currency" {
 			idStr, ok := r.ID.(string)
 			if !ok || (idStr != "cash" && idStr != "golden" && idStr != "gift") {
@@ -133,6 +142,15 @@ func normalizeMailRewards(rewards []MailReward, shopCat *NormalShopCatalog) ([]M
 			}
 			key = "currency:" + idStr
 			normID = idStr
+			category = "currency"
+			switch idStr {
+			case "cash":
+				name = "Xu"
+			case "golden":
+				name = "Bạc"
+			case "gift":
+				name = "Xu khóa"
+			}
 		} else {
 			idInt, ok := grantIDInt(r.ID)
 			if !ok || idInt < 1 {
@@ -140,6 +158,13 @@ func normalizeMailRewards(rewards []MailReward, shopCat *NormalShopCatalog) ([]M
 			}
 			key = r.Kind + ":" + strconv.Itoa(idInt)
 			normID = idInt
+			if r.Kind == "tank" {
+				category = "tank"
+				name = fmt.Sprintf("Tank %d", idInt)
+			} else {
+				category = "material"
+				name = fmt.Sprintf("Vật phẩm %d", idInt)
+			}
 		}
 		if seen[key] {
 			return nil, newMailError("reward_duplicate", "Mỗi món quà chỉ xuất hiện một dòng.")
@@ -149,25 +174,37 @@ func normalizeMailRewards(rewards []MailReward, shopCat *NormalShopCatalog) ([]M
 			if r.Quantity > 2_000_000_000 {
 				return nil, newMailError("quantity_invalid", "Số lượng quà vượt giới hạn an toàn.")
 			}
-		} else if shopCat != nil && len(shopCat.Rewards) > 0 {
-			desc, ok := shopCat.Rewards[key]
+		} else if effCat != nil && len(effCat.Rewards) > 0 {
+			desc, ok := effCat.Rewards[key]
 			if !ok {
 				return nil, newMailError("reward_unsupported", "Quà chưa được runtime hỗ trợ; không mở nội dung còn khóa.")
 			}
 			if desc.MaxQuantity > 0 && r.Quantity > desc.MaxQuantity {
 				return nil, newMailError("quantity_invalid", "Số lượng quà vượt giới hạn an toàn.")
 			}
+			if desc.Category != "" {
+				category = desc.Category
+			}
+			if desc.Name != "" {
+				name = desc.Name
+			}
 		}
-		out = append(out, MailReward{Kind: r.Kind, ID: normID, Quantity: r.Quantity})
+		out = append(out, MailReward{
+			Kind:     r.Kind,
+			ID:       normID,
+			Quantity: r.Quantity,
+			Category: category,
+			Name:     name,
+		})
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Kind+":"+fmt.Sprint(out[i].ID) < out[j].Kind+":"+fmt.Sprint(out[j].ID)
 	})
 	return out, nil
 }
 
 func validateMailText(field, val string, maxChars, maxBytes int, required bool) (string, error) {
-	trimmed := strings.TrimSpace(val)
+	trimmed := strings.TrimSpace(norm.NFC.String(val))
 	if (required && trimmed == "") || !utf8.ValidString(trimmed) ||
 		utf8.RuneCountInString(trimmed) > maxChars || len([]byte(trimmed)) > maxBytes {
 		return "", newMailError("text_invalid", "Tiêu đề tối đa 80 ký tự/240 byte; nội dung tối đa 2000 ký tự/6000 byte.")
@@ -182,11 +219,27 @@ func validateMailText(field, val string, maxChars, maxBytes int, required bool) 
 }
 
 func mailPayloadHash(req MailSendRequest) (string, error) {
+	canonicalRewards := make([]map[string]any, 0, len(req.Rewards))
+	for _, r := range req.Rewards {
+		var normID any = r.ID
+		if idInt, ok := grantIDInt(r.ID); ok {
+			normID = idInt
+		}
+		canonicalRewards = append(canonicalRewards, map[string]any{
+			"id":       normID,
+			"kind":     r.Kind,
+			"quantity": r.Quantity,
+		})
+	}
+	sort.SliceStable(canonicalRewards, func(i, j int) bool {
+		return canonicalRewards[i]["kind"].(string)+":"+fmt.Sprint(canonicalRewards[i]["id"]) <
+			canonicalRewards[j]["kind"].(string)+":"+fmt.Sprint(canonicalRewards[j]["id"])
+	})
 	canonical := map[string]any{
-		"recipient": map[string]any{"id": req.Recipient.ID, "name": req.Recipient.Name},
-		"subject":   req.Subject,
 		"body":      req.Body,
-		"rewards":   req.Rewards,
+		"recipient": map[string]any{"id": req.Recipient.ID, "name": req.Recipient.Name},
+		"rewards":   canonicalRewards,
+		"subject":   req.Subject,
 	}
 	raw, err := CanonicalJSON(canonical)
 	if err != nil {
@@ -207,7 +260,7 @@ func SendOfflineMail(
 	if !reMailIdent.MatchString(req.RequestID) {
 		return nil, newMailError("request_id_invalid", "Mã yêu cầu cần 1–64 ký tự chữ/số/gạch nối.")
 	}
-	if req.Recipient.ID < 1 || req.Recipient.Name == "" || len(req.Recipient.Name) > 128 {
+	if req.Recipient.ID < 1 || req.Recipient.ID > math.MaxUint32 || req.Recipient.Name == "" || utf8.RuneCountInString(req.Recipient.Name) > 128 {
 		return nil, newMailError("recipient_invalid", "Chọn chính xác ID và tên nhân vật nhận thư.")
 	}
 	var err error
@@ -219,11 +272,8 @@ func SendOfflineMail(
 	if err != nil {
 		return nil, err
 	}
-	var shopCat *NormalShopCatalog
-	if cat != nil {
-		shopCat, _ = LoadNormalShopCatalog(cat)
-	}
-	req.Rewards, err = normalizeMailRewards(req.Rewards, shopCat)
+	effCat := buildMailRewardsCatalog(cat)
+	req.Rewards, err = normalizeMailRewards(req.Rewards, effCat)
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +306,7 @@ func SendOfflineMail(
 				Status:    status,
 				Duplicate: true,
 				CreatedAt: prev.CreatedAtSec,
+				Removed:   prev.DeletedAtSec.Valid,
 			}
 			return nil
 		}
@@ -272,10 +323,14 @@ func SendOfflineMail(
 		}
 		user, uErr := q.GetUserByUsername(ctx, profile.Username)
 		if uErr == nil && user.Disabled {
-			return newMailError("recipient_deleted", "Tài khoản đã bị khóa; khôi phục tài khoản trước khi gửi thư mới.")
+			mErr := newMailError("recipient_deleted", "Tài khoản đã bị khóa; khôi phục tài khoản trước khi gửi thư mới.")
+			mErr.RequestID = req.RequestID
+			return mErr
 		}
 		if profile.Name != req.Recipient.Name {
-			return newMailError("recipient_changed", "Tên nhân vật đã đổi; chọn lại đúng ID và xem trước lần nữa.")
+			mErr := newMailError("recipient_changed", "Tên nhân vật đã đổi; chọn lại đúng ID và xem trước lần nữa.")
+			mErr.RequestID = req.RequestID
+			return mErr
 		}
 
 		if err := cleanupProfileMailsTx(ctx, q, profile.ProfileID, nowSec); err != nil {
@@ -289,7 +344,9 @@ func SendOfflineMail(
 			return err
 		}
 		if cnt.Total >= MailCapacity {
-			return newMailError("mailbox_full", "Hòm thư đã đủ 30 thư. Nhận quà và dọn thư trước khi gửi thêm.")
+			mErr := newMailError("mailbox_full", "Hòm thư đã đủ 30 thư. Nhận quà và dọn thư trước khi gửi thêm.")
+			mErr.RequestID = req.RequestID
+			return mErr
 		}
 
 		mailID := "mail-" + newHex8() + newHex8() + newHex8() + newHex8()
@@ -410,16 +467,20 @@ func decodeMailV1Request(body []byte) (*mailV1Request, error) {
 	if err != nil {
 		return nil, newMailError("request_invalid", err.Error())
 	}
-	var env map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &env); err != nil {
+	env, err := parseStrictJSONObject(raw)
+	if err != nil {
 		return nil, newMailError("request_invalid", "JSON thư không hợp lệ.")
 	}
-	var req mailV1Request
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, newMailError("request_invalid", "JSON thư không hợp lệ.")
-	}
-	if req.V != MailV1Version || !reMailIdent.MatchString(req.RequestID) {
+	vInt, okV := asStrictIntRange(env["v"], MailV1Version, MailV1Version)
+	reqID, okR := env["request_id"].(string)
+	action, okA := env["action"].(string)
+	if !okV || !okR || !okA || !reMailIdent.MatchString(reqID) {
 		return nil, newMailError("request_invalid", "Phiên bản hoặc mã yêu cầu thư không hợp lệ.")
+	}
+	req := mailV1Request{
+		V:         int(vInt),
+		RequestID: reqID,
+		Action:    action,
 	}
 	switch req.Action {
 	case "list":
@@ -430,23 +491,52 @@ func decodeMailV1Request(body []byte) (*mailV1Request, error) {
 				return nil, newMailError("request_invalid", "Gói danh sách thư chứa trường ngoài hợp đồng.")
 			}
 		}
-		if _, hasLim := env["limit"]; !hasLim {
+		if rawOff, hasOff := env["offset"]; hasOff {
+			off64, okOff := asStrictIntRange(rawOff, 0, math.MaxInt32)
+			if !okOff {
+				return nil, newMailError("request_invalid", "Phân trang thư không hợp lệ.")
+			}
+			req.Offset = int(off64)
+		}
+		if rawLim, hasLim := env["limit"]; hasLim {
+			lim64, okLim := asStrictIntRange(rawLim, 1, 50)
+			if !okLim {
+				return nil, newMailError("request_invalid", "Phân trang thư không hợp lệ.")
+			}
+			req.Limit = int(lim64)
+		} else {
 			req.Limit = MailDefaultPageSize
 		}
-		if _, hasFilt := env["filter"]; !hasFilt {
+		if rawFilt, hasFilt := env["filter"]; hasFilt {
+			filtStr, okFilt := rawFilt.(string)
+			if !okFilt || (filtStr != "all" && filtStr != "unread") {
+				return nil, newMailError("request_invalid", "Bộ lọc hòm thư không hợp lệ.")
+			}
+			req.Filter = filtStr
+		} else {
 			req.Filter = "all"
 		}
-		if req.Offset < 0 || req.Limit < 1 || req.Limit > 50 {
-			return nil, newMailError("request_invalid", "Phân trang thư không hợp lệ.")
-		}
-		if req.Filter != "all" && req.Filter != "unread" {
-			return nil, newMailError("request_invalid", "Bộ lọc hòm thư không hợp lệ.")
-		}
 	case "read", "claim", "delete":
-		if len(env) != 4 || !reMailID.MatchString(req.MailID) {
+		for k := range env {
+			switch k {
+			case "v", "request_id", "action", "mail_id":
+			default:
+				return nil, newMailError("request_invalid", "Mã thư không hợp lệ.")
+			}
+		}
+		mailID, okM := env["mail_id"].(string)
+		if len(env) != 4 || !okM || !reMailID.MatchString(mailID) {
 			return nil, newMailError("request_invalid", "Mã thư không hợp lệ.")
 		}
+		req.MailID = mailID
 	case "delete_read":
+		for k := range env {
+			switch k {
+			case "v", "request_id", "action":
+			default:
+				return nil, newMailError("request_invalid", "Gói xóa thư chứa trường ngoài hợp đồng.")
+			}
+		}
 		if len(env) != 3 {
 			return nil, newMailError("request_invalid", "Gói xóa thư chứa trường ngoài hợp đồng.")
 		}
@@ -476,10 +566,7 @@ func HandleMailV1(
 	}
 	nowSec := clk.Now().Unix()
 
-	var shopCat *NormalShopCatalog
-	if cat != nil {
-		shopCat, _ = LoadNormalShopCatalog(cat)
-	}
+	effCat := buildMailRewardsCatalog(cat)
 
 	var nativeFrames [][]byte
 	resp := map[string]any{
@@ -628,7 +715,7 @@ func HandleMailV1(
 					if inRestrictedPhase {
 						return newMailError("claim_phase", "Về sảnh hoặc phòng chờ để nhận quà hoặc xóa thư.")
 					}
-					frames, err := claimMailRewardsTx(ctx, q, cat, clk, &profile, m, shopCat, nowSec)
+					frames, err := claimMailRewardsTx(ctx, q, cat, clk, &profile, m, effCat, nowSec)
 					if err != nil {
 						return err
 					}
@@ -650,7 +737,7 @@ func HandleMailV1(
 			if err != nil {
 				return err
 			}
-			resp["mail"] = mailDetailMap(updated)
+			resp["mail"] = mailDetailMap(updated, effCat)
 			if req.Action == "claim" {
 				removed, err := makeMailRoomTx(ctx, q, profileID, MailCapacity, nowSec)
 				if err != nil {
@@ -696,7 +783,7 @@ func claimMailRewardsTx(
 	clk clock.Clock,
 	profile *sqlcdb.Profile,
 	m sqlcdb.Mail,
-	shopCat *NormalShopCatalog,
+	effCat *NormalShopCatalog,
 	nowSec int64,
 ) ([][]byte, error) {
 	var rews []MailReward
@@ -713,13 +800,16 @@ func claimMailRewardsTx(
 	}
 
 	sim := cloneSimState(*profile, items, garage)
-	effCat := mailShopCatalog(shopCat)
 	grants := make([]BoxRewardGrant, 0, len(rews))
 	for _, r := range rews {
-		grants = append(grants, BoxRewardGrant(r))
+		grants = append(grants, BoxRewardGrant{
+			Kind:     r.Kind,
+			ID:       r.ID,
+			Quantity: r.Quantity,
+		})
 	}
 	// All-or-nothing simulation on private copy before any DB write.
-	if err := simulateGrants(&sim, grants, effCat); err != nil {
+	if err := simulateGrants(&sim, grants, effCat, cat); err != nil {
 		return nil, err
 	}
 
@@ -735,7 +825,7 @@ func claimMailRewardsTx(
 
 	var tankUUIDs []string
 	for gIdx, g := range grants {
-		desc := shopCat.Rewards[rewardKey(g.Kind, g.ID)]
+		desc := effCat.Rewards[rewardKey(g.Kind, g.ID)]
 		switch g.Kind {
 		case "currency":
 			col, err := CatalogCurrencyToColumn(fmt.Sprint(g.ID))
@@ -764,7 +854,11 @@ func claimMailRewardsTx(
 					"nTankId": strconv.Itoa(tid),
 					"nLevel":  strconv.Itoa(int(lvl)),
 				}); err == nil {
-					if v, err := strconv.Atoi(row["nExternalId"]); err == nil {
+					extRaw := row["nExternal"]
+					if extRaw == "" {
+						extRaw = row["nExternalId"]
+					}
+					if v, err := strconv.Atoi(extRaw); err == nil {
 						extID = int32(v)
 					}
 				}
@@ -812,7 +906,8 @@ func claimMailRewardsTx(
 					continue
 				}
 				usedSlots[int(it.SlotNo)] = true
-				if remaining > 0 && int(it.TemplateID) == iid && int(it.Count) < stackMax {
+				if remaining > 0 && int(it.TemplateID) == iid && it.LifeTime == 0 &&
+					int(it.Level) == desc.Level && it.UpLevel == 0 && it.Rank == 0 && int(it.Count) < stackMax {
 					add := min(remaining, stackMax-int(it.Count))
 					it.Count += int32(add)
 					remaining -= add
@@ -869,10 +964,22 @@ func claimMailRewardsTx(
 		}
 	}
 
+	bareRewards := make([]map[string]any, 0, len(rews))
+	for _, r := range rews {
+		var normID any = r.ID
+		if idInt, ok := grantIDInt(r.ID); ok {
+			normID = idInt
+		}
+		bareRewards = append(bareRewards, map[string]any{
+			"id":       normID,
+			"kind":     r.Kind,
+			"quantity": r.Quantity,
+		})
+	}
 	receiptRaw, _ := json.Marshal(map[string]any{
 		"version":    1,
 		"profile_id": profile.ProfileID,
-		"rewards":    rews,
+		"rewards":    bareRewards,
 		"tank_uuids": tankUUIDs,
 	})
 	rowsAffected, err := q.MarkMailClaimed(ctx, sqlcdb.MarkMailClaimedParams{
@@ -918,11 +1025,63 @@ func claimMailRewardsTx(
 	return frames, nil
 }
 
-func mailDetailMap(m sqlcdb.Mail) map[string]any {
+func mailDetailMap(m sqlcdb.Mail, effCat *NormalShopCatalog) map[string]any {
 	var rec MailRecipient
 	var rews []MailReward
 	_ = json.Unmarshal(m.RecipientJson, &rec)
 	_ = json.Unmarshal(m.RewardsJson, &rews)
+
+	enriched := make([]map[string]any, 0, len(rews))
+	for _, r := range rews {
+		key := rewardKey(r.Kind, r.ID)
+		category := r.Category
+		name := r.Name
+		if effCat != nil {
+			if desc, ok := effCat.Rewards[key]; ok {
+				if category == "" {
+					category = desc.Category
+				}
+				if name == "" {
+					name = desc.Name
+				}
+			}
+		}
+		if category == "" {
+			if r.Kind == "currency" {
+				category = "currency"
+			} else if r.Kind == "tank" {
+				category = "tank"
+			} else {
+				category = "material"
+			}
+		}
+		if name == "" {
+			if r.Kind == "currency" {
+				switch fmt.Sprint(r.ID) {
+				case "cash":
+					name = "Xu"
+				case "golden":
+					name = "Bạc"
+				case "gift":
+					name = "Xu khóa"
+				default:
+					name = fmt.Sprint(r.ID)
+				}
+			} else if r.Kind == "tank" {
+				name = fmt.Sprintf("Tank %v", r.ID)
+			} else {
+				name = fmt.Sprintf("Vật phẩm %v", r.ID)
+			}
+		}
+		enriched = append(enriched, map[string]any{
+			"kind":     r.Kind,
+			"id":       r.ID,
+			"quantity": r.Quantity,
+			"category": category,
+			"name":     name,
+		})
+	}
+
 	var expAt any
 	if m.ClaimedAtSec.Valid {
 		expAt = m.ClaimedAtSec.Int64 + MailClaimRetentionSecs
@@ -933,7 +1092,7 @@ func mailDetailMap(m sqlcdb.Mail) map[string]any {
 		"subject":      m.Subject,
 		"body":         m.Body,
 		"sender":       MailSenderName,
-		"rewards":      rews,
+		"rewards":      enriched,
 		"created_at":   m.CreatedAtSec,
 		"read":         m.ReadAtSec.Valid,
 		"claimed":      m.ClaimedAtSec.Valid,
@@ -968,6 +1127,224 @@ func mailV1ErrResult(reqID, action string, err error) MailV1Result {
 	return MailV1Result{Frames: [][]byte{frame}, ErrorMsg: msg}
 }
 
+func buildMailRewardsCatalog(cat *gamedata.Catalog) *NormalShopCatalog {
+	var shopCat *NormalShopCatalog
+	if cat != nil {
+		shopCat, _ = LoadNormalShopCatalog(cat)
+	}
+	if cat == nil {
+		return mailShopCatalog(shopCat)
+	}
+
+	rewards := make(map[string]RewardDescriptor)
+	for id, name := range map[string]string{"cash": "Xu", "golden": "Bạc", "gift": "Xu khóa"} {
+		key := "currency:" + id
+		rewards[key] = RewardDescriptor{
+			Key:         key,
+			Kind:        "currency",
+			ID:          id,
+			Category:    "currency",
+			Name:        name,
+			MaxQuantity: 2_000_000_000,
+		}
+	}
+
+	playable := make(map[int]tanks.PlayableTankSpec, len(tanks.PlayableTanks))
+	for _, spec := range tanks.PlayableTanks {
+		playable[spec.ID] = spec
+	}
+
+	tankLvl1 := make(map[int]bool)
+	materialIDs := map[int]bool{
+		2600002: true, 2600003: true, 2600006: true, 2600007: true,
+		8000002: true, 8000024: true, 4000001: true,
+	}
+	if tbl, ok := cat.Table("TankUpTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			tid := atoiDef(r["nTankId"])
+			if _, isPlayable := playable[tid]; !isPlayable {
+				continue
+			}
+			if atoiDef(r["nLevel"]) == 1 {
+				tankLvl1[tid] = true
+			}
+			for slot := 1; slot <= 5; slot++ {
+				iid := atoiDef(r[fmt.Sprintf("nItemId%d", slot)])
+				amt := atoiDef(r[fmt.Sprintf("iItemCount%d", slot)])
+				if iid > 0 && amt > 0 {
+					materialIDs[iid] = true
+				}
+			}
+		}
+	}
+	if tbl, ok := cat.Table("TankStrengthenTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			tid := atoiDef(r["nTankId"])
+			if _, isPlayable := playable[tid]; !isPlayable {
+				continue
+			}
+			for slot := 1; slot <= 5; slot++ {
+				iid := atoiDef(r[fmt.Sprintf("nItemId%d", slot)])
+				amt := atoiDef(r[fmt.Sprintf("iItemCount%d", slot)])
+				if iid > 0 && amt > 0 {
+					materialIDs[iid] = true
+				}
+			}
+		}
+	}
+	if tbl, ok := cat.Table("ConsumeLevelTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			tp := atoiDef(r["nType"])
+			if (tp == 1 || tp == 2) && atoiDef(r["iItemCount"]) > 0 {
+				if iid := atoiDef(r["nItemId"]); iid > 0 {
+					materialIDs[iid] = true
+				}
+			}
+		}
+	}
+
+	tankNames := make(map[int]string)
+	if tbl, ok := cat.Table("TankTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			tid := atoiDef(r["nId"])
+			if name := strings.TrimSpace(r["szName"]); tid > 0 && name != "" {
+				tankNames[tid] = name
+			}
+		}
+	}
+
+	for _, spec := range tanks.PlayableTanks {
+		if !tankLvl1[spec.ID] {
+			continue
+		}
+		key := "tank:" + strconv.Itoa(spec.ID)
+		name := tankNames[spec.ID]
+		if shopCat != nil {
+			if desc, ok := shopCat.Rewards[key]; ok && desc.Name != "" {
+				name = desc.Name
+			}
+		}
+		if name == "" {
+			name = spec.ClassName
+		}
+		rewards[key] = RewardDescriptor{
+			Key:         key,
+			Kind:        "tank",
+			ID:          spec.ID,
+			Category:    "tank",
+			Name:        name,
+			MaxQuantity: 1,
+			Unique:      true,
+			Level:       1,
+		}
+	}
+
+	pets := make(map[int]bool)
+	if tbl, ok := cat.Table("BoosterTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			if pid := atoiDef(r["nId"]); pid > 0 {
+				pets[pid] = true
+			}
+		}
+	}
+	cosmetics, _ := cosmeticCatalogMap(cat)
+
+	addItem := func(id, kind, cont, stackMax, reuseA, reuseB, reuseD int, rawName string) {
+		if stackMax < 1 || stackMax > math.MaxInt32 {
+			return
+		}
+		var category string
+		var unique bool
+		var level int
+		switch {
+		case kind == 56 && cont == 10 && id%10000 >= 100 && reuseD >= 1 && reuseD <= 5:
+			category = "crystal"
+		case (cont == 2 || cont == 3) && (materialIDs[id] || ((kind == 37 || kind == 39) && reuseA > 0)):
+			category = "material"
+		case kind == 36 && cont == 5 && stackMax == 1 && pets[reuseA]:
+			category = "helper"
+			level = 1
+		case (kind == 28 || kind == 30) && (cont == 4 || cont == 7):
+			if entry, ok := cosmetics[id]; ok && entry.Container == cont {
+				if cont == 4 {
+					category = "avatar"
+				} else {
+					category = "background"
+				}
+				unique = true
+			}
+		case kind == 55 && cont == 9 && supportedHalos[uint32(id)]:
+			category = "halo"
+			unique = true
+		case kind == 29 && cont == 6:
+			if id == 2907415 && reuseA == 10000074 {
+				reuseB = 3007415
+			}
+			if _, isPlayable := playable[reuseA]; isPlayable && skinEffectSupported(cat, id, reuseA, reuseB) {
+				category = "skin"
+				unique = true
+			}
+		}
+		if category == "" {
+			return
+		}
+		key := "item:" + strconv.Itoa(id)
+		name := strings.TrimSpace(rawName)
+		if shopCat != nil {
+			if desc, ok := shopCat.Rewards[key]; ok && desc.Name != "" {
+				name = desc.Name
+			}
+		}
+		if name == "" {
+			name = "Vật phẩm " + strconv.Itoa(id)
+		}
+		if len([]rune(name)) > 160 {
+			name = string([]rune(name)[:160])
+		}
+		maxQty := 1_000_000
+		if unique {
+			maxQty = 1
+		} else if category == "helper" {
+			maxQty = 135
+		}
+		rewards[key] = RewardDescriptor{
+			Key:         key,
+			Kind:        "item",
+			ID:          id,
+			Category:    category,
+			Name:        name,
+			MaxQuantity: maxQty,
+			Unique:      unique,
+			Level:       level,
+			Container:   cont,
+			StackMax:    stackMax,
+		}
+	}
+
+	if tbl, ok := cat.Table("ItemTemplate_table.xml"); ok {
+		for _, r := range tbl.Rows() {
+			id := atoiDef(r["nItemId"])
+			if id <= 0 || atoiDef(r["nAutoUse"]) != 0 {
+				continue
+			}
+			addItem(
+				id,
+				atoiDef(r["nType"]),
+				atoiDef(r["nContType"]),
+				atoiDef(r["iStackMax"]),
+				atoiDef(r["iReuseA"]),
+				atoiDef(r["iReuseB"]),
+				atoiDef(r["iReuseD"]),
+				r["szName"],
+			)
+		}
+	}
+	for id, spec := range m35SkinItemSpecs {
+		addItem(id, 29, 6, 1, spec.tankID, spec.external, 0, "Trang phục "+spec.name)
+	}
+	return &NormalShopCatalog{Rewards: rewards}
+}
+
 func mailShopCatalog(base *NormalShopCatalog) *NormalShopCatalog {
 	rewards := make(map[string]RewardDescriptor)
 	if base != nil {
@@ -989,4 +1366,59 @@ func mailShopCatalog(base *NormalShopCatalog) *NormalShopCatalog {
 		}
 	}
 	return &NormalShopCatalog{Rewards: rewards}
+}
+
+// SweepExpiredMails removes fully claimed mails older than 12 hours across all profiles.
+func SweepExpiredMails(ctx context.Context, pool *pgxpool.Pool, clk clock.Clock) ([]int64, error) {
+	if pool == nil {
+		return nil, errors.New("pool is nil")
+	}
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	nowSec := clk.Now().Unix()
+	cutoff := nowSec - MailClaimRetentionSecs
+
+	var affectedProfiles []int64
+	err := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		expired, err := q.ListClaimedExpiredMails(ctx, pgInt8(cutoff))
+		if err != nil {
+			return err
+		}
+		if len(expired) == 0 {
+			return nil
+		}
+		seen := make(map[int64]bool)
+		for _, m := range expired {
+			if !seen[m.ProfileID] {
+				seen[m.ProfileID] = true
+				affectedProfiles = append(affectedProfiles, m.ProfileID)
+			}
+		}
+		_, err = deleteMailRowsTx(ctx, q, expired, nowSec)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return affectedProfiles, nil
+}
+
+// EncodeMailChangedFrames builds S1230 unread count and optional S60001 changed reply matching Python offline_mail.changed_packets.
+func EncodeMailChangedFrames(unread, pending int32, includeExtension bool) [][]byte {
+	frames := [][]byte{protocol.EncodeMailUnreadCount(unread)}
+	if includeExtension {
+		reply, err := protocol.EncodeMailV1Reply(map[string]any{
+			"v":          MailV1Version,
+			"request_id": "",
+			"action":     "changed",
+			"ok":         true,
+			"unread":     unread,
+			"pending":    pending,
+		})
+		if err == nil {
+			frames = append(frames, reply)
+		}
+	}
+	return frames
 }

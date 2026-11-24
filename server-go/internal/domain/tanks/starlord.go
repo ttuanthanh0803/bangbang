@@ -58,6 +58,10 @@ func newStarLordBehavior(_ *gamedata.Catalog) *StarLordBehavior {
 	return &StarLordBehavior{marks: make(map[int]*starLordMark)}
 }
 
+func (s *StarLordBehavior) HandlesSlot0Cast() bool { return true }
+
+func (s *StarLordBehavior) IsReady() bool { return s.ready != nil }
+
 func (s *StarLordBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
 	if sid, ok := starLordSlots[slot]; ok {
 		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
@@ -196,6 +200,9 @@ func (s *StarLordBehavior) applyBurn(a *arena.Arena, self, target *arena.TankAct
 		a.Queue(nowMS+1000, func(ar *arena.Arena, dueMS int64) {
 			tgt, ok := ar.Actor(tgtID)
 			if !ok {
+				if s.marks[tgtID] == mark {
+					delete(s.marks, tgtID)
+				}
 				return
 			}
 			if s.validMark(tgt, mark, dueMS) {
@@ -203,6 +210,8 @@ func (s *StarLordBehavior) applyBurn(a *arena.Arena, self, target *arena.TankAct
 					raw := decMulStr(ar.DecCtx, decMul(ar.DecCtx, mark.power, pycompat.DecimalFromInt(int64(mark.stacks))), "0.1")
 					s.dealDmg(ar, owner, tgt, raw, mark.srcGen, false, true, dueMS)
 				}
+			} else if s.marks[tgtID] == mark {
+				delete(s.marks, tgtID)
 			}
 		})
 		a.Queue(nowMS+2000, func(ar *arena.Arena, _ int64) {
@@ -249,7 +258,7 @@ func (s *StarLordBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, true)
 	if bestTgt != nil && (!hasWall || bestFrac < wallFrac) {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true

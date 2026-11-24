@@ -33,6 +33,46 @@ func NewLuBuBehavior() arena.TankBehavior {
 	return &LuBuBehavior{}
 }
 
+func (t *LuBuBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *LuBuBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *LuBuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	if _, ok := lubuSlots[slot]; !ok {
+		return nil
+	}
+	second := slot == 1 && self.HasBuff(349204, nowMS)
+	enhanced := slot == 0 && self.HasBuff(349111, nowMS)
+	sk := lubuSlots[slot]
+	end := self.CooldownEnd(slot)
+	if second {
+		sk = 349211
+		end = 0
+	} else if enhanced {
+		sk = 349121
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, end)), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *LuBuBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range lubuSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *LuBuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	second := slot == 1 && self.HasBuff(349204, nowMS)
 	enhanced := slot == 0 && self.HasBuff(349111, nowMS)
@@ -67,6 +107,7 @@ func (t *LuBuBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int
 
 func (t *LuBuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	self.MP = rowInt(self.Stats, "iMp", 100)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 349101)
 	t.emitCD(a, self, 0, true, nowMS)
 	t.emitCD(a, self, 1, true, nowMS)
@@ -168,13 +209,13 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	if proj.SkillTemplate != 349100 && proj.SkillTemplate != 349121 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
 			continue
 		}
 		if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
@@ -186,7 +227,7 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
 	if best != nil && (!hasWall || bestF < wallFrac) {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -197,13 +238,18 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			rad = 120.0
 		}
 		landed := false
-		for _, v := range areaEnemyTargets(a, self, center, rad, nowMS) {
-			out, _ := self.Damage(a, v, proj.Raw, arena.DamageOptions{
-				School: combatmath.SchoolPhysical,
-				Basic:  true,
-			}, nowMS)
-			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
-				landed = true
+		for _, v := range a.ActorsInOrder() {
+			if !v.Alive || v.Camp == self.Camp || !v.IsAreaTargetable(a, nowMS) {
+				continue
+			}
+			if v.ID == best.ID || geometry.Dist(center, v.PositionAt(nowMS)) <= rad {
+				out, _ := self.Damage(a, v, proj.Raw, arena.DamageOptions{
+					School: combatmath.SchoolPhysical,
+					Basic:  true,
+				}, nowMS)
+				if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
+					landed = true
+				}
 			}
 		}
 		if self.Alive && self.Generation == proj.SourceGeneration {
@@ -269,10 +315,12 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	power := self.CombatStat(a, "iAttack", nowMS)
 	if !second {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 6000}[slot]
-		self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	t.resource(a, self, -cost, nowMS)
-	t.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	if slot == 0 {
 		enhanced := self.HasBuff(349111, nowMS)
 		if enhanced {
@@ -314,7 +362,13 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		return true
 	}
 	if slot == 1 {
-		self.Position = self.PrepareDisplacement(a, nowMS, false, false)
+		hadForced := self.Motion != nil && (self.Motion.Kind != 0 || (self.ForcedUntil.Active && self.ForcedUntil.AtMS > nowMS)) && self.Motion.End.AtMS > nowMS
+		pos := self.PrepareDisplacement(a, nowMS, false, false)
+		if hadForced && self.Motion == nil {
+			self.Position = pos
+		} else {
+			self.Position = intPoint(start)
+		}
 	} else {
 		self.Position = intPoint(start)
 	}
@@ -382,6 +436,7 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		cur.SyncSpeed(ar, dueMS)
 	})
 	emitSkillReadyScene(a, self, skillID, start, bDest, 0)
+	a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(self.Position.X), int16(self.Position.Y)))
 	self.SyncSpeed(a, nowMS)
 	return true
 }

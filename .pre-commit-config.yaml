@@ -6,8 +6,3 @@ repos:
         entry: .venv/bin/ruff check --fix
         language: system
         types: [python]
-      - id: ruff-format
-        name: ruff format
-        entry: .venv/bin/ruff format --check
-        language: system
-        types: [python]

@@ -1,10 +1,15 @@
 package arena_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
+	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 func TestDeadlineShiftAll(t *testing.T) {
@@ -72,5 +77,57 @@ func TestValidateNoUnregisteredTimeFields(t *testing.T) {
 	}
 	if err := arena.ValidateNoUnregisteredTimeFields(&bad); err == nil {
 		t.Fatal("expected error for nested unregistered integer timestamp field")
+	}
+}
+
+type customDeadlineShifterBehavior struct {
+	arena.BaseBehavior
+	dynamicDL arena.Deadline
+}
+
+func (b *customDeadlineShifterBehavior) ShiftDeadlines(deltaMS int64) {
+	b.dynamicDL.Shift(deltaMS)
+}
+
+func TestShiftAllMaxInt64OverflowAndBehaviorDeadlineShifter(t *testing.T) {
+	cat := loadTestCatalog(t)
+	bm := loadMap101(t, cat)
+	fc := clock.NewFake(time.UnixMilli(1000))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "shift-overflow", SceneID: 1, MapID: 101, Map: bm, Catalog: cat, Clock: fc,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	stats, _ := cat.TankStats(10000001, 1, 0)
+	beh := &customDeadlineShifterBehavior{}
+	beh.dynamicDL.Set(2500)
+	actor := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, TankID: 10000001, Camp: 1, Position: geometry.IntPoint{X: 444, Y: 612}, Stats: stats, Behavior: beh,
+	})
+	ar.AddActor(actor, 1000)
+
+	// Permanent buff and permanent shield (math.MaxInt64).
+	inst, ok := actor.ApplyBuff(ar, arena.BuffSpec{TemplateID: 358902, SourceID: 1, DurationMS: -1, HasDuration: true}, 1000)
+	if !ok || inst.End.AtMS != math.MaxInt64 {
+		t.Fatalf("expected permanent buff MaxInt64, got %+v", inst)
+	}
+	if err := actor.AddShield(ar, "perm", pycompat.DecimalFromInt(200), combatmath.ShieldAll, -1, 1000); err != nil {
+		t.Fatalf("AddShield: %v", err)
+	}
+
+	ar.ShiftAll(5000)
+
+	if !inst.End.Active || inst.End.AtMS != math.MaxInt64 {
+		t.Fatalf("permanent buff overflowed on ShiftAll: %+v", inst.End)
+	}
+	if actor.Shields[0].ExpiresMS != math.MaxInt64 {
+		t.Fatalf("permanent shield overflowed on ShiftAll: %d", actor.Shields[0].ExpiresMS)
+	}
+	if actor.ActiveShieldCeil(6000) != 200 || !actor.HasBuff(358902, 6000) {
+		t.Fatalf("permanent buff/shield lost after ShiftAll")
+	}
+	if beh.dynamicDL.AtMS != 7500 {
+		t.Fatalf("expected DeadlineShifter dynamicDL=7500, got %d", beh.dynamicDL.AtMS)
 	}
 }

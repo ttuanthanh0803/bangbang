@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/app/lobby"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/config"
@@ -180,7 +182,43 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
-	handler := httpserver.NewMux(httpserver.Options{
+	var adminKey string
+	if cfg.EnableAdminBuff && pool != nil {
+		keyPath := cfg.AdminKeyFile
+		if keyPath == "" {
+			keyPath = filepath.Join(cfg.DataDir, "admin_buff.key")
+		}
+		absKeyPath, absErr := filepath.Abs(keyPath)
+		if absErr != nil {
+			if policyLn != nil {
+				_ = policyLn.Close()
+			}
+			if tcpLn != nil {
+				_ = tcpLn.Close()
+			}
+			_ = ln.Close()
+			if ownedPool {
+				pool.Close()
+			}
+			return fmt.Errorf("resolve admin key path: %w", absErr)
+		}
+		adminKey, err = economy.LoadOrCreateAdminKey(absKeyPath)
+		if err != nil {
+			if policyLn != nil {
+				_ = policyLn.Close()
+			}
+			if tcpLn != nil {
+				_ = tcpLn.Close()
+			}
+			_ = ln.Close()
+			if ownedPool {
+				pool.Close()
+			}
+			return fmt.Errorf("load admin key: %w", err)
+		}
+	}
+
+	mux := httpserver.NewMux(httpserver.Options{
 		Pool:               pool,
 		Catalog:            cat,
 		AuthSvc:            authSvc,
@@ -189,6 +227,7 @@ func Run(ctx context.Context, opts Options) error {
 		Logger:             logger,
 		WWWDir:             cfg.WWWDir,
 		AssetR2URL:         cfg.AssetR2URL,
+		AssetPreferR2:      cfg.AssetPreferR2,
 		AssetFallbackURL:   cfg.AssetFallbackURL,
 		AssetCacheFallback: cfg.AssetCacheFallback,
 		LaunchID:           cfg.LaunchID,
@@ -196,9 +235,15 @@ func Run(ctx context.Context, opts Options) error {
 		TCPPort:            advPort,
 		SecureCookies:      cfg.SecureCookies,
 		EnableAdminBuff:    cfg.EnableAdminBuff,
+		AdminKey:           adminKey,
 		StartedAt: func() int64 {
 			return clk.Since(startedAt).Milliseconds()
 		},
+	})
+	handler := httpserver.WrapWithHardening(mux, httpserver.HardeningConfig{
+		DisableRateLimit: true,
+		Clock:            clk,
+		Pool:             pool,
 	})
 
 	srv := &http.Server{
@@ -211,6 +256,12 @@ func Run(ctx context.Context, opts Options) error {
 	if cfg.PprofAddr != "" {
 		pprofLn, err = net.Listen("tcp", cfg.PprofAddr)
 		if err != nil {
+			if policyLn != nil {
+				_ = policyLn.Close()
+			}
+			if tcpLn != nil {
+				_ = tcpLn.Close()
+			}
 			_ = ln.Close()
 			if ownedPool {
 				pool.Close()
@@ -290,6 +341,12 @@ func Run(ctx context.Context, opts Options) error {
 		defer cancel()
 
 		var firstErr error
+		if policyLn != nil {
+			_ = policyLn.Close()
+		}
+		if tcpLn != nil {
+			_ = tcpLn.Close()
+		}
 		if tcpServer != nil {
 			tcpServer.CloseAll()
 		}
@@ -300,11 +357,15 @@ func Run(ctx context.Context, opts Options) error {
 			lobbySvc.Close()
 		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
 			firstErr = fmt.Errorf("http shutdown: %w", err)
 		}
 		if pprofSrv != nil {
-			if err := pprofSrv.Shutdown(shutdownCtx); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("pprof shutdown: %w", err)
+			if err := pprofSrv.Shutdown(shutdownCtx); err != nil {
+				_ = pprofSrv.Close()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("pprof shutdown: %w", err)
+				}
 			}
 		}
 		if ownedPool {

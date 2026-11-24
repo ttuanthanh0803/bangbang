@@ -46,8 +46,53 @@ func NewLegolasBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *LegolasBehavior) Init(a *arena.Arena, self *arena.TankActor) {
+func (t *LegolasBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *LegolasBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *LegolasBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: legolasSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *LegolasBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range legolasSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncECharge(self)
+}
+
+func (t *LegolasBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
 	a.RegisterDeadline(&t.eNextCharge)
+	t.syncCooldownSlots(self)
 }
 
 func (t *LegolasBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -60,16 +105,32 @@ func (t *LegolasBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 	emitCooldownSlot(a, self, legolasSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
 }
 
+func (t *LegolasBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := legolasSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 1 {
+		cnt = int8(t.eCount)
+		next = t.eNextCharge.AtMS
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), cnt, uint64(self.CooldownEnd(slot)), uint64(next), uint32(self.ID))
+	return &pkt
+}
+
 func (t *LegolasBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
 		for t.eCount < 3 && nowMS >= t.eNextCharge.AtMS {
 			t.eCount++
 			if t.eCount < 3 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 6000))
+				t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.eNextCharge.Clear()
 			}
 		}
+		t.syncECharge(self)
 		t.emitCD(a, self, 1)
 	}
 }
@@ -150,7 +211,10 @@ func (t *LegolasBehavior) stepField(a *arena.Arena, ownerID int, fieldID uint32,
 			t.stepField(ar, ownerID, newID, nextKind, nextAt)
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, f.pos, 144, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(f.pos, tgt.PositionAt(dueMS)) > 144 {
+				continue
+			}
 			if kind == "root_tick" {
 				if dueMS < f.end.AtMS {
 					applyBuffDur(ar, cur, tgt, 315305, min64(750, f.end.AtMS-dueMS), dueMS)
@@ -254,29 +318,69 @@ func (t *LegolasBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	default:
 		return false
 	}
+	prevMS := proj.Previous.AtMS
+	beginMS := proj.Begin.AtMS
+	finishMS := proj.Finish.AtMS
+	denom := float64(max64(1, finishMS-beginMS))
+	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
+
 	rad := 36.0 + 48.0
 	if proj.Basic {
 		rad = 36.0
 	}
-	piercingStep(a, self, proj, nowMS, proj.SkillTemplate == 315201, rad, func(target *arena.TankActor) {
+	type hitEntry struct {
+		frac   float64
+		target *arena.TankActor
+	}
+	var contacts []hitEntry
+	for _, target := range a.ActorsInOrder() {
+		if !target.Alive || target.Camp == self.Camp || hasGenKey(proj.HitsGen, target.ID, target.Generation) {
+			continue
+		}
+		if hit, ok := arena.ActorContact(start, end, target, prevMS, nowMS, rad); ok {
+			contacts = append(contacts, hitEntry{frac: hit, target: target})
+		}
+	}
+	for i := 0; i < len(contacts); i++ {
+		for j := i + 1; j < len(contacts); j++ {
+			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
+				contacts[i], contacts[j] = contacts[j], contacts[i]
+			}
+		}
+	}
+	for _, c := range contacts {
+		target := c.target
+		if self.ProjectileBlockedInArena(a, target, proj.Basic, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: target.ID, Generation: target.Generation})
 		pos := target.PositionAt(nowMS)
-		dealSchoolDamage(a, self, target, proj.Raw, combatmath.SchoolPhysical, proj.SkillTemplate, nowMS)
+		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
+			School: combatmath.SchoolPhysical,
+			Basic:  proj.Basic,
+		}, nowMS)
 		if proj.Basic {
 			t.OnBulletHit(a, self, target, proj, arena.HitOutcome{}, nowMS)
-			return
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
+			return true
 		}
 		if a.Finished() {
-			return
+			break
 		}
 		t.detonate(a, self, target, proj.Power, proj.SourceGeneration, nowMS)
 		if a.Finished() {
-			return
+			break
 		}
 		if proj.SkillTemplate == 315301 {
 			t.spawnField(a, self, 315303, pos, proj.Power, 200, "root_start", proj.SourceGeneration, nowMS)
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
-			return
+			return true
 		}
 		if target.Alive {
 			if target.HasBuff(315203, nowMS) && target.BuffSource(315203) == self.ID {
@@ -286,6 +390,21 @@ func (t *LegolasBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 				applyBuffIDs(a, self, target, nowMS, 315203)
 			}
 		}
+	}
+	if nowMS >= finishMS {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	proj.Previous.Set(nowMS)
+	ownerID := self.ID
+	a.Queue(min64(nowMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
+		owner, ok := ar.Actor(ownerID)
+		if !ok {
+			ar.UnregisterProjectile(proj.ID)
+			return
+		}
+		owner.FlightStep(ar, proj, dueMS)
 	})
 	return true
 }
@@ -306,12 +425,17 @@ func (t *LegolasBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 1000, 2: 25000, 10: 10000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 10 {
 		cast := &legolasCast{dest: dest, power: power, generation: self.Generation}
 		t.ready = cast
-		self.PrepareDisplacement(a, nowMS, false, true)
-		self.Position = intPoint(start)
+		hadMotion := self.Motion != nil
+		body := self.PrepareDisplacement(a, nowMS, false, true)
+		if hadMotion {
+			self.Position = body
+		} else {
+			self.Position = intPoint(start)
+		}
 		self.Motion = nil
 		ownerID := self.ID
 		a.Queue(nowMS+200, func(ar *arena.Arena, dueMS int64) {
@@ -320,8 +444,10 @@ func (t *LegolasBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				return
 			}
 			t.ready = nil
-			for _, tgt := range areaEnemyTargets(ar, cur, cast.dest, 144, dueMS) {
-				t.detonate(ar, cur, tgt, cast.power, cast.generation, dueMS)
+			for _, tgt := range ar.ActorsInOrder() {
+				if tgt.Alive && tgt.Camp != cur.Camp && geometry.Dist(cast.dest, tgt.PositionAt(dueMS)) <= 144 {
+					t.detonate(ar, cur, tgt, cast.power, cast.generation, dueMS)
+				}
 			}
 			t.spawnField(ar, cur, 315402, cast.dest, cast.power, 500, "rain_start", cast.generation, dueMS)
 		})
@@ -331,8 +457,9 @@ func (t *LegolasBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if slot == 1 {
 			t.eCount--
 			if !t.eNextCharge.Active {
-				t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+				t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 			}
+			t.syncECharge(self)
 		}
 		mult := map[int]string{0: "1.5", 1: "2.01", 2: "4.37"}[slot]
 		spdMult := 1.0
@@ -350,6 +477,8 @@ func (t *LegolasBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			ThroughWalls:    true,
 		}, nowMS)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }

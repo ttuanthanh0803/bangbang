@@ -28,6 +28,7 @@ type apocCast struct {
 type ApocalypseBehavior struct {
 	arena.BaseBehavior
 	cat            *gamedata.Catalog
+	borrowed       bool
 	ready          *apocCast
 	burstCount     int
 	passiveReadyAt arena.Deadline
@@ -37,7 +38,21 @@ func newApocalypseBehavior(cat *gamedata.Catalog) *ApocalypseBehavior {
 	return &ApocalypseBehavior{cat: cat}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to BaseBehavior slot 0 on rejection.
+func (ap *ApocalypseBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Apocalypse is in a 100ms skill windup (blocks portal entry).
+func (ap *ApocalypseBehavior) IsReady() bool { return ap.ready != nil }
+
+// SetBorrowedMode marks whether this behavior runs as a borrowed Kakashi E executor.
+func (ap *ApocalypseBehavior) SetBorrowedMode(borrowed bool) {
+	ap.borrowed = borrowed
+}
+
 func (ap *ApocalypseBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if ap.borrowed {
+		return nil
+	}
 	if sid, ok := apocalypseSlots[slot]; ok {
 		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
 		return &pkt
@@ -50,6 +65,9 @@ func (ap *ApocalypseBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, now
 	ap.ready = nil
 	ap.burstCount = 0
 	ap.passiveReadyAt.Clear()
+	if ap.borrowed {
+		return
+	}
 	applyBuffIDs(a, self, self, nowMS, 346101, 346102, 346103)
 	ap.queueReload(a, self, self.Generation, nowMS+3000)
 }
@@ -89,14 +107,17 @@ func (ap *ApocalypseBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _
 	if buff == nil {
 		return
 	}
-	eff := rowInt(buffRow(ap.cat, buff.TemplateID), "nEffectType", 0)
+	eff := buff.EffectType
+	if eff == 0 {
+		eff = rowInt(buffRow(ap.cat, buff.TemplateID), "nEffectType", 0)
+	}
 	if eff == 30 || eff == 35 || eff == 66 {
 		ap.Interrupt(a, self, "control", nowMS)
 	}
 }
 
 func (ap *ApocalypseBehavior) OnDamage(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, out arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
-	if !self.Alive || out.Result.HPLoss == nil || out.Result.HPLoss.Sign() <= 0 {
+	if ap.borrowed || !self.Alive || out.Result.HPLoss == nil || out.Result.HPLoss.Sign() <= 0 {
 		return
 	}
 	half := decMulStr(a.DecCtx, self.MaxHP, "0.5")
@@ -137,8 +158,11 @@ func (ap *ApocalypseBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 				}
 				cast.budget[key] = decAdd(a.DecCtx, used, raw)
 				_, _ = self.Damage(a, target, raw, arena.DamageOptions{
-					School: combatmath.SchoolPhysical,
-					Basic:  true,
+					School:     combatmath.SchoolPhysical,
+					SkillID:    proj.SkillTemplate,
+					Basic:      true,
+					BulletID:   proj.ID,
+					AttackerAP: self.CombatStat(a, "iAttack", nowMS),
 				}, nowMS)
 				applyBuffIDs(a, self, target, nowMS, 346201)
 			}
@@ -154,6 +178,20 @@ func (ap *ApocalypseBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	waterFrac := 2.0
+	hasWater := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterFrac = wf
+			hasWater = true
+		}
+	}
 	var bestTgt *arena.TankActor
 	bestFrac := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
@@ -166,25 +204,47 @@ func (ap *ApocalypseBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 			}
 		}
 	}
+	if hasWater && (bestTgt == nil || waterFrac <= bestFrac) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	if bestTgt != nil {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
 		pos := roundPoint(geometry.PointAt(start, end, bestFrac))
 		d := geometry.Dist(proj.Start, pos)
-		ratio := math.Min(1.0, d/840.0)
-		mult := 2.03 + 3.15*ratio
-		multDec, _, _ := apd.NewFromString(strconv.FormatFloat(mult, 'f', -1, 64))
+		dDec, err := pycompat.ParseDecimal(strconv.FormatFloat(d, 'g', -1, 64))
+		if err != nil {
+			dDec = pycompat.DecimalFromInt(0)
+		}
+		var ratioDec apd.Decimal
+		_ = a.DecCtx.Quo(&ratioDec, dDec, pycompat.DecimalFromInt(840))
+		oneDec := pycompat.DecimalFromInt(1)
+		if ratioDec.Cmp(oneDec) > 0 {
+			ratioDec = *oneDec
+		}
+		baseMult := pycompat.MustDecimal("2.03")
+		scaleMult := pycompat.MustDecimal("3.15")
+		multDec := decAdd(a.DecCtx, baseMult, decMul(a.DecCtx, scaleMult, &ratioDec))
 		raw := decMul(a.DecCtx, proj.Raw, multDec)
 		objID := a.AddObject(346302, self.Camp, self.ID, intPoint(pos))
 		a.Queue(nowMS+2000, func(ar *arena.Arena, _ int64) { ar.RemoveObject(objID, false) })
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
-		for _, tgt := range areaEnemyTargets(a, self, pos, 120, nowMS) {
-			dealSchoolDamage(a, self, tgt, raw, combatmath.SchoolPhysical, 346301, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 346303)
+		apNow := self.CombatStat(a, "iAttack", nowMS)
+		for _, tgt := range areaEnemyTargets(a, self, pos, -1, nowMS) {
+			if geometry.Dist(pos, tgt.PositionAt(nowMS)) <= 120 {
+				_, _ = self.Damage(a, tgt, raw, arena.DamageOptions{
+					School:     combatmath.SchoolPhysical,
+					SkillID:    346301,
+					AttackerAP: apNow,
+				}, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 346303)
+			}
 		}
 		return true
 	}
@@ -216,9 +276,12 @@ func (ap *ApocalypseBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	if start == dest {
 		return false
 	}
+	emitAfter := !ap.borrowed && (a.ActiveCaster != self || a.CurrentSlot != slot || a.DamageContextID == 0)
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	if !ap.borrowed {
+		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate:   346100,
@@ -262,10 +325,18 @@ func (ap *ApocalypseBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 				})
 			}
 		}
+		if emitAfter {
+			emitCooldownSlot(a, self, skillID, 0, -1, self.CooldownEnd(0), 0, false)
+		}
 		return true
 	}
+	hadMotion := self.Motion != nil
 	body := self.PrepareDisplacement(a, nowMS, false, true)
-	self.Position = body
+	if hadMotion {
+		self.Position = body
+	} else {
+		self.Position = req.Start
+	}
 	self.Motion = nil
 	cast := &apocCast{
 		slot:       slot,
@@ -285,28 +356,45 @@ func (ap *ApocalypseBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		ap.ready = nil
 		curStart := cur.PositionAt(dueMS)
 		cur.SyncSpeed(ar, dueMS)
-		ap.burstCount = 2
-		applyBuffIDs(ar, cur, cur, dueMS, 346131, 346132)
+		if !ap.borrowed {
+			ap.burstCount = 2
+			applyBuffIDs(ar, cur, cur, dueMS, 346131, 346132)
+		}
 		switch cast.slot {
 		case 1:
 			emitSkillScene(ar, cur, 346201, curStart, cast.dest, 0)
-			for _, tgt := range stripEnemyTargets(ar, cur, curStart, cast.dest, 480, 72, dueMS) {
-				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.5"), combatmath.SchoolPhysical, 346201, dueMS)
-				applyBuffIDs(ar, cur, tgt, dueMS, 346203)
+			eDmg := decMulStr(ar.DecCtx, cast.power, "1.5")
+			apNow := cur.CombatStat(ar, "iAttack", dueMS)
+			for _, tgt := range areaEnemyTargets(ar, cur, curStart, -1, dueMS) {
+				if geometry.InStrip(tgt.PositionAt(dueMS), curStart, cast.dest, 480, 72) {
+					_, _ = cur.Damage(ar, tgt, eDmg, arena.DamageOptions{
+						School:     combatmath.SchoolPhysical,
+						SkillID:    346201,
+						AttackerAP: apNow,
+					}, dueMS)
+					applyBuffIDs(ar, cur, tgt, dueMS, 346203)
+				}
 			}
 			applyBuffIDs(ar, cur, cur, dueMS, 346204)
 		case 10:
-			for _, tgt := range coneEnemyTargets(ar, cur, curStart, cast.dest, 168, 30, dueMS) {
-				if tgt.CCImmune(ar, false, dueMS) {
-					continue
-				}
-				pos := ptFromInt(tgt.PrepareDisplacement(ar, dueMS, false, false))
-				pushed := aimedPoint(curStart, pos, geometry.Dist(curStart, pos)+240, true)
-				clipped := ptFromInt(ar.ClipMotion(pos, pushed, dueMS))
-				dur := tgt.SetMotion(ar, pos, clipped, 720, 0, 1, dueMS)
-				tgt.ForcedUntil.Set(dueMS + dur)
-				if tgt.Motion != nil {
-					emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 720, 1)
+			for _, tgt := range areaEnemyTargets(ar, cur, curStart, -1, dueMS) {
+				if geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 168, 30) && !tgt.CCImmune(ar, false, dueMS) {
+					pos := ptFromInt(tgt.PrepareDisplacement(ar, dueMS, false, false))
+					pushed := aimedPoint(curStart, pos, geometry.Dist(curStart, pos)+240, true)
+					clipped := ptFromInt(ar.ClipMotion(pos, pushed, dueMS))
+					dur := tgt.SetMotion(ar, pos, clipped, 720, 8, 1, dueMS)
+					tgt.ForcedUntil.Set(dueMS + dur)
+					if tgt.Motion != nil {
+						dst := intPoint(tgt.Motion.Dest)
+						ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+							Owner:     uint32(tgt.ID),
+							X:         int16(dst.X),
+							Y:         int16(dst.Y),
+							Speed:     720,
+							Direction: 8,
+							Kind:      1,
+						})
+					}
 				}
 			}
 			ang := math.Atan2(cast.dest.Y-curStart.Y, cast.dest.X-curStart.X)
@@ -337,6 +425,9 @@ func (ap *ApocalypseBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		}
 	})
 	emitSkillReadyScene(a, self, skillID, start, dest, 0)
+	if emitAfter {
+		emitCooldownSlot(a, self, skillID, slot, -1, self.CooldownEnd(slot), 0, false)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

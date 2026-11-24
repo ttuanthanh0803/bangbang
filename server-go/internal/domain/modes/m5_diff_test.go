@@ -1,6 +1,7 @@
 package modes_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -32,13 +33,13 @@ type m5GoldenVectors struct {
 		} `json:"respawn_delays"`
 	} `json:"base"`
 	PvECatalog struct {
-		Maps                    []int          `json:"maps"`
-		HardToNormal            map[int]int    `json:"hard_to_normal"`
-		Cities                  map[int]int    `json:"cities"`
-		CityRecord201Unlocked0  string         `json:"city_record_201_unlocked_0"`
-		CityRecord201Cleared7   string         `json:"city_record_201_cleared_7"`
-		CityRecord211Locked     string         `json:"city_record_211_locked"`
-		CityRecord211Hard       string         `json:"city_record_211_hard"`
+		Maps                   []int       `json:"maps"`
+		HardToNormal           map[int]int `json:"hard_to_normal"`
+		Cities                 map[int]int `json:"cities"`
+		CityRecord201Unlocked0 string      `json:"city_record_201_unlocked_0"`
+		CityRecord201Cleared7  string      `json:"city_record_201_cleared_7"`
+		CityRecord211Locked    string      `json:"city_record_211_locked"`
+		CityRecord211Hard      string      `json:"city_record_211_hard"`
 	} `json:"pve_catalog"`
 	PvEScoring []struct {
 		Name    string `json:"name"`
@@ -58,9 +59,9 @@ type m5GoldenVectors struct {
 			Elapsed     int   `json:"elapsed"`
 		} `json:"input"`
 		Expected struct {
-			Points          int                    `json:"points"`
-			EligibleSSS     bool                   `json:"eligible_sss"`
-			Grades          [5]int                 `json:"grades"`
+			Points          int                      `json:"points"`
+			EligibleSSS     bool                     `json:"eligible_sss"`
+			Grades          [5]int                   `json:"grades"`
 			ComponentPoints modes.PvEComponentPoints `json:"component_points"`
 		} `json:"expected"`
 	} `json:"pve_scoring"`
@@ -340,5 +341,85 @@ func TestMapModesAndWorldBossDomainBehavior(t *testing.T) {
 	})
 	if ranked[0].ProfileID != 3 || ranked[1].ProfileID != 1 || ranked[2].ProfileID != 2 {
 		t.Fatalf("unexpected World Boss ranking order: %+v", ranked)
+	}
+
+	// World Boss boss phases, weak timer, and effective armor
+	bossState := modes.WorldBossBossState{}
+	bossState.CycleAt.Set(1000)
+	if bossState.EffectiveArmor(1000) != modes.WorldBossMainArmor {
+		t.Fatalf("expected armor %d, got %d", modes.WorldBossMainArmor, bossState.EffectiveArmor(1000))
+	}
+	p0 := bossState.AdvancePhase(1000) // 0: Quake
+	if p0 != modes.WorldBossPhaseQuake || bossState.Phase != modes.WorldBossPhaseLaser {
+		t.Fatalf("expected Quake phase advancing to Laser, got p0=%d phase=%d", p0, bossState.Phase)
+	}
+	bossState.AdvancePhase(9000)        // 1: Laser
+	bossState.AdvancePhase(17000)       // 2: Summon
+	bossState.AdvancePhase(25000)       // 3: Hole
+	p4 := bossState.AdvancePhase(33000) // 4: Weak
+	if p4 != modes.WorldBossPhaseWeak || !bossState.IsWeak(35000) || bossState.EffectiveArmor(35000) != 0 {
+		t.Fatalf("expected Weak phase with 0 armor, got p4=%d isWeak=%v armor=%d", p4, bossState.IsWeak(35000), bossState.EffectiveArmor(35000))
+	}
+
+	// World Boss minion death, drop pickup, and energy collection
+	wbArenaTest := modes.InstallWorldBossArena(1, 1800000, 0)
+	wbArenaTest.OnMinionDeath(100, 33, geometry.IntPoint{X: 200, Y: 200}, false, 1000)
+	if len(wbArenaTest.Drops) != 1 || len(wbArenaTest.Spawns) != 4 {
+		t.Fatalf("expected 1 drop and 4 spawns (with 10s minion respawn), got drops=%d spawns=%d", len(wbArenaTest.Drops), len(wbArenaTest.Spawns))
+	}
+	collected := wbArenaTest.TickDrops(geometry.IntPoint{X: 210, Y: 210}, true, 1500)
+	if collected != 1 || wbArenaTest.Energy != 1 || len(wbArenaTest.Drops) != 0 {
+		t.Fatalf("expected 1 drop collected into energy 1, got collected=%d energy=%d drops=%d", collected, wbArenaTest.Energy, len(wbArenaTest.Drops))
+	}
+
+	// World Boss settlement rewards (MathScript 30, 31, 32, 33)
+	rew1 := modes.CalculateWorldBossSettlementReward(1, 10, false)
+	if rew1.ChipCount != 300 || rew1.MedalCount != 1500 || rew1.Percentile != 10.0 {
+		t.Fatalf("unexpected rank 1 reward: %+v", rew1)
+	}
+	rewKiller := modes.CalculateWorldBossSettlementReward(1, 10, true)
+	if rewKiller.ChipCount != 400 || rewKiller.MedalCount != 2000 || !rewKiller.IsKiller {
+		t.Fatalf("unexpected killer reward: %+v", rewKiller)
+	}
+	rewRank2 := modes.CalculateWorldBossSettlementReward(2, 10, false)
+	if rewRank2.ChipCount != 270 || rewRank2.MedalCount != 1350 {
+		t.Fatalf("unexpected rank 2 reward: %+v", rewRank2)
+	}
+	rewRank3 := modes.CalculateWorldBossSettlementReward(3, 10, false)
+	if rewRank3.ChipCount != 232 || rewRank3.MedalCount != 1160 {
+		t.Fatalf("unexpected rank 3 reward: %+v", rewRank3)
+	}
+	rewLow := modes.CalculateWorldBossSettlementReward(150, 200, false)
+	if rewLow.ChipCount != 10 || rewLow.MedalCount != 50 || rewLow.Percentile != 75.0 {
+		t.Fatalf("unexpected rank 150 reward: %+v", rewLow)
+	}
+
+	// World Boss golden packets (S1951, S1952, S1707) and stasis drop guard
+	cmd1951On, p1951On := modes.WorldBossStatePacket(true)
+	want1951On, _ := hex.DecodeString("080000000200000000000000")
+	if cmd1951On != 1951 || !bytes.Equal(p1951On, want1951On) {
+		t.Fatalf("S1951(active) mismatch: cmd=%d got=%x want=%x", cmd1951On, p1951On, want1951On)
+	}
+	cmd1951Off, p1951Off := modes.WorldBossStatePacket(false)
+	want1951Off, _ := hex.DecodeString("080000000300000000000000")
+	if cmd1951Off != 1951 || !bytes.Equal(p1951Off, want1951Off) {
+		t.Fatalf("S1951(closed) mismatch: cmd=%d got=%x want=%x", cmd1951Off, p1951Off, want1951Off)
+	}
+	round := modes.WorldBossRound{ID: 1, HP: 9500000000}
+	board := []modes.WorldBossContribution{{RoundID: 1, ProfileID: 42, UUID: "u-1", Name: "Hero", Damage: 1234000, AttainedMS: 10}}
+	cmd1952, p1952 := modes.WorldBossBoardPacket(round, board, 42)
+	want1952, _ := hex.DecodeString("0800000060f5900080969800d2040000010000000000000001000300752d3104004865726fd2040000")
+	if cmd1952 != 1952 || !bytes.Equal(p1952, want1952) {
+		t.Fatalf("S1952 mismatch: cmd=%d got=%x want=%x", cmd1952, p1952, want1952)
+	}
+	cmdWB1707, pWB1707 := modes.WorldBossFinishPacket(101, 1001)
+	wantWB1707, _ := hex.DecodeString("0000000065000000e90300000100000000000000")
+	if cmdWB1707 != 1707 || !bytes.Equal(pWB1707, wantWB1707) {
+		t.Fatalf("WorldBoss S1707 mismatch: cmd=%d got=%x want=%x", cmdWB1707, pWB1707, wantWB1707)
+	}
+	wbArenaStasis := modes.InstallWorldBossArena(1, 1800000, 0)
+	wbArenaStasis.OnMinionDeath(101, 33, geometry.IntPoint{X: 200, Y: 200}, false, 1000)
+	if got := wbArenaStasis.TickDropsWithStasis(geometry.IntPoint{X: 200, Y: 200}, true, true, 1500); got != 0 || wbArenaStasis.Energy != 0 {
+		t.Fatalf("stasis player must not pick up energy orb: got=%d energy=%d", got, wbArenaStasis.Energy)
 	}
 }

@@ -53,7 +53,31 @@ func newPantherBehavior(_ *gamedata.Catalog) *PantherBehavior {
 	return &PantherBehavior{}
 }
 
+func (p *PantherBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (p *PantherBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sk, ok := pantherSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (p *PantherBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	p.combo = nil
+	if self.Cooldowns != nil {
+		for s, sk := range pantherSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 375101, SourceID: self.ID}, nowMS)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 375102, SourceID: self.ID}, nowMS)
 }
@@ -145,6 +169,10 @@ func (p *PantherBehavior) startDashMotion(a *arena.Arena, self *arena.TankActor,
 	dur := self.SetMotion(a, start, dest, speed, 8, kind, nowMS)
 	self.ForcedUntil.Set(nowMS + dur)
 	cast.previous.Set(nowMS)
+	mDest := intPoint(self.Motion.Dest)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner: uint32(self.ID), X: int16(mDest.X), Y: int16(mDest.Y), Speed: roundToInt16(speed), Direction: 8, Kind: kind,
+	})
 	actorID := self.ID
 	a.Queue(min64(nowMS+20, self.Motion.End.AtMS), func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(actorID)
@@ -197,11 +225,7 @@ func (p *PantherBehavior) dashStep(a *arena.Arena, self *arena.TankActor, cast *
 			cast.hits = append(cast.hits, arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation})
 			if cast.phase == "e_first" {
 				impact := roundPoint(geometry.PointAt(start, end, c.frac))
-				stopped := self.StopPosition(a, nowMS, false)
-				_ = stopped
-				clipped := a.ClipMotion(start, impact, nowMS)
-				self.Position = clipped
-				self.Motion = nil
+				clipped := self.StopPositionAt(a, nowMS, impact, false)
 				self.ForcedUntil.Set(nowMS)
 				cast.phase = "e_wait"
 				cast.targetID = tgt.ID
@@ -243,6 +267,10 @@ func (p *PantherBehavior) dashStep(a *arena.Arena, self *arena.TankActor, cast *
 					targetID:   tgt.ID,
 					generation: tgt.Generation,
 					motion:     tgt.Motion,
+				})
+				tDest := intPoint(tgt.Motion.Dest)
+				a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner: uint32(tgt.ID), X: int16(tDest.X), Y: int16(tDest.Y), Speed: 792, Direction: 8, Kind: 1,
 				})
 			}
 			_, _ = self.Damage(a, tgt, decMulStr(a.DecCtx, cast.power, "1.65"), arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
@@ -432,6 +460,10 @@ func (p *PantherBehavior) spaceFinal(a *arena.Arena, self *arena.TankActor, cast
 			kbDest := geometry.Point{X: tPos.X + 144.0*dx/length, Y: tPos.Y + 144.0*dy/length}
 			dur := target.SetMotion(a, tPos, kbDest, 720, 8, 1, nowMS)
 			target.ForcedUntil.Set(nowMS + dur)
+			mDest := intPoint(target.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner: uint32(target.ID), X: int16(mDest.X), Y: int16(mDest.Y), Speed: 720, Direction: 8, Kind: 1,
+			})
 		}
 		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 375309, SourceID: self.ID}, nowMS)
 	}
@@ -545,7 +577,11 @@ func (p *PantherBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 		proj.Pos = end
 		if _, hit := geometry.CircleContact(start, end, tgt.PositionAt(prevMS), dest, geometry.TankContactRadius); hit {
-			p.rHit(a, self, tgt, cast, nowMS)
+			if self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
+				p.finish(a, self, nowMS)
+			} else {
+				p.rHit(a, self, tgt, cast, nowMS)
+			}
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -590,6 +626,11 @@ func (p *PantherBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, true)
 	atTarget := bestTgt != nil && (!hasWall || bestHit < wallFrac)
+	if atTarget && self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	if atTarget || hasWall || nowMS >= finishMS {
 		impactFrac := 1.0
 		if atTarget {
@@ -640,7 +681,7 @@ func (p *PantherBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		return false
 	}
 	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || self.CooldownEnd(req.Slot) > nowMS {
-		return true
+		return false
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
@@ -653,11 +694,11 @@ func (p *PantherBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}
 		if !ok || !t.Alive || t.Camp == self.Camp || t.IsUntargetable(a, nowMS) ||
 			geometry.Dist(start, t.PositionAt(nowMS)) > maxR || !a.TeamVisible(self, t, nowMS) {
-			return true
+			return false
 		}
 		target = t
 	} else if !a.Map.Inside(dest) || start == dest {
-		return true
+		return false
 	}
 
 	power := self.CombatStat(a, "iAttack", nowMS)
@@ -672,8 +713,10 @@ func (p *PantherBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	case 10:
 		cdBase = 6000
 	}
-	self.SetCooldown(req.Slot, skillID, nowMS+skillCooldown(a, cdBase))
-	emitCooldownSlot(a, self, skillID, req.Slot, -1, self.CooldownEnd(req.Slot), 0, false)
+	self.SetCooldown(req.Slot, skillID, nowMS+self.SkillCooldown(a, cdBase, req.Slot))
+	if a.ActiveCaster != self {
+		emitCooldownSlot(a, self, skillID, req.Slot, -1, self.CooldownEnd(req.Slot), 0, false)
+	}
 
 	if req.Slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -700,6 +743,7 @@ func (p *PantherBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		power:      power,
 	}
 	cast.begin.Set(nowMS)
+	a.RegisterDeadline(&cast.begin, &cast.previous)
 	p.combo = cast
 	self.Position = intPoint(body)
 	self.Motion = nil

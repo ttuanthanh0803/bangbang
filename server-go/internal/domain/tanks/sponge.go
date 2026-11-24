@@ -31,6 +31,8 @@ func newSpongeBehavior(_ *gamedata.Catalog) *SpongeBehavior {
 	return &SpongeBehavior{soaps: make(map[uint32]*spongeSoap)}
 }
 
+func (s *SpongeBehavior) HandlesSlot0Cast() bool { return true }
+
 func (s *SpongeBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
 	if sid, ok := spongeSlots[slot]; ok {
 		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
@@ -112,7 +114,10 @@ func (s *SpongeBehavior) passive(a *arena.Arena, self *arena.TankActor, gen int,
 
 func (s *SpongeBehavior) area(a *arena.Arena, self *arena.TankActor, center geometry.Point, radius float64, raw *apd.Decimal, buff, gen int, nowMS int64) {
 	lost := false
-	for _, tgt := range areaEnemyTargets(a, self, center, radius, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(center, tgt.PositionAt(nowMS)) > radius {
+			continue
+		}
 		out := dealSchoolDamage(a, self, tgt, raw, combatmath.SchoolEnergy, 0, nowMS)
 		applyBuffIDs(a, self, tgt, nowMS, buff)
 		if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
@@ -136,6 +141,15 @@ func (s *SpongeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
+		}
+		for _, target := range a.ActorsInOrder() {
+			if target.Alive && target.Camp != self.Camp && self.ProjectileBlockedInArena(a, target, proj.Basic, nowMS) {
+				if _, hit := arena.ActorContact(start, end, target, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); hit {
+					a.UnregisterProjectile(proj.ID)
+					a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+					return true
+				}
+			}
 		}
 	}
 	if nowMS < proj.Finish.AtMS {
@@ -190,11 +204,12 @@ func (s *SpongeBehavior) checkSoap(a *arena.Arena, ownerID int, soap *spongeSoap
 		delete(s.soaps, soap.id)
 		a.RemoveObject(soap.id, bestTgt != nil)
 		if bestTgt != nil {
-			owner, _ := a.Actor(ownerID)
-			if bestTgt.Camp == owner.Camp {
-				_, _ = bestTgt.RestoreHP(a, decMulStr(a.DecCtx, bestTgt.MaxHP, "0.1"), owner, nowMS)
-			} else {
-				applyBuffIDs(a, owner, bestTgt, nowMS, 319104)
+			if owner, ok := a.Actor(ownerID); ok && owner != nil {
+				if bestTgt.Camp == owner.Camp {
+					_, _ = bestTgt.RestoreHP(a, decMulStr(a.DecCtx, bestTgt.MaxHP, "0.1"), owner, nowMS)
+				} else {
+					applyBuffIDs(a, owner, bestTgt, nowMS, 319104)
+				}
 			}
 		}
 		return

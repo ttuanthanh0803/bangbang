@@ -20,7 +20,10 @@ import (
 	"github.com/bangbang/server-go/internal/transport/wsbridge"
 )
 
-const flashPolicyResponse = "<?xml version=\"1.0\"?><cross-domain-policy><allow-access-from domain=\"*\" to-ports=\"*\" secure=\"false\"/></cross-domain-policy>\x00"
+const (
+	flashPolicyResponse = "<?xml version=\"1.0\"?><cross-domain-policy><allow-access-from domain=\"*\" to-ports=\"*\" secure=\"false\"/></cross-domain-policy>\x00"
+	policyRequestPrefix = "<policy-file-request"
+)
 
 // ServePolicy listens on ln and answers Flash <policy-file-request/> queries until ctx is canceled.
 func ServePolicy(ctx context.Context, ln net.Listener, logger *slog.Logger) {
@@ -60,6 +63,7 @@ type Server struct {
 	logger       *slog.Logger
 
 	mu         sync.Mutex
+	closed     bool
 	sessions   map[*session.ClientSession]struct{}
 	cleanupCbs map[*session.ClientSession][]func()
 }
@@ -96,6 +100,11 @@ func (s *Server) RegisterCleanup(cs *session.ClientSession, fn func()) {
 		return
 	}
 	s.mu.Lock()
+	if _, ok := s.sessions[cs]; !ok {
+		s.mu.Unlock()
+		fn()
+		return
+	}
 	s.cleanupCbs[cs] = append(s.cleanupCbs[cs], fn)
 	s.mu.Unlock()
 }
@@ -122,6 +131,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 // CloseAll disconnects all active TCP sessions and waits for them to finish.
 func (s *Server) CloseAll() {
 	s.mu.Lock()
+	s.closed = true
 	list := make([]*session.ClientSession, 0, len(s.sessions))
 	for cs := range s.sessions {
 		list = append(list, cs)
@@ -129,6 +139,8 @@ func (s *Server) CloseAll() {
 	s.mu.Unlock()
 	for _, cs := range list {
 		cs.Close(websocket.StatusGoingAway, "server shutdown")
+	}
+	for _, cs := range list {
 		cs.Wait()
 	}
 }
@@ -141,24 +153,44 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	// sending the 2-byte CNetConnection encryption handshake (0x00 0x00).
 	var prebuf []byte
 	probe := make([]byte, 256)
-	_ = rawConn.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	deadline := time.Now().Add(60 * time.Millisecond)
+	_ = rawConn.SetReadDeadline(deadline)
 	n, err := rawConn.Read(probe)
-	_ = rawConn.SetReadDeadline(time.Time{})
 	if n > 0 {
-		chunk := probe[:n]
-		if bytes.Contains(chunk, []byte("<policy-file-request")) {
+		prebuf = append(prebuf, probe[:n]...)
+		for len(prebuf) > 0 && prebuf[0] == '<' && !bytes.Contains(prebuf, []byte{0}) && len(prebuf) < 64 && time.Now().Before(deadline) {
+			more, rErr := rawConn.Read(probe)
+			if more > 0 {
+				prebuf = append(prebuf, probe[:more]...)
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		_ = rawConn.SetReadDeadline(time.Time{})
+		if bytes.Contains(prebuf, []byte(policyRequestPrefix)) {
 			_ = rawConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			_, _ = io.WriteString(rawConn, flashPolicyResponse)
 			_ = rawConn.Close()
 			return
 		}
-		prebuf = append(prebuf, chunk...)
-	} else if err != nil {
-		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-			_ = rawConn.Close()
-			return
+	} else {
+		_ = rawConn.SetReadDeadline(time.Time{})
+		if err != nil {
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				_ = rawConn.Close()
+				return
+			}
 		}
 	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = rawConn.Close()
+		return
+	}
+	s.mu.Unlock()
 
 	_ = rawConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := rawConn.Write(protocol.HandshakeBytes); err != nil {
@@ -180,6 +212,12 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	})
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cs.Close(websocket.StatusGoingAway, "server shutdown")
+		cs.Wait()
+		return
+	}
 	s.sessions[cs] = struct{}{}
 	s.mu.Unlock()
 
@@ -236,14 +274,25 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 			if err != nil {
 				return websocket.StatusPolicyViolation, "Invalid bind payload", err
 			}
+			ident32, err := r.ReadU32()
+			if err != nil {
+				return websocket.StatusPolicyViolation, "Invalid bind payload", err
+			}
 			gt, ok := s.cache.GetGameToken(gameToken, s.clk.Now())
-			if !ok {
+			if !ok || gt.ProfileID != int64(ident32) {
 				_ = cs.Send(protocol.EncodeAuthError(1, "Phiên game không hợp lệ. Hãy đăng nhập lại."))
 				return websocket.StatusPolicyViolation, "Invalid game token", errors.New("invalid game token")
 			}
 			username = gt.Username
 			boundProfile = gt.ProfileID
 			bound = true
+		}
+
+		if role == protocol.RoleGATE && !bound &&
+			f.MsgID != protocol.MsgCVersionCheck &&
+			f.MsgID != protocol.MsgCBind &&
+			f.MsgID != protocol.MsgCPing {
+			return websocket.StatusPolicyViolation, "GATE must bind a valid account session first", errors.New("unbound GATE frame")
 		}
 
 		if err := s.frameHandler.HandleFrame(cs.Context(), cs, role, username, boundProfile, bound, f); err != nil {
@@ -278,16 +327,33 @@ func (c *tcpWSConn) Read(_ context.Context) (websocket.MessageType, []byte, erro
 	if _, err := io.ReadFull(c.reader, hdr[:]); err != nil {
 		return 0, nil, err
 	}
-	if hdr[0] == '<' && hdr[1] == 'p' {
-		buf := make([]byte, 64)
-		_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _ = c.reader.Read(buf)
-		_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_, _ = io.WriteString(c.conn, flashPolicyResponse)
-		return 0, nil, io.EOF
-	}
 	totalLen := int(binary.LittleEndian.Uint16(hdr[:]))
-	if totalLen < 8 || totalLen > 65535 {
+	if hdr[0] == '<' && hdr[1] == 'p' {
+		var prefix [len(policyRequestPrefix)]byte
+		copy(prefix[:2], hdr[:])
+		if _, err := io.ReadFull(c.reader, prefix[2:]); err != nil {
+			return 0, nil, err
+		}
+		if bytes.Equal(prefix[:], []byte(policyRequestPrefix)) {
+			_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			var b [1]byte
+			for i := 0; i < 64; i++ {
+				if _, err := c.reader.Read(b[:]); err != nil || b[0] == 0 {
+					break
+				}
+			}
+			_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.WriteString(c.conn, flashPolicyResponse)
+			return 0, nil, io.EOF
+		}
+		frame := make([]byte, totalLen)
+		copy(frame[:len(prefix)], prefix[:])
+		if _, err := io.ReadFull(c.reader, frame[len(prefix):]); err != nil {
+			return 0, nil, err
+		}
+		return websocket.MessageBinary, frame, nil
+	}
+	if totalLen < protocol.HeaderSize || totalLen > protocol.MaxFrameSize {
 		return 0, nil, errors.New("invalid sixcube frame length")
 	}
 	frame := make([]byte, totalLen)

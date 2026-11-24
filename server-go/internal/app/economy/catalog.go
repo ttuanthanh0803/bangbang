@@ -152,16 +152,23 @@ func (c *NormalShopCatalog) PublicCatalogPayload() map[string]any {
 }
 
 func (c *NormalShopCatalog) describeGrants(grants []BoxRewardGrant) []map[string]any {
+	return c.describeGrantsWithGD(grants, nil)
+}
+
+func (c *NormalShopCatalog) describeGrantsWithGD(grants []BoxRewardGrant, gd *gamedata.Catalog) []map[string]any {
 	out := make([]map[string]any, 0, len(grants))
 	for _, g := range grants {
-		key := rewardKey(g.Kind, g.ID)
-		desc := c.Rewards[key]
+		desc := resolveRewardDesc(c, gd, g.Kind, g.ID)
 		ident := g.ID
 		if g.Kind == "currency" {
 			if s, ok := g.ID.(string); ok {
 				if ct := CurrencyToCoinType(s); ct > 0 {
 					ident = ct
 				}
+			}
+		} else {
+			if n, ok := grantIDInt(g.ID); ok {
+				ident = n
 			}
 		}
 		entry := map[string]any{
@@ -177,6 +184,70 @@ func (c *NormalShopCatalog) describeGrants(grants []BoxRewardGrant) []map[string
 		out = append(out, entry)
 	}
 	return out
+}
+
+func resolveRewardDesc(c *NormalShopCatalog, gd *gamedata.Catalog, kind string, id any) RewardDescriptor {
+	var desc RewardDescriptor
+	if c != nil && c.Rewards != nil {
+		desc = c.Rewards[rewardKey(kind, id)]
+	}
+	if kind == "item" && gd != nil {
+		iid, ok := grantIDInt(id)
+		if ok && iid > 0 {
+			if row, err := gd.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(iid)}); err == nil {
+				if desc.Name == "" {
+					desc.Name = row["szName"]
+				}
+				if desc.Container <= 0 {
+					if cn, err := strconv.Atoi(row["nContType"]); err == nil {
+						desc.Container = cn
+					}
+				}
+				if desc.StackMax <= 0 {
+					if sm, err := strconv.Atoi(row["iStackMax"]); err == nil && sm > 0 {
+						desc.StackMax = sm
+					}
+				}
+				if desc.Category == "" {
+					switch desc.Container {
+					case 4:
+						desc.Category = "avatar"
+						desc.Unique = true
+					case 5:
+						desc.Category = "helper"
+					case 6:
+						desc.Category = "skin"
+						desc.Unique = true
+					case 7:
+						desc.Category = "background"
+						desc.Unique = true
+					case 9:
+						desc.Category = "halo"
+						desc.Unique = true
+					case 10:
+						desc.Category = "crystal"
+					default:
+						desc.Category = "material"
+					}
+				}
+			}
+		}
+	} else if kind == "tank" && gd != nil {
+		tid, ok := grantIDInt(id)
+		if ok && tid > 0 {
+			if desc.Name == "" {
+				desc.Name = fmt.Sprintf("Tank %d", tid)
+			}
+			desc.Unique = true
+			if desc.Level <= 0 {
+				desc.Level = 1
+			}
+			if desc.Category == "" {
+				desc.Category = "tank"
+			}
+		}
+	}
+	return desc
 }
 
 func rewardKey(kind string, id any) string {

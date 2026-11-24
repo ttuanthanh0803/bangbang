@@ -36,6 +36,37 @@ func NewGiongBehavior() arena.TankBehavior {
 	return &GiongBehavior{}
 }
 
+func (t *GiongBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *GiongBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *GiongBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := giongSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *GiongBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range giongSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *GiongBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, giongSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
@@ -43,6 +74,7 @@ func (t *GiongBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) 
 func (t *GiongBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	t.shotCount = 0
 	t.enhancedCount = 0
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 317101)
 }
 
@@ -58,12 +90,13 @@ func (t *GiongBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 	}
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(giongSlots[cast.slot])))
 	if cast.slot == 2 {
-		startSlotCooldown(a, self, 317301, 2, 6000, nowMS)
+		self.SetCooldown(2, 317301, nowMS+self.SkillCooldown(a, 6000, 2))
+		t.emitCD(a, self, 2)
 	}
 }
 
 func (t *GiongBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
-	if t.ready != nil && t.ready.targetID == target.ID {
+	if target != nil && t.ready != nil && t.ready.targetID == target.ID {
 		t.Interrupt(a, self, "target_death", nowMS)
 	}
 }
@@ -177,7 +210,7 @@ func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		if hasWall && c.f >= wallFrac {
 			break
 		}
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -240,14 +273,16 @@ func (t *GiongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	var target *arena.TankActor
 	if slot == 2 {
-		target = findTargetActor(a, self, req.TargetID, 960, nowMS)
+		if cand, okT := a.Actor(req.TargetID); okT && cand.Alive && cand.Camp != self.Camp && !cand.IsUntargetable(a, nowMS) && geometry.Dist(start, cand.PositionAt(nowMS)) <= 960 {
+			target = cand
+		}
 		if target == nil {
 			return false
 		}
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 6000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		t.shotCount = (t.shotCount + 1) % 3
@@ -286,7 +321,8 @@ func (t *GiongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			ThroughWalls:  true,
 		}, nowMS)
 	default:
-		self.PrepareDisplacement(a, nowMS, false, true)
+		hadMotion := self.Motion != nil
+		origin := self.PrepareDisplacement(a, nowMS, false, true)
 		if slot == 10 {
 			self.Cleanse(a, nowMS)
 			applyBuffIDs(a, self, self, nowMS, 317401, 317402, 317403)
@@ -300,7 +336,11 @@ func (t *GiongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			cast.targetGeneration = target.Generation
 		}
 		t.ready = cast
-		self.Position = intPoint(start)
+		if hadMotion {
+			self.Position = origin
+		} else {
+			self.Position = intPoint(start)
+		}
 		self.Motion = nil
 		delay := int64(50)
 		if slot == 2 {
@@ -351,6 +391,8 @@ func (t *GiongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		emitSkillReadyScene(a, self, skillID, start, sDest, sTID)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }

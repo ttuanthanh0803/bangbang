@@ -25,8 +25,8 @@ var (
 )
 
 var lastRowWinsTables = map[string]struct{}{
-	"SkillTemplate_table.xml":  {},
-	"BulletExhibit_table.xml":  {},
+	"SkillTemplate_table.xml": {},
+	"BulletExhibit_table.xml": {},
 }
 
 // LobbyFrame represents a captured lobby bootstrap frame.
@@ -419,6 +419,41 @@ func (c *Catalog) TableRow(filename string, keys map[string]string) (Row, error)
 		}
 	}
 	return matches[len(matches)-1].Clone(), nil
+}
+
+// FindTankCardItem finds the nType=46 Thẻ Tank item corresponding to tankID.
+func (c *Catalog) FindTankCardItem(tankID int) (int, string, bool) {
+	if c == nil {
+		return 0, "", false
+	}
+	t, ok := c.Table("ItemTemplate_table.xml")
+	if !ok {
+		return 0, "", false
+	}
+	candidates := t.candidates("iReuseA", strconv.Itoa(tankID))
+	var bestID int
+	var bestName string
+	for _, r := range candidates {
+		if r["nType"] != "46" {
+			continue
+		}
+		iid, err := strconv.Atoi(r["nItemId"])
+		if err != nil || iid <= 0 {
+			continue
+		}
+		if bestID == 0 {
+			bestID = iid
+			bestName = r["szName"]
+		} else if (iid >= 2000000 && iid <= 2000099) || (iid >= 2030000 && iid <= 2030099) {
+			bestID = iid
+			bestName = r["szName"]
+			break
+		}
+	}
+	if bestID > 0 {
+		return bestID, bestName, true
+	}
+	return 0, "", false
 }
 
 // TankStats computes base tank stats with optional strengthen bonus, matching combat_data.py::tank_stats.

@@ -22,33 +22,75 @@ type kurumiCloneBehavior struct {
 	ownerGen       int
 	host           *KurumiBehavior
 	stats          map[string]string
+	maxHP          *apd.Decimal
+	hp             *apd.Decimal
 	passiveReadyAt arena.Deadline
 }
 
-func (c *kurumiCloneBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&c.passiveReadyAt)
-}
-
 func (c *kurumiCloneBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&c.passiveReadyAt)
+	if c.stats != nil {
+		self.Stats = c.stats
+	}
+	if c.maxHP != nil {
+		self.MaxHP = c.maxHP
+	}
+	if c.hp != nil {
+		self.HP = c.hp
+		if self.HP.Cmp(self.MaxHP) > 0 {
+			self.HP = self.MaxHP
+		}
+	}
+	for _, s := range []int{0, 1, 2, 10} {
+		self.Cooldowns.Delete(s)
+	}
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		370402,
+		int16(self.Position.X),
+		int16(self.Position.Y),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(c.ownerID),
+	))
 	applyBuffIDs(a, self, self, nowMS, 370404)
 	id := self.ID
 	a.Queue(nowMS+8000, func(ar *arena.Arena, dueMS int64) {
 		if cl, ok := ar.Actor(id); ok && cl.Alive {
-			c.explodeAndRemove(ar, cl, dueMS)
+			cl.CommitHP(ar, zeroDecimal(), cl, false, dueMS)
 		}
 	})
 	c.stepAI(a, self.ID, nowMS+100)
 }
 
-func (c *kurumiCloneBehavior) explodeAndRemove(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+func (c *kurumiCloneBehavior) LimitHit(a *arena.Arena, _ *arena.TankActor, amount *apd.Decimal, _ *arena.TankActor, _ arena.DamageOptions, _ int64) *apd.Decimal {
+	doubled := decMulStr(a.DecCtx, amount, "2")
+	var q apd.Decimal
+	if err := a.DecCtx.QuantizeMilli(&q, doubled); err == nil {
+		return &q
+	}
+	return doubled
+}
+
+func (c *kurumiCloneBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, nowMS int64) {
 	pos := self.PositionAt(nowMS)
 	power := self.CombatStat(a, "iAttack", nowMS)
 	emitSkillScene(a, self, 370411, pos, pos, 0)
-	self.CommitHP(a, zeroDecimal(), self, false, nowMS)
+	cloneID := self.ID
+	a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
+		cl, ok := ar.Actor(cloneID)
+		if !ok {
+			cl = self
+		}
+		for _, tgt := range areaEnemyTargets(ar, cl, pos, 144, dueMS) {
+			dealSchoolDamage(ar, cl, tgt, decMulStr(ar.DecCtx, power, "2.07"), combatmath.SchoolPhysical, 370411, dueMS)
+		}
+	})
 	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
-	for _, tgt := range areaEnemyTargets(a, self, pos, 144, nowMS) {
-		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "2.07"), combatmath.SchoolPhysical, 370411, nowMS)
-	}
 }
 
 func (c *kurumiCloneBehavior) stepAI(a *arena.Arena, cloneID int, atMS int64) {
@@ -90,7 +132,7 @@ func (c *kurumiCloneBehavior) stepAI(a *arena.Arena, cloneID int, atMS int64) {
 			cl.Motion = nil
 			emitMoveScene(ar, cl, cl.Position, 0, 5)
 		}
-		if best != nil && bestD <= 432 && !cl.Blocked(ar, "attack", dueMS) && !cl.SkillSealed(ar, 0, dueMS) && dueMS >= c.passiveReadyAt.AtMS {
+		if best != nil && bestD <= 432 && !cl.Blocked(ar, "attack", dueMS) && !cl.SkillSealed(ar, 0, dueMS) && (!c.passiveReadyAt.Active || dueMS >= c.passiveReadyAt.AtMS) {
 			c.passiveReadyAt.Set(dueMS + cl.FireIntervalMS(ar, dueMS))
 			dest := best.PositionAt(dueMS)
 			if c.host != nil && c.host.basicID(cl, dueMS) == 370211 {
@@ -130,8 +172,38 @@ func NewKurumiBehavior() arena.TankBehavior {
 	return &KurumiBehavior{}
 }
 
-func (t *KurumiBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.comboUntil)
+func (t *KurumiBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *KurumiBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *KurumiBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := kurumiSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 {
+		skill = t.basicID(self, nowMS)
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *KurumiBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range kurumiSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 func (t *KurumiBehavior) basicID(self *arena.TankActor, nowMS int64) int {
@@ -156,9 +228,11 @@ func (t *KurumiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int,
 }
 
 func (t *KurumiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.comboUntil)
 	t.ready = nil
 	t.comboCount = 0
 	t.comboUntil.Clear()
+	t.syncCooldownSlots(self)
 	t.emitCD(a, self, 0, true, nowMS)
 }
 
@@ -225,14 +299,24 @@ func (t *KurumiBehavior) beam(a *arena.Arena, self *arena.TankActor, start, dest
 	if template == 370220 {
 		raw = decMulStr(a.DecCtx, raw, "2")
 	}
-	for _, tgt := range stripEnemyTargets(a, self, start, end, geometry.Dist(start, end), 48, nowMS) {
+	beamLen := geometry.Dist(start, end)
+	for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+		if !geometry.InStrip(tgt.PositionAt(nowMS), start, end, beamLen, 48) {
+			continue
+		}
 		_, _ = self.Damage(a, tgt, raw, arena.DamageOptions{
 			School:          combatmath.SchoolPhysical,
 			Basic:           true,
 			SkillID:         template,
 			CriticalDisplay: template == 370220,
 		}, nowMS)
-		t.refund(a, self, gen, nowMS)
+		if cb, isClone := self.Behavior.(*kurumiCloneBehavior); isClone {
+			if owner, ok := a.Actor(cb.ownerID); ok {
+				t.refund(a, owner, cb.ownerGen, nowMS)
+			}
+		} else {
+			t.refund(a, self, gen, nowMS)
+		}
 		if template == 370220 {
 			applyBuffIDs(a, self, tgt, nowMS, 370221)
 		}
@@ -328,7 +412,7 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 30000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		tmpl := t.basicID(self, nowMS)
 		if tmpl != 370100 {
@@ -343,7 +427,9 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				SpeedMultiplier: 1.5,
 			}, nowMS)
 		}
-		t.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	ownerID := self.ID
@@ -368,12 +454,16 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			emitMoveScene(a, self, intPoint(self.Motion.Dest), 960, 4)
 		}
 		for _, cl := range a.ActorsInOrder() {
-			if cl.Alive && cl.TankID == 10000095 && cl.IsNPC {
-				applyBuffIDs(a, self, cl, nowMS, 370204)
+			if cl.Alive {
+				if cb, ok := cl.Behavior.(*kurumiCloneBehavior); ok && cb.ownerID == self.ID && cb.ownerGen == self.Generation {
+					applyBuffIDs(a, self, cl, nowMS, 370204)
+				}
 			}
 		}
 		t.emitCD(a, self, 0, true, nowMS)
-		t.emitCD(a, self, 1, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 1, false, nowMS)
+		}
 		return true
 	}
 	if slot == 10 {
@@ -392,6 +482,7 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		stats["iSpeed"] = "150"
 		stats["iFireInterv"] = "1000"
 		stats["nFireRange"] = "432"
+		maxHPSnap := self.MaxHP
 		hpSnap := self.HP
 		gen := self.Generation
 		a.Queue(nowMS+500, func(ar *arena.Arena, dueMS int64) {
@@ -399,29 +490,31 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if !ok {
 				return
 			}
-			cl, err := ar.SpawnSummon(cur, arena.SummonConfig{
-				TankID:     10000095,
-				Level:      cur.TankLevel,
-				Camp:       cur.Camp,
-				Position:   intPoint(dest),
-				DurationMS: 8000,
-				IsNPC:      true,
-				Behavior:   &kurumiCloneBehavior{ownerID: ownerID, ownerGen: gen, host: t, stats: stats},
-			}, dueMS)
-			if err == nil && cl != nil {
-				for _, s := range []int{0, 1, 2, 10} {
-					cl.Cooldowns.Delete(s)
-				}
-				cl.Stats = stats
-				cl.MaxHP = cur.MaxHP
-				cl.HP = hpSnap
-				if cl.HP.Cmp(cl.MaxHP) > 0 {
-					cl.HP = cl.MaxHP
-				}
+			freePos, ok := ar.FreePosition(dest, dueMS, nil)
+			if !ok {
+				return
 			}
+			_, _ = ar.SpawnSummon(cur, arena.SummonConfig{
+				TankID:   10000095,
+				Level:    cur.TankLevel,
+				Camp:     cur.Camp,
+				Name:     cur.Name,
+				Position: freePos,
+				IsNPC:    true,
+				Behavior: &kurumiCloneBehavior{
+					ownerID:  ownerID,
+					ownerGen: gen,
+					host:     t,
+					stats:    stats,
+					maxHP:    maxHPSnap,
+					hp:       hpSnap,
+				},
+			}, dueMS)
 		})
 		emitSkillReadyScene(a, self, 370401, start, dest, 0)
-		t.emitCD(a, self, 10, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 10, false, nowMS)
+		}
 		id1 := a.AddObject(370401, self.Camp, self.ID, intPoint(dest))
 		id2 := a.AddObject(370403, self.Camp, self.ID, intPoint(dest))
 		a.Queue(nowMS+1300, func(ar *arena.Arena, _ int64) { ar.RemoveObject(id1, false) })
@@ -453,7 +546,9 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	wID := a.AddObject(370305, self.Camp, self.ID, intPoint(dest))
 	a.Queue(nowMS+1000, func(ar *arena.Arena, _ int64) { ar.RemoveObject(wID, false) })
 	emitSkillReadyScene(a, self, 370301, start, dest, 0)
-	t.emitCD(a, self, 2, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, 2, false, nowMS)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

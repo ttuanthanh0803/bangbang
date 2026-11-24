@@ -1,6 +1,6 @@
 # BangBang Server
 
-Game server (Python hiện tại, đang được port sang Go) cho game xe tăng BangBang, phục vụ client HTML5.
+Game server (Python hiện tại, đang được port sang Go) cho game xe tăng BangBang, phục vụ Flash client (Sixcube TCP, Flash Policy, HTTP CAPI; HTML5 client đã ngừng phát triển theo ADR-0009).
 
 ## Language
 
@@ -51,10 +51,10 @@ Số người chơi online đồng thời.
 ### Giao thức & vận hành
 
 **Sixcube Protocol**:
-Giao thức nhị phân giữa client và server (khung độ dài, msgID).
+Giao thức nhị phân giữa Flash client và server qua Sixcube TCP (`:49119`, kèm Flash Socket Policy `:41843`) với khung độ dài và msgID.
 
 **Session Lease**:
-Ràng buộc giữa cookie phiên web, token và Profile khi mở kết nối.
+Ràng buộc giữa phiên đăng nhập/HTTP token, Profile và kết nối Sixcube TCP hoặc phiên quản trị đang hoạt động.
 
 **Reconnect Grace**:
 Khoảng thời gian (120 giây) trận được giữ để người chơi mất kết nối vào lại.

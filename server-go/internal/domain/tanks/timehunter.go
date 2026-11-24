@@ -60,8 +60,24 @@ func NewTimeHunterBehavior() arena.TankBehavior {
 	return &TimeHunterBehavior{}
 }
 
-func (t *TimeHunterBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.passiveReadyAt)
+func (t *TimeHunterBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *TimeHunterBehavior) IsReady() bool { return t.ready != nil }
+
+// CooldownPacket returns the active cooldown packet for slot, overriding slot 10
+// with 325701 and worm.begin+300 while the wormhole warp window is active.
+func (t *TimeHunterBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, ok := timeHunterSlots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 10 && t.worm != nil && !t.worm.used && self.HasBuff(325502, nowMS) {
+		skill = 325701
+		end = t.worm.begin.AtMS + 300
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(end), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *TimeHunterBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -76,6 +92,7 @@ func (t *TimeHunterBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot 
 }
 
 func (t *TimeHunterBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.passiveReadyAt)
 	applyBuffIDs(a, self, self, nowMS, 325401)
 	t.emitCD(a, self, 10, true, nowMS)
 }
@@ -101,6 +118,9 @@ func (t *TimeHunterBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, s
 	}
 	bRow := buffRow(a.Catalog, spec.TemplateID)
 	et := rowInt(bRow, "nEffectType", 0)
+	if et == 0 {
+		et = spec.EffectType
+	}
 	mask := rowInt(bRow, "fEffectValB", 31)
 	return et == 35 || (et == 66 && (mask&30) != 0)
 }
@@ -112,6 +132,9 @@ func (t *TimeHunterBehavior) silenced(a *arena.Arena, self *arena.TankActor, now
 		}
 		bRow := buffRow(a.Catalog, b.TemplateID)
 		et := rowInt(bRow, "nEffectType", 0)
+		if et == 0 {
+			et = b.EffectType
+		}
 		if et == 35 || et == 66 {
 			mask := rowInt(bRow, "fEffectValB", 0)
 			if mask == 0 || (mask&30) != 0 {
@@ -192,7 +215,10 @@ func (t *TimeHunterBehavior) OnBasicDamage(a *arena.Arena, self, source *arena.T
 	applyBuffIDs(a, self, self, nowMS, 325412)
 	pos := self.PositionAt(nowMS)
 	power := self.CombatStat(a, "iEgAtk", nowMS)
-	for _, tgt := range areaEnemyTargets(a, self, pos, 192, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 192 {
+			continue
+		}
 		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "1.5"), combatmath.SchoolEnergy, 325401, nowMS)
 		applyBuffIDs(a, self, tgt, nowMS, 325413)
 	}
@@ -300,13 +326,12 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 			cur.SyncSpeed(ar, dueMS)
 		})
 		t.emitCD(a, self, 10, true, nowMS)
-		t.emitCD(a, self, 10, false, nowMS)
 		emitSkillReadyScene(a, self, 325701, start, cast.dest, 0)
 		self.SyncSpeed(a, nowMS)
 		return true
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 30000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 325100,
@@ -315,7 +340,6 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0, false, nowMS)
 		return true
 	}
 	if slot == 2 {
@@ -369,7 +393,6 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		worm.begin.Set(nowMS)
 		a.RegisterDeadline(&worm.begin)
 		t.worm = worm
-		gen := self.Generation
 		a.Queue(nowMS+300, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
 			if !ok {
@@ -395,10 +418,13 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 				t.worm = nil
 			}
 			cur, ok := ar.Actor(ownerID)
-			if !ok || cur.Generation != gen {
+			if !ok {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, worm.pos, 192, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(worm.pos, tgt.PositionAt(dueMS)) > 192 {
+					continue
+				}
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, worm.power, "3.24"), combatmath.SchoolEnergy, 325501, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 325522)
 			}
@@ -416,7 +442,6 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		}
 		t.stepChannel(a, ownerID, cast, 0, nowMS+200)
 	}
-	t.emitCD(a, self, slot, false, nowMS)
 	self.SyncSpeed(a, nowMS)
 	return true
 }

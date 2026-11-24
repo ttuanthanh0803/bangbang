@@ -18,7 +18,7 @@ Use this checklist before opening public traffic on the Go server (`server-go`).
 ## 3. TLS, Reverse Proxy & Network Hardening
 - [ ] Deploy `deploy/nginx/bangbang.conf` with valid TLS 1.3 certificates (`fullchain.pem` / `privkey.pem`).
 - [ ] Verify HTTP -> HTTPS 301 redirect and HSTS header.
-- [ ] Verify `/html5/ws` WebSocket upgrade succeeds over `wss://` with `Origin` validation enabled.
+- [ ] Verify native Flash transports per ADR-0009: Sixcube TCP (`:49119`), Flash Socket Policy (`:41843`), and HTTP CAPI (`/*.php` + Flash SWF/XML assets on `:19083`) operate cleanly with per-IP connection caps and strict binary framing validation (`/html5/ws` is deprecated/frozen).
 - [ ] Verify `429 Too Many Requests` triggers on abusive `/api/login` or HTTP flood bursts (both Nginx `limit_req` and Go `WrapWithHardening` token bucket).
 - [ ] Verify security headers on responses: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`.
 

@@ -141,7 +141,7 @@ func BuildMilitaryRank(cat *gamedata.Catalog, stars int) (MilitaryRankBuild, err
 		}
 		thresholds = append(thresholds, mt)
 	}
-	sort.Slice(thresholds, func(i, j int) bool { return thresholds[i].stars < thresholds[j].stars })
+	sort.SliceStable(thresholds, func(i, j int) bool { return thresholds[i].stars < thresholds[j].stars })
 	if len(thresholds) == 0 || thresholds[0].stars != 0 {
 		return MilitaryRankBuild{}, errors.New("invalid military rank thresholds")
 	}
@@ -182,7 +182,7 @@ func BuildMilitaryRank(cat *gamedata.Catalog, stars int) (MilitaryRankBuild, err
 	for k := range totals {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool {
+	sort.SliceStable(keys, func(i, j int) bool {
 		if keys[i].attr != keys[j].attr {
 			return keys[i].attr < keys[j].attr
 		}
@@ -218,4 +218,45 @@ func RecordMilitaryStarsTx(ctx context.Context, q *sqlcdb.Queries, profileID int
 		Stars:        int32(stars),
 		AchievedAtNs: nowNS,
 	})
+}
+
+// ApplyMilitaryFlat adds flat military bonuses to stats, matching Python military_rank.py::apply_flat.
+func ApplyMilitaryFlat(stats map[string]*apd.Decimal, military MilitaryRankBuild) {
+	dc := pycompat.NewDecimalContext()
+	for _, a := range military.Attributes {
+		if a.ValueType != 1 {
+			continue
+		}
+		val, err := pycompat.ParseDecimal(a.Value)
+		if err != nil {
+			continue
+		}
+		fields := militaryFlatFields[a.AttrType]
+		for _, f := range fields {
+			cur := stats[f]
+			if cur == nil {
+				cur = pycompat.DecimalFromInt(0)
+			}
+			var sum apd.Decimal
+			_ = dc.Add(&sum, cur, val)
+			stats[f] = &sum
+		}
+	}
+}
+
+// MilitaryCooldownRate sums cooldown reduction rate (attr 14, valueType 2) matching Python military_rank.py::cooldown_rate.
+func MilitaryCooldownRate(military MilitaryRankBuild) *apd.Decimal {
+	dc := pycompat.NewDecimalContext()
+	total := pycompat.DecimalFromInt(0)
+	for _, a := range military.Attributes {
+		if a.AttrType == 14 && a.ValueType == 2 {
+			val, err := pycompat.ParseDecimal(a.Value)
+			if err == nil {
+				var sum apd.Decimal
+				_ = dc.Add(&sum, total, val)
+				total = &sum
+			}
+		}
+	}
+	return total
 }

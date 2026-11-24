@@ -1,8 +1,6 @@
 package tanks
 
 import (
-	"math"
-
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -35,15 +33,62 @@ type strangeReveal struct {
 }
 
 type strangeMark struct {
+	end        arena.Deadline
+	generation int
+}
+
+type strangeField struct {
 	end arena.Deadline
 }
 
 type strangeShadowBehavior struct {
 	arena.BaseBehavior
+	stats   map[string]string
+	hp      *apd.Decimal
+	maxHP   *apd.Decimal
+	ownerID int
+}
+
+func (s *strangeShadowBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if s.stats != nil {
+		self.Stats = s.stats
+	}
+	if s.maxHP != nil {
+		self.MaxHP = s.maxHP
+	}
+	if s.hp != nil {
+		self.HP = s.hp
+		if self.MaxHP != nil && self.HP.Cmp(self.MaxHP) > 0 {
+			self.HP = self.MaxHP
+		}
+	}
+	self.LastSpeed = 0
+	self.RespawnDelayMS = 0
+	for _, slot := range []int{0, 1, 2, 10} {
+		self.Cooldowns.Delete(slot)
+	}
+	pos := self.PositionAt(nowMS)
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		357201,
+		int16(pycompat.Round(pos.X)),
+		int16(pycompat.Round(pos.Y)),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(s.ownerID),
+	))
 }
 
 func (s *strangeShadowBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
 	return 0, true
+}
+
+func (s *strangeShadowBehavior) OnDeath(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, _ int64) {
+	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
 }
 
 // StrangeBehavior implements tank 10000083 (Doctor Strange).
@@ -64,6 +109,10 @@ func NewStrangeBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *StrangeBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *StrangeBehavior) IsReady() bool { return t.ready != nil }
+
 func (t *StrangeBehavior) skill(a *arena.Arena, self *arena.TankActor, slot int, nowMS int64) int {
 	if slot == 0 && self.HasBuff(357406, nowMS) {
 		return 357411
@@ -72,6 +121,20 @@ func (t *StrangeBehavior) skill(a *arena.Arena, self *arena.TankActor, slot int,
 		return 357211
 	}
 	return strangeSlots[slot]
+}
+
+// CooldownPacket returns the active cooldown packet for slot, overriding slot 0
+// with 357411 while 357406 is active and slot 1 with 357211 while shadow is active.
+func (t *StrangeBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	if _, ok := strangeSlots[slot]; !ok {
+		return nil
+	}
+	endMS := self.CooldownEnd(slot)
+	if slot == 1 && t.shadow != nil {
+		endMS = t.shadow.begin.AtMS + 1000
+	}
+	pkt := arena.EncodeCooldown(uint32(t.skill(nil, self, slot, nowMS)), uint8(slot), -1, uint64(endMS), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *StrangeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
@@ -119,7 +182,6 @@ func (t *StrangeBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 	if !self.Alive && t.shadow != nil {
 		if clone, ok := a.Actor(t.shadow.id); ok && clone.Alive {
 			clone.CommitHP(a, zeroDecimal(), self, false, nowMS)
-			a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(clone.ID))
 		}
 		t.shadow = nil
 	}
@@ -248,7 +310,7 @@ func (t *StrangeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 				t.emitCD(a, self, 0, true, nowMS)
 			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
-			mark := &strangeMark{}
+			mark := &strangeMark{generation: gen}
 			mark.end.Set(nowMS + 3000)
 			a.RegisterDeadline(&mark.end)
 			t.rMarks[key] = mark
@@ -266,7 +328,7 @@ func (t *StrangeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 		key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 		mark := t.rMarks[key]
-		enh := mark != nil && mark.end.AtMS > nowMS && tgt.HasBuff(357404, nowMS)
+		enh := mark != nil && mark.end.AtMS > nowMS && mark.generation == proj.SourceGeneration && tgt.HasBuff(357404, nowMS)
 		raw := proj.Raw
 		if enh {
 			raw = decMulStr(a.DecCtx, raw, "2")
@@ -287,9 +349,9 @@ func (t *StrangeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	return true
 }
 
-func (t *StrangeBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos geometry.Point, power *apd.Decimal, gen int, endMS int64, inside bool, atMS int64) {
+func (t *StrangeBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos geometry.Point, power *apd.Decimal, gen int, field *strangeField, inside bool, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
-		if dueMS >= endMS {
+		if dueMS >= field.end.AtMS {
 			ar.RemoveObject(id, false)
 			return
 		}
@@ -306,17 +368,23 @@ func (t *StrangeBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos 
 			applyBuffIDs(ar, cur, cur, dueMS, 357311)
 			for _, tgt := range areaEnemyTargets(ar, cur, cPos, 144, dueMS) {
 				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.67"), gen, power, dueMS)
+				if ar.Finished() {
+					return
+				}
 				applyBuffIDs(ar, cur, tgt, dueMS, 357322)
 			}
 			applyBuffIDs(ar, cur, cur, dueMS, 357323)
 		}
-		t.stepField(ar, ownerID, id, pos, power, gen, endMS, inNow, min64(dueMS+100, endMS))
+		t.stepField(ar, ownerID, id, pos, power, gen, field, inNow, min64(dueMS+100, field.end.AtMS))
 	})
 }
 
 func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
 	slot := req.Slot
-	if _, ok := strangeSlots[slot]; !ok || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) {
+	if _, ok := strangeSlots[slot]; !ok {
+		return false
+	}
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) {
 		return false
 	}
 	second := slot == 1 && t.shadow != nil
@@ -335,7 +403,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	if !second {
 		baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 20000, 10: 6000}[slot]
-		self.SetCooldown(slot, strangeSlots[slot], nowMS+skillCooldown(a, baseCD))
+		self.SetCooldown(slot, strangeSlots[slot], nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	if slot == 0 {
 		enh := self.HasBuff(357406, nowMS)
@@ -383,19 +451,32 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			}
 			for _, tgt := range areaEnemyTargets(ar, cur, pos, 144, dueMS) {
 				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.03"), gen, power, dueMS)
+				if ar.Finished() {
+					return
+				}
+			}
+			for _, tgt := range areaEnemyTargets(ar, cur, pos, 144, dueMS) {
 				applyBuffIDs(ar, cur, tgt, dueMS, 357303, 357304)
 			}
 			id2 := ar.AddObject(357305, cur.Camp, cur.ID, intPoint(pos))
 			if cur.Alive && cur.Generation == gen {
 				applyBuffIDs(ar, cur, cur, dueMS, 357306)
 			}
-			t.stepField(ar, ownerID, id2, pos, power, gen, dueMS+4000, false, dueMS)
+			field := &strangeField{}
+			field.end.Set(dueMS + 4000)
+			ar.RegisterDeadline(&field.end)
+			t.stepField(ar, ownerID, id2, pos, power, gen, field, false, dueMS)
 		})
 		t.emitCD(a, self, 2, false, nowMS)
 		t.revealPulse(a, self, nowMS)
 		return true
 	}
-	self.Position = self.PrepareDisplacement(a, nowMS, false, false)
+	stoppedPos := self.PrepareDisplacement(a, nowMS, false, false)
+	if self.Motion == nil {
+		self.Position = stoppedPos
+	} else {
+		self.Position = req.Start
+	}
 	self.Motion = nil
 	cast := &strangeCast{
 		slot:       1,
@@ -430,42 +511,45 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			cur.Motion = nil
 			emitMoveScene(ar, cur, bDest, 0, 5)
 			clone.CommitHP(ar, zeroDecimal(), cur, false, dueMS)
-			ar.QueueSceneUpdate().Removed = append(ar.QueueSceneUpdate().Removed, uint32(clone.ID))
 			removeBuffIDs(ar, cur, dueMS, 357205)
 			t.revealPulse(ar, cur, dueMS)
 			return
 		}
 		bDest := cur.BlinkDestination(ar, cStart, aimedPoint(cStart, cast.dest, 600, false), dueMS)
+		shadowStats := make(map[string]string, len(cur.Stats)+8)
+		for k, v := range cur.Stats {
+			shadowStats[k] = v
+		}
+		for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+			shadowStats[k] = cur.CombatStat(ar, k, dueMS).String()
+		}
+		shadowStats["iHp"] = cur.MaxHP.String()
 		clone, err := ar.SpawnSummon(cur, arena.SummonConfig{
 			TankID:     cur.TankID,
 			Level:      cur.TankLevel,
 			Camp:       cur.Camp,
 			Position:   intPoint(cStart),
-			DurationMS: 5000,
+			DurationMS: 0,
 			IsNPC:      true,
-			Behavior:   &strangeShadowBehavior{},
+			Behavior: &strangeShadowBehavior{
+				stats:   shadowStats,
+				hp:      cur.HP,
+				maxHP:   cur.MaxHP,
+				ownerID: cur.ID,
+			},
 		}, dueMS)
 		var sh *strangeShadowRef
 		if err == nil && clone != nil {
-			for _, s := range []int{0, 1, 2, 10} {
-				clone.Cooldowns.Delete(s)
-			}
-			clone.HP = cur.HP
-			if clone.HP.Cmp(clone.MaxHP) > 0 {
-				clone.HP = clone.MaxHP
-			}
-			clone.LastSpeed = 0
 			sh = &strangeShadowRef{id: clone.ID}
 			sh.begin.Set(cast.begin.AtMS)
 			sh.end.Set(cast.begin.AtMS + 5000)
-			a.RegisterDeadline(&sh.begin, &sh.end)
+			ar.RegisterDeadline(&sh.begin, &sh.end)
 			t.shadow = sh
 			applyBuffDur(ar, cur, clone, 357221, sh.end.AtMS-dueMS, dueMS)
 			cID := clone.ID
 			ar.Queue(sh.end.AtMS, func(a2 *arena.Arena, eMS int64) {
 				if cl, ok2 := a2.Actor(cID); ok2 && cl.Alive {
 					cl.CommitHP(a2, zeroDecimal(), cl, false, eMS)
-					a2.QueueSceneUpdate().Removed = append(a2.QueueSceneUpdate().Removed, uint32(cl.ID))
 				}
 			})
 		}
@@ -509,6 +593,9 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 						raw = decMulStr(a2.DecCtx, raw, "2")
 					}
 					t.skillHit(a2, c2, tgt, raw, cast.generation, cast.power, pMS)
+					if a2.Finished() {
+						return
+					}
 				}
 			})
 		}
@@ -520,5 +607,3 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	self.SyncSpeed(a, nowMS)
 	return true
 }
-
-var _ = math.Abs

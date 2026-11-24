@@ -53,8 +53,64 @@ func newQuanVuBehavior(cat *gamedata.Catalog) *QuanVuBehavior {
 	}
 }
 
-func (q *QuanVuBehavior) OnSpawn(a *arena.Arena, _ *arena.TankActor, _ int64) {
+func (q *QuanVuBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (q *QuanVuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	slots := map[int]int{0: 331100, 1: 331201, 2: 331301, 10: 331221}
+	skill, ok := slots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 1 && q.eSecondUntil.Active && q.eSecondUntil.AtMS > nowMS {
+		skill = 331211
+		end = 0
+	}
+	count := int8(-1)
+	var nextCharge int64
+	if slot == 10 {
+		count = int8(q.rCount)
+		if q.rNextCharge.Active {
+			nextCharge = q.rNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), count, uint64(max64(0, end)), uint64(max64(0, nextCharge)), uint32(self.ID))
+	return &pkt
+}
+
+func (q *QuanVuBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range map[int]int{0: 331100, 1: 331201, 2: 331301, 10: 331221} {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: q.rMax}
+	}
+	cs.Charges.Available = q.rCount
+	if q.rNextCharge.Active {
+		cs.NextCharge.Set(q.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (q *QuanVuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
 	a.RegisterDeadline(&q.eSecondUntil, &q.rNextCharge)
+	q.syncRCharge(self)
 }
 
 func (q *QuanVuBehavior) DamageBonus(a *arena.Arena, _ *arena.TankActor, target *arena.TankActor, _ arena.DamageOptions, _ int64) *apd.Decimal {
@@ -67,9 +123,10 @@ func (q *QuanVuBehavior) DamageBonus(a *arena.Arena, _ *arena.TankActor, target 
 	return pycompat.DecimalFromInt(1)
 }
 
-func (q *QuanVuBehavior) OnDeath(_ *arena.Arena, _ *arena.TankActor, _ *arena.TankActor, _ int64) {
+func (q *QuanVuBehavior) OnDeath(_ *arena.Arena, self *arena.TankActor, _ *arena.TankActor, _ int64) {
 	q.eSecondUntil.Clear()
 	q.dashID++
+	self.DashID = q.dashID
 }
 
 func (q *QuanVuBehavior) OnDashHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
@@ -77,7 +134,7 @@ func (q *QuanVuBehavior) OnDashHit(a *arena.Arena, self, target *arena.TankActor
 	self.Position = pos
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
-	tPos := target.PositionAt(nowMS)
+	tPos := intPoint(target.PositionAt(nowMS))
 	a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 		Owner: uint32(self.ID), Target: uint32(target.ID), SkillID: 331203,
 		SX: int16(pos.X), SY: int16(pos.Y), DX: int16(tPos.X), DY: int16(tPos.Y),
@@ -88,6 +145,9 @@ func (q *QuanVuBehavior) OnDashHit(a *arena.Arena, self, target *arena.TankActor
 }
 
 func (q *QuanVuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := map[int]int{0: 331100, 1: 331201, 2: 331301, 10: 331221}[slot]
 	end := self.CooldownEnd(slot)
 	if slot == 1 && q.eSecondUntil.Active {
@@ -113,13 +173,15 @@ func (q *QuanVuBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 	}
 	if q.rNextCharge.Active && nowMS >= q.rNextCharge.AtMS {
 		recharge := rowInt64(q.skills[331221], "iCoolTime", 8000)
+		cd := self.SkillCooldown(a, recharge, -1)
 		for q.rCount < q.rMax && nowMS >= q.rNextCharge.AtMS {
 			q.rCount++
-			q.rNextCharge.Set(q.rNextCharge.AtMS + skillCooldown(a, recharge))
+			q.rNextCharge.Set(q.rNextCharge.AtMS + cd)
 		}
 		if q.rCount >= q.rMax {
 			q.rNextCharge.Clear()
 		}
+		q.syncRCharge(self)
 		q.emitCD(a, self, 10, false)
 	}
 }
@@ -142,8 +204,9 @@ func (q *QuanVuBehavior) spaceHit(a *arena.Arena, self, victim *arena.TankActor,
 		self.SetCooldown(1, 331201, 0)
 		q.rCount = q.rMax
 		q.rNextCharge.Clear()
+		q.syncRCharge(self)
 		self.SetCooldown(10, 331221, 0)
-		self.SetCooldown(2, 331301, nowMS+skillCooldown(a, 1500))
+		self.SetCooldown(2, 331301, nowMS+self.SkillCooldown(a, 1500, 2))
 		q.emitCD(a, self, 1, true)
 		q.emitCD(a, self, 1, false)
 		q.emitCD(a, self, 10, false)
@@ -155,7 +218,7 @@ func (q *QuanVuBehavior) spaceHit(a *arena.Arena, self, victim *arena.TankActor,
 	if a.Finished() || !victim.Alive || victim.CCImmune(a, false, nowMS) {
 		return
 	}
-	cur := victim.PositionAt(nowMS)
+	cur := roundPoint(victim.PositionAt(nowMS))
 	origin := ptFromInt(victim.StopPosition(a, nowMS, false))
 	distance := geometry.Dist(start, origin)
 	if distance == 0 {
@@ -178,7 +241,12 @@ func (q *QuanVuBehavior) spaceHit(a *arena.Arena, self, victim *arena.TankActor,
 	dest = roundPoint(dest)
 	speed := float64(rowInt(eff, "fEffectVal", 720))
 	dur := victim.SetMotion(a, origin, dest, speed, 8, 3, nowMS)
+	endPt := intPoint(victim.Motion.Dest)
 	victim.ForcedUntil.Set(nowMS + dur)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner: uint32(victim.ID), X: int16(endPt.X), Y: int16(endPt.Y),
+		Speed: int16(pycompat.Round(speed)), Direction: 8, Kind: 3,
+	})
 }
 
 func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
@@ -187,7 +255,7 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	secondE := req.Slot == 1 && q.eSecondUntil.Active && q.eSecondUntil.AtMS > nowMS
 	if self.Blocked(a, "attack", nowMS) || (!secondE && self.CooldownEnd(req.Slot) > nowMS) {
-		return true
+		return false
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
@@ -196,19 +264,19 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if secondE || req.Slot == 2 {
 		v, ok := a.Actor(req.TargetID)
 		if !ok || v.Camp == self.Camp || !v.Alive || v.IsUntargetable(a, nowMS) {
-			return true
+			return false
 		}
 		tmpl := 331301
 		if secondE {
 			tmpl = 331211
 		}
-		dest = v.PositionAt(nowMS)
+		dest = roundPoint(v.PositionAt(nowMS))
 		if geometry.Dist(start, dest) > float64(rowInt(q.skills[tmpl], "iRange", 400)) {
-			return true
+			return false
 		}
 		victim = v
 	} else if (req.Slot == 0 || req.Slot == 1) && (!a.Map.Inside(dest) || dest == start) {
-		return true
+		return false
 	}
 
 	switch {
@@ -277,9 +345,14 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		dur := self.SetMotion(a, start, clippedDest, speed, 8, 3, nowMS)
 		endPt := self.Motion.Dest
 		self.ForcedUntil.Set(nowMS + dur)
-		self.SetCooldown(1, 331201, nowMS+skillCooldown(a, rowInt64(q.skills[331201], "iCoolTime", 8000)))
+		self.SetCooldown(1, 331201, nowMS+self.SkillCooldown(a, rowInt64(q.skills[331201], "iCoolTime", 8000), 1))
 		q.eSecondUntil.Set(nowMS + rowInt64(q.buffs[331205], "iPersistTime", 4000))
-		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
+		su := a.QueueSceneUpdate()
+		su.Moves = append(su.Moves, arena.MoveEvent{
+			Owner: uint32(self.ID), X: int16(endPt.X), Y: int16(endPt.Y),
+			Speed: int16(pycompat.Round(speed)), Direction: 8, Kind: 3,
+		})
+		su.Skills = append(su.Skills, arena.SkillEvent{
 			Owner: uint32(self.ID), SkillID: 331201,
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(endPt.X), DY: int16(endPt.Y),
 		})
@@ -293,13 +366,14 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 
 	case req.Slot == 10:
 		if q.rCount == 0 {
-			return true
+			return false
 		}
 		q.rCount--
-		self.SetCooldown(10, 331221, nowMS+skillCooldown(a, quanVuRUseIntervalMS))
+		self.SetCooldown(10, 331221, nowMS+self.SkillCooldown(a, quanVuRUseIntervalMS, 10))
 		if !q.rNextCharge.Active {
-			q.rNextCharge.Set(nowMS + skillCooldown(a, rowInt64(q.skills[331221], "iCoolTime", 8000)))
+			q.rNextCharge.Set(nowMS + self.SkillCooldown(a, rowInt64(q.skills[331221], "iCoolTime", 8000), -1))
 		}
+		q.syncRCharge(self)
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 			Owner: uint32(self.ID), Target: uint32(self.ID), SkillID: 331221,
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(start.X), DY: int16(start.Y),
@@ -310,7 +384,7 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		rawR := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331221], "fAddVal", "1"))
 		for _, v := range a.ActorsInOrder() {
 			if !v.Alive || v.Camp == self.Camp || !v.IsAreaTargetable(a, nowMS) ||
-				geometry.Dist(start, v.PositionAt(nowMS)) > rRange {
+				geometry.Dist(start, roundPoint(v.PositionAt(nowMS))) > rRange {
 				continue
 			}
 			out, _ := self.Damage(a, v, rawR, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
@@ -331,7 +405,7 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 
 	case req.Slot == 2:
-		self.SetCooldown(2, 331301, nowMS+skillCooldown(a, rowInt64(q.skills[331301], "iCoolTime", 25000)))
+		self.SetCooldown(2, 331301, nowMS+self.SkillCooldown(a, rowInt64(q.skills[331301], "iCoolTime", 25000), 2))
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 			Owner: uint32(self.ID), Target: uint32(victim.ID), SkillID: 331301,
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y),

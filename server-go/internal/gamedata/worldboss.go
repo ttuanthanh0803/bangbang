@@ -107,7 +107,7 @@ func mergeWorldBossRows(filename string, rows []Row, changes []worldBossChange) 
 			if len(matches) == 1 {
 				existing := result[matches[0]]
 				for field, val := range after {
-					if existing[field] != val {
+					if cur, ok := existing[field]; !ok || cur != val {
 						return nil, fmt.Errorf("conflicting world boss scene item in %s: %v", filename, change.Key)
 					}
 				}

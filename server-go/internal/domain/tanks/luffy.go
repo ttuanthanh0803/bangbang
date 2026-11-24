@@ -43,8 +43,35 @@ func NewLuffyBehavior() arena.TankBehavior {
 	return &LuffyBehavior{}
 }
 
-func (t *LuffyBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.passiveReadyAt)
+func (t *LuffyBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *LuffyBehavior) IsReady() bool {
+	return t.channel != nil
+}
+
+func (t *LuffyBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := luffySlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *LuffyBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range luffySlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 func (t *LuffyBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -52,7 +79,9 @@ func (t *LuffyBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) 
 }
 
 func (t *LuffyBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.passiveReadyAt)
 	self.Cooldowns.Delete(10)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 320102)
 }
 
@@ -116,7 +145,7 @@ func (t *LuffyBehavior) pushTarget(a *arena.Arena, self, target *arena.TankActor
 	if start != cur {
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(start.X), int16(start.Y)))
 	}
-	dur := target.SetMotion(a, start, finish, 480, 0, 1, nowMS)
+	dur := target.SetMotion(a, start, finish, 480, 8, 1, nowMS)
 	finalDest := finish
 	if target.Motion != nil {
 		finalDest = target.Motion.Dest
@@ -221,8 +250,10 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
-	t.emitCD(a, self, slot)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 320100,
@@ -237,7 +268,13 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		emitSkillScene(a, self, 320301, start, dest, 0)
 		pairs := make(map[[2]arena.ActorGenKey]bool)
 		vec := geometry.Point{X: dest.X - start.X, Y: dest.Y - start.Y}
-		for _, tgt := range stripEnemyTargets(a, self, start, dest, 360, 72, nowMS) {
+		for _, tgt := range a.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
+				continue
+			}
+			if !geometry.InStrip(tgt.PositionAt(nowMS), start, dest, 360, 72) {
+				continue
+			}
 			dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "1.24"), combatmath.SchoolPhysical, 320301, nowMS)
 			if a.Finished() {
 				return true
@@ -246,7 +283,11 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		return true
 	}
+	hadForced := self.Motion != nil && (self.Motion.Kind != 0 || (self.ForcedUntil.Active && self.ForcedUntil.AtMS > nowMS)) && self.Motion.End.AtMS > nowMS
 	body := self.PrepareDisplacement(a, nowMS, false, false)
+	if !hadForced || self.Motion != nil {
+		body = req.Start
+	}
 	self.Position = body
 	self.Motion = nil
 	ch := &luffyChannel{start: start, dest: dest, power: power, generation: self.Generation}

@@ -4,6 +4,8 @@ package geometry
 
 import (
 	"math"
+
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 const (
@@ -148,6 +150,170 @@ func CircleContact(start, end, centerStart, centerEnd Point, radius float64) (fl
 	return 0, false
 }
 
+// DistanceToSegment returns the shortest Euclidean distance from pt to line segment [start, end].
+// Mirrors Python bot_pro_hazards._segment_distance.
+func DistanceToSegment(start, end, pt Point) float64 {
+	dx := end.X - start.X
+	dy := end.Y - start.Y
+	lenSq := dx*dx + dy*dy
+	if lenSq == 0 {
+		return Dist(start, pt)
+	}
+	frac := ((pt.X-start.X)*dx + (pt.Y-start.Y)*dy) / lenSq
+	frac = math.Max(0.0, math.Min(1.0, frac))
+	proj := Point{
+		X: start.X + dx*frac,
+		Y: start.Y + dy*frac,
+	}
+	return Dist(proj, pt)
+}
+
+// StripHitCircleDistance computes the shortest Euclidean distance from pos to an oriented strip
+// extending from start toward dest of length maxLen and half-width halfWidth.
+// When distance is <= radius, a circle at pos with that radius intersects the strip (capsule hit test).
+// Matches Python gundam_actions and ironman_actions collision math.
+func StripHitCircleDistance(pos, start, dest Point, maxLen, halfWidth float64) float64 {
+	dx, dy := dest.X-start.X, dest.Y-start.Y
+	length := math.Hypot(dx, dy)
+	if length == 0 {
+		d := Dist(pos, start)
+		return math.Max(0.0, d-halfWidth)
+	}
+	ax, ay := pos.X-start.X, pos.Y-start.Y
+	along := (ax*dx + ay*dy) / length
+	side := (-ax*dy + ay*dx) / length
+	outX := math.Max(0.0, math.Max(-along, along-maxLen))
+	outY := math.Max(0.0, math.Abs(side)-halfWidth)
+	return math.Hypot(outX, outY)
+}
+
+// StripHitCircle performs a capsule hit test: returns true if a circle of given radius centered
+// at pos intersects an oriented strip from start toward dest of length maxLen and half-width halfWidth.
+func StripHitCircle(pos, start, dest Point, maxLen, halfWidth, radius float64) bool {
+	return StripHitCircleDistance(pos, start, dest, maxLen, halfWidth) <= radius
+}
+
+// InStrip returns true if point pos lies inside the oriented rectangle extending from start
+// toward dest with length and width (exact Python melee_common.in_strip parity).
+func InStrip(pos, start, dest Point, length, width float64) bool {
+	dx, dy := dest.X-start.X, dest.Y-start.Y
+	dist := math.Hypot(dx, dy)
+	if dist == 0 {
+		return false
+	}
+	x, y := pos.X-start.X, pos.Y-start.Y
+	along := (x*dx + y*dy) / dist
+	side := math.Abs(x*dy-y*dx) / dist
+	return along >= 0 && along <= length && side <= width/2.0
+}
+
+// InCone returns true if point pos is within a circular cone of given radius and angle (in degrees),
+// centered at start and pointing toward dest (exact Python melee_common.in_cone parity).
+func InCone(pos, start, dest Point, radius, degrees float64) bool {
+	if Dist(start, pos) > radius {
+		return false
+	}
+	angle := math.Atan2(pos.Y-start.Y, pos.X-start.X) - math.Atan2(dest.Y-start.Y, dest.X-start.X)
+	diff := math.Atan2(math.Sin(angle), math.Cos(angle))
+	return math.Abs(diff) <= (degrees/2.0)*(math.Pi/180.0)
+}
+
+// AimedPoint returns the continuous point along ray start -> dest at distance.
+// If fixed is false, the distance is clamped to at most Dist(start, dest).
+// Matches Python melee_common.aimed.
+func AimedPoint(start, dest Point, distance float64, fixed bool) Point {
+	length := Dist(start, dest)
+	if length == 0 {
+		return start
+	}
+	frac := distance / length
+	if !fixed && frac > 1.0 {
+		frac = 1.0
+	}
+	return PointAt(start, dest, frac)
+}
+
+// Aimed returns discrete integer coordinates along ray start -> dest at distance,
+// with half-to-even bankers rounding matching Python melee_common.aimed.
+func Aimed(start, dest Point, distance float64, fixed bool) IntPoint {
+	pt := AimedPoint(start, dest, distance, fixed)
+	return IntPoint{
+		X: int(pycompat.Round(pt.X)),
+		Y: int(pycompat.Round(pt.Y)),
+	}
+}
+
+// Angle returns the angle in radians of ray from -> to using math.Atan2(dy, dx).
+func Angle(from, to Point) float64 {
+	return math.Atan2(to.Y-from.Y, to.X-from.X)
+}
+
+// NormalizeAngle wraps an angle in radians into the interval [-pi, pi].
+func NormalizeAngle(rad float64) float64 {
+	return math.Atan2(math.Sin(rad), math.Cos(rad))
+}
+
+// AngleDiff computes the minimal angular difference a - b wrapped into [-pi, pi].
+func AngleDiff(a, b float64) float64 {
+	return math.Atan2(math.Sin(a-b), math.Cos(a-b))
+}
+
+// DegToRad converts degrees to radians.
+func DegToRad(deg float64) float64 {
+	return deg * (math.Pi / 180.0)
+}
+
+// RadToDeg converts radians to degrees.
+func RadToDeg(rad float64) float64 {
+	return rad * (180.0 / math.Pi)
+}
+
+// RotatePoint rotates pt around origin by rad radians counter-clockwise.
+func RotatePoint(pt, origin Point, rad float64) Point {
+	cosA := math.Cos(rad)
+	sinA := math.Sin(rad)
+	dx := pt.X - origin.X
+	dy := pt.Y - origin.Y
+	return Point{
+		X: origin.X + dx*cosA - dy*sinA,
+		Y: origin.Y + dx*sinA + dy*cosA,
+	}
+}
+
+// PointsWithinTolerance reports whether two points are within the given pixel tolerance per axis (e.g. ±1px).
+func PointsWithinTolerance(a, b Point, tol float64) bool {
+	return math.Abs(a.X-b.X) <= tol && math.Abs(a.Y-b.Y) <= tol
+}
+
+// VectorAdd returns a + b.
+func VectorAdd(a, b Point) Point {
+	return Point{X: a.X + b.X, Y: a.Y + b.Y}
+}
+
+// VectorSub returns a - b.
+func VectorSub(a, b Point) Point {
+	return Point{X: a.X - b.X, Y: a.Y - b.Y}
+}
+
+// VectorScale returns p scaled by s.
+func VectorScale(p Point, s float64) Point {
+	return Point{X: p.X * s, Y: p.Y * s}
+}
+
+// VectorLen returns Euclidean length of vector p.
+func VectorLen(p Point) float64 {
+	return math.Hypot(p.X, p.Y)
+}
+
+// VectorNormalize returns the unit vector of p, or (0,0) if length is 0.
+func VectorNormalize(p Point) Point {
+	l := math.Hypot(p.X, p.Y)
+	if l == 0 {
+		return Point{}
+	}
+	return Point{X: p.X / l, Y: p.Y / l}
+}
+
 // RectIndex provides immutable 192px broad-phase slab contact acceleration matching geometry.cpp.
 type RectIndex struct {
 	rects  []Rect
@@ -274,13 +440,36 @@ func (idx *RectIndex) ContactExcluding(start, end Point, padding float64, exclud
 		excl[r] = struct{}{}
 	}
 	dx, dy := end.X-start.X, end.Y-start.Y
-
-	left := binCoord(min(start.X, end.X) - padding)
-	top := binCoord(min(start.Y, end.Y) - padding)
-	right := binCoord(max(start.X, end.X) + padding)
-	bottom := binCoord(max(start.Y, end.Y) + padding)
-
 	if idx.linear {
+		first := -1.0
+		for _, r := range idx.rects {
+			if _, skip := excl[r]; skip {
+				continue
+			}
+			c := rectangleContact(start.X, start.Y, dx, dy, r, padding)
+			if c >= 0.0 && (first < 0.0 || c < first) {
+				first = c
+				if first == 0.0 {
+					return 0.0, true
+				}
+			}
+		}
+		if first < 0.0 {
+			return 0, false
+		}
+		return first, true
+	}
+
+	left := max(idx.minX, binCoord(min(start.X, end.X)-padding))
+	top := max(idx.minY, binCoord(min(start.Y, end.Y)-padding))
+	right := min(idx.maxX, binCoord(max(start.X, end.X)+padding))
+	bottom := min(idx.maxY, binCoord(max(start.Y, end.Y)+padding))
+	if left > right || top > bottom {
+		return 0, false
+	}
+
+	cells := uint64(int64(right)-int64(left)+1) * uint64(int64(bottom)-int64(top)+1)
+	if cells > uint64(len(idx.bins))*4+64 {
 		first := -1.0
 		for _, r := range idx.rects {
 			if _, skip := excl[r]; skip {

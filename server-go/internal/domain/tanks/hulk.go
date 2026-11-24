@@ -32,11 +32,43 @@ func NewHulkBehavior() arena.TankBehavior {
 	return &HulkBehavior{}
 }
 
+func (t *HulkBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *HulkBehavior) IsReady() bool {
+	return t.ready != nil || t.jump != nil
+}
+
+func (t *HulkBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := hulkSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *HulkBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range hulkSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *HulkBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, hulkSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
 func (t *HulkBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 308101, 308102)
 	t.stepRegen(a, self.ID, self.Generation, nowMS+3000)
 }
@@ -125,7 +157,7 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 10000, 2: 25000, 10: 6000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 308100,
@@ -134,10 +166,14 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0)
+		}
 		return true
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	ownerID := self.ID
 	if slot == 1 {
 		d := geometry.Dist(start, dest)
@@ -183,9 +219,11 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				a2.Queue(landMS+416, func(a3 *arena.Arena, expMS int64) {
 					a3.RemoveObject(expID, false)
 				})
-				for _, tgt := range areaEnemyTargets(a2, c2, pos, 168, landMS) {
-					dealSchoolDamage(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "1.55"), combatmath.SchoolPhysical, 308501, landMS)
-					applyBuffIDs(a2, c2, tgt, landMS, 308512)
+				for _, tgt := range a2.ActorsInOrder() {
+					if tgt.Alive && tgt.Camp != c2.Camp && geometry.Dist(pos, tgt.PositionAt(landMS)) <= 168 {
+						dealSchoolDamage(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "1.55"), combatmath.SchoolPhysical, 308501, landMS)
+						applyBuffIDs(a2, c2, tgt, landMS, 308512)
+					}
 				}
 				removeBuffIDs(a2, c2, landMS, 308502)
 				c2.SyncSpeed(a2, landMS)
@@ -209,9 +247,11 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		}
 		applyBuffIDs(a, self, self, nowMS, 308601, 308602, 308603, 308604)
 	} else {
-		for _, tgt := range areaEnemyTargets(a, self, start, 192, nowMS) {
-			dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "1.63"), combatmath.SchoolPhysical, 308401, nowMS)
-			applyBuffIDs(a, self, tgt, nowMS, 308402, 308403)
+		for _, tgt := range a.ActorsInOrder() {
+			if tgt.Alive && tgt.Camp != self.Camp && geometry.Dist(start, tgt.PositionAt(nowMS)) <= 192 {
+				dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "1.63"), combatmath.SchoolPhysical, 308401, nowMS)
+				applyBuffIDs(a, self, tgt, nowMS, 308402, 308403)
+			}
 		}
 	}
 	return true

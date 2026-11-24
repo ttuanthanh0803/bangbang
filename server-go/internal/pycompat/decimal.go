@@ -62,6 +62,14 @@ func DecimalFromInt(v int64) *apd.Decimal {
 	return apd.New(v, 0)
 }
 
+// CloneDecimal returns an independent heap copy of an apd.Decimal.
+func CloneDecimal(d *apd.Decimal) *apd.Decimal {
+	if d == nil {
+		return nil
+	}
+	return new(apd.Decimal).Set(d)
+}
+
 // Add sets dst = a + b using prec=60 ROUND_HALF_UP.
 func (c *DecimalContext) Add(dst, a, b *apd.Decimal) error {
 	_, err := c.ctx.Add(dst, a, b)

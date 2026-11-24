@@ -6,10 +6,12 @@ package modes
 import (
 	"encoding/binary"
 	"math"
+	"math/big"
 	"sort"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 // intDist computes Euclidean distance between two integer map coordinates.
@@ -98,6 +100,9 @@ type DeathState struct {
 	RoundResetAt   arena.Deadline
 	AirDropDueAt   arena.Deadline
 	VentDueAt      arena.Deadline
+
+	lastBeginMS     int64 `arena:"non_deadline"`
+	ventsRegistered bool
 }
 
 // InstallDeath initializes a DeathState for mapID at nowMS.
@@ -115,6 +120,7 @@ func InstallDeath(mapID int, introUntilMS int64) *DeathState {
 	}
 	st.IntroUntil.Set(introUntilMS)
 	st.Begin.Set(introUntilMS)
+	st.lastBeginMS = introUntilMS
 	st.End.Set(introUntilMS + DeathDurationMS)
 	st.CollapseAt.Set(collapseAt)
 	st.CollapseTickAt.Set(collapseTick)
@@ -140,9 +146,34 @@ func (d *DeathState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 		&d.AirDropDueAt,
 		&d.VentDueAt,
 	)
+	d.lastBeginMS = d.Begin.AtMS
+	if len(d.Vents) > 0 {
+		d.ventsRegistered = true
+	}
 	for i := range d.Vents {
 		reg.Register(&d.Vents[i].BurstAt, &d.Vents[i].EndAt, &d.Vents[i].TickAt)
 	}
+}
+
+// SyncShiftedVents propagates any ShiftAll delta applied to d.Begin onto dynamically spawned Vents.
+func (d *DeathState) SyncShiftedVents() {
+	if d == nil || !d.Begin.Active {
+		return
+	}
+	if d.ventsRegistered {
+		d.lastBeginMS = d.Begin.AtMS
+		return
+	}
+	delta := d.Begin.AtMS - d.lastBeginMS
+	if delta == 0 {
+		return
+	}
+	for i := range d.Vents {
+		d.Vents[i].BurstAt.Shift(delta)
+		d.Vents[i].EndAt.Shift(delta)
+		d.Vents[i].TickAt.Shift(delta)
+	}
+	d.lastBeginMS = d.Begin.AtMS
 }
 
 // CheckDeathRound evaluates whether the current Death round has ended and updates scores/phase.
@@ -152,26 +183,27 @@ func CheckDeathRound(d *DeathState, actors []MapModeActor, nowMS int64) (bool, b
 		return false, false
 	}
 	var aliveCount [3]int
-	var hpRatioSum [3]float64
+	hpRatioSum := [3]*big.Rat{nil, new(big.Rat), new(big.Rat)}
 	for _, a := range actors {
-		if !a.Alive || (a.Camp != 1 && a.Camp != 2) || a.MaxHP <= 0 {
+		if !a.Alive || a.IsNPC || (a.Camp != 1 && a.Camp != 2) || a.MaxHP <= 0 {
 			continue
 		}
 		aliveCount[a.Camp]++
-		hpRatioSum[a.Camp] += float64(a.HP) / float64(a.MaxHP)
+		hpRatioSum[a.Camp].Add(hpRatioSum[a.Camp], big.NewRat(a.HP, a.MaxHP))
 	}
 	if aliveCount[1] > 0 && aliveCount[2] > 0 && !d.End.Due(nowMS) {
 		return false, false
 	}
 	winner := 0
+	ratioCmp := hpRatioSum[1].Cmp(hpRatioSum[2])
 	switch {
 	case aliveCount[1] > aliveCount[2]:
 		winner = 1
 	case aliveCount[2] > aliveCount[1]:
 		winner = 2
-	case hpRatioSum[1] > hpRatioSum[2]:
+	case ratioCmp > 0:
 		winner = 1
-	case hpRatioSum[2] > hpRatioSum[1]:
+	case ratioCmp < 0:
 		winner = 2
 	}
 	d.RoundPhase = "result"
@@ -206,6 +238,8 @@ func TransitionDeathRound(d *DeathState, nowMS int64) (resetRound bool, matchFin
 	d.Vents = nil
 	d.RadiationSteps = make(map[int]int)
 	d.Begin.Set(nowMS)
+	d.lastBeginMS = nowMS
+	d.ventsRegistered = false
 	d.IntroUntil.Set(nowMS)
 	d.End.Set(nowMS + DeathDurationMS)
 	d.CollapseAt.Set(nowMS + DeathCollapseDelayMS)
@@ -219,8 +253,21 @@ func TransitionDeathRound(d *DeathState, nowMS int64) (resetRound bool, matchFin
 	return true, false
 }
 
+// SpawnVent adds a new fire vent hazard on Map 40.
+func (d *DeathState) SpawnVent(id int, pos geometry.IntPoint, nowMS int64) {
+	d.SyncShiftedVents()
+	var v DeathVent
+	v.ID = id
+	v.Pos = pos
+	v.BurstAt.Set(nowMS + DeathCityVentBurstMS)
+	v.EndAt.Set(nowMS + DeathCityVentEndMS)
+	v.TickAt.Set(nowMS + DeathCityVentBurstMS + 500)
+	d.Vents = append(d.Vents, v)
+}
+
 // TickDeathHazards advances collapse circle / Map 40 fire vents & radiation and returns damage events.
 func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []DeathDamageEvent {
+	d.SyncShiftedVents()
 	if d.Finished || d.RoundPhase != "playing" || nowMS < d.IntroUntil.AtMS {
 		return nil
 	}
@@ -240,7 +287,7 @@ func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []Death
 			if !v.Active {
 				v.Active = true
 				for _, a := range actors {
-					if a.Alive && !a.InStasis && intDist(a.Position, v.Pos) <= DeathCityVentRadius {
+					if a.Alive && !a.IsNPC && !a.InStasis && !a.Untargetable && intDist(a.Position, v.Pos) <= DeathCityVentRadius {
 						events = append(events, DeathDamageEvent{ActorID: a.ID, Damage: 50, Source: "vent_burst"})
 					}
 				}
@@ -248,10 +295,13 @@ func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []Death
 			if v.TickAt.Due(nowMS) {
 				v.TickAt.Set(v.TickAt.AtMS + 500)
 				for _, a := range actors {
-					if a.Alive && !a.InStasis && intDist(a.Position, v.Pos) <= DeathCityVentRadius {
+					if a.Alive && !a.IsNPC && !a.InStasis && !a.Untargetable && intDist(a.Position, v.Pos) <= DeathCityVentRadius {
 						events = append(events, DeathDamageEvent{ActorID: a.ID, Damage: 25, Source: "vent_tick"})
 					}
 				}
+			}
+			if nowMS == v.EndAt.AtMS {
+				d.Vents = append(d.Vents[:i], d.Vents[i+1:]...)
 			}
 		}
 	}
@@ -277,7 +327,7 @@ func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []Death
 		return events
 	}
 	for _, a := range actors {
-		if !a.Alive || a.InStasis || a.MaxHP <= 0 {
+		if !a.Alive || a.IsNPC || a.MaxHP <= 0 {
 			continue
 		}
 		safe := intDist(a.Position, c) <= DeathRadius
@@ -285,6 +335,9 @@ func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []Death
 			if d.MapID == 40 {
 				d.RadiationSteps[a.ID] = 0
 			}
+			continue
+		}
+		if a.InStasis {
 			continue
 		}
 		if d.MapID == 40 {
@@ -316,7 +369,7 @@ func TickDeathHazards(d *DeathState, actors []MapModeActor, nowMS int64) []Death
 func DeathAlivePacket(actors []MapModeActor) (uint16, []byte) {
 	var c1, c2 uint32
 	for _, a := range actors {
-		if !a.Alive {
+		if !a.Alive || a.IsNPC {
 			continue
 		}
 		switch a.Camp {
@@ -432,8 +485,8 @@ func (c *BombCartState) PositionAt(nowMS int64) geometry.IntPoint {
 	}
 	frac := float64(nowMS-c.MotionStartAt.AtMS) / float64(c.MotionEndAt.AtMS-c.MotionStartAt.AtMS)
 	return geometry.IntPoint{
-		X: int(math.Round(float64(c.MotionStart.X) + float64(c.MotionDest.X-c.MotionStart.X)*frac)),
-		Y: int(math.Round(float64(c.MotionStart.Y) + float64(c.MotionDest.Y-c.MotionStart.Y)*frac)),
+		X: int(pycompat.Round(float64(c.MotionStart.X) + float64(c.MotionDest.X-c.MotionStart.X)*frac)),
+		Y: int(pycompat.Round(float64(c.MotionStart.Y) + float64(c.MotionDest.Y-c.MotionStart.Y)*frac)),
 	}
 }
 
@@ -461,7 +514,7 @@ func (c *BombCartState) Progress(nowMS int64) float64 {
 	if p > 1.0 {
 		p = 1.0
 	}
-	return math.Round(p*1e8) / 1e8
+	return float64(pycompat.Round(p*1e8)) / 1e8
 }
 
 // InstallEscort initializes an EscortState from carts.
@@ -489,6 +542,24 @@ func (e *EscortState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	}
 }
 
+// DestroyCart marks a bomb cart destroyed and schedules its 10-second respawn.
+func (e *EscortState) DestroyCart(cartID int, nowMS int64) {
+	cart, ok := e.Carts[cartID]
+	if !ok {
+		return
+	}
+	cart.Alive = false
+	cart.HP = 0
+	cart.Moving = false
+	cart.CartSpeed = 0
+	cart.Position = cart.Spawn
+	cart.RouteIndex = 1
+	cart.Herders = nil
+	cart.MotionStartAt.Clear()
+	cart.MotionEndAt.Clear()
+	cart.RespawnAt.Set(nowMS + 10000)
+}
+
 // TickEscort advances all carts and checks for destination victory.
 func TickEscort(e *EscortState, actors []MapModeActor, nowMS int64) bool {
 	if e.Finished {
@@ -497,6 +568,15 @@ func TickEscort(e *EscortState, actors []MapModeActor, nowMS int64) bool {
 	for _, id := range e.CartOrder {
 		cart := e.Carts[id]
 		if !cart.Alive {
+			if cart.RespawnAt.Due(nowMS) {
+				cart.Alive = true
+				cart.HP = cart.MaxHP
+				cart.Position = cart.Spawn
+				cart.RouteIndex = 1
+				cart.Moving = false
+				cart.CartSpeed = 0
+				cart.RespawnAt.Clear()
+			}
 			continue
 		}
 		if cart.Moving && cart.MotionEndAt.Due(nowMS) {
@@ -546,7 +626,7 @@ func TickEscort(e *EscortState, actors []MapModeActor, nowMS int64) bool {
 		if speed > 0 && !cart.Moving {
 			start := pos
 			dest := cart.Route[cart.RouteIndex]
-			durMS := int64(math.Round(intDist(start, dest) * 1000.0 / float64(speed)))
+			durMS := pycompat.Round(intDist(start, dest) * 1000.0 / float64(speed))
 			if durMS < 1 {
 				durMS = 1
 			}
@@ -619,7 +699,7 @@ func InstallOccupy(flags []*FlagState, introUntilMS int64) *OccupyState {
 		Flags: make([]*FlagState, len(flags)),
 	}
 	copy(st.Flags, flags)
-	sort.Slice(st.Flags, func(i, j int) bool {
+	sort.SliceStable(st.Flags, func(i, j int) bool {
 		return st.Flags[i].Index < st.Flags[j].Index
 	})
 	st.IntroUntil.Set(introUntilMS)
@@ -729,7 +809,7 @@ func TickOccupy(o *OccupyState, actors []MapModeActor, nowMS int64) ([]OccupySco
 				gain = rem
 			}
 			o.Scores[f.Camp] += gain
-			f.ScoreDueAt.Set(f.ScoreDueAt.AtMS + OccupyScoreIntervalMS)
+			f.ScoreDueAt.Set(nowMS + OccupyScoreIntervalMS)
 			scoreEvents = append(scoreEvents, OccupyScoreEvent{
 				FlagIndex: f.Index,
 				Camp:      f.Camp,
@@ -740,13 +820,42 @@ func TickOccupy(o *OccupyState, actors []MapModeActor, nowMS int64) ([]OccupySco
 
 	if o.Scores[1] >= OccupyWinScore || o.Scores[2] >= OccupyWinScore {
 		o.Finished = true
-		if o.Scores[1] >= OccupyWinScore {
+		switch {
+		case o.Scores[1] > o.Scores[2]:
 			o.Winner = 1
-		} else {
+		case o.Scores[2] > o.Scores[1]:
 			o.Winner = 2
+		default:
+			o.Winner = 0
 		}
 	}
 	return scoreEvents, o.Finished
+}
+
+// OccupySnapshotPacket encodes S1565 packet for all flags.
+func OccupySnapshotPacket(o *OccupyState, nowMS int64) (uint16, []byte) {
+	buf := make([]byte, 2+len(o.Flags)*20)
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(o.Flags)))
+	off := 2
+	for _, f := range o.Flags {
+		w := FlagWire(f, nowMS)
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(w.Index))
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], uint32(w.Camp))
+		binary.LittleEndian.PutUint32(buf[off+8:off+12], uint32(w.Locked))
+		binary.LittleEndian.PutUint32(buf[off+12:off+16], uint32(w.Progress))
+		binary.LittleEndian.PutUint32(buf[off+16:off+20], w.ScoreTime)
+		off += 20
+	}
+	return 1565, buf
+}
+
+// OccupyScorePacket encodes S1732 score tick packet.
+func OccupyScorePacket(flagIndex, camp, gain int) (uint16, []byte) {
+	buf := make([]byte, 12)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(flagIndex))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(camp))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(gain))
+	return 1732, buf
 }
 
 // =============================================================================
@@ -1023,7 +1132,7 @@ func TickQuicksand(q *QuicksandState, actors []MapModeActor, nowMS int64) []Torn
 		if !t.Moving && len(t.Route) > 1 {
 			start := t.Position
 			dest := t.Route[t.RouteIndex]
-			dur := int64(math.Round(intDist(start, dest) * 10.0))
+			dur := pycompat.Round(intDist(start, dest) * 10.0)
 			if dur < 1 {
 				dur = 1
 			}
@@ -1039,8 +1148,8 @@ func TickQuicksand(q *QuicksandState, actors []MapModeActor, nowMS int64) []Torn
 			if t.Moving && t.MotionEndAt.AtMS > t.MotionStartAt.AtMS {
 				frac := float64(nowMS-t.MotionStartAt.AtMS) / float64(t.MotionEndAt.AtMS-t.MotionStartAt.AtMS)
 				pos = geometry.IntPoint{
-					X: int(math.Round(float64(t.MotionStart.X) + float64(t.MotionDest.X-t.MotionStart.X)*frac)),
-					Y: int(math.Round(float64(t.MotionStart.Y) + float64(t.MotionDest.Y-t.MotionStart.Y)*frac)),
+					X: int(pycompat.Round(float64(t.MotionStart.X) + float64(t.MotionDest.X-t.MotionStart.X)*frac)),
+					Y: int(pycompat.Round(float64(t.MotionStart.Y) + float64(t.MotionDest.Y-t.MotionStart.Y)*frac)),
 				}
 			}
 			for _, a := range actors {
@@ -1094,6 +1203,133 @@ func (l *LightningState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	}
 }
 
+// LightningEnergyEvent records energy tower activation on friendly tanks.
+type LightningEnergyEvent struct {
+	TowerID int
+	Targets []int
+}
+
+// LightningDamageEvent records electric tower chain lightning damage.
+type LightningDamageEvent struct {
+	TowerID int
+	ActorID int
+	Damage  int64
+	Chain   int
+}
+
+// TickLightning advances energy towers and electric defenses on Map 21.
+func TickLightning(l *LightningState, actors []MapModeActor, nowMS int64) ([]LightningEnergyEvent, []LightningDamageEvent) {
+	if l == nil {
+		return nil, nil
+	}
+	var energyEvents []LightningEnergyEvent
+	var dmgEvents []LightningDamageEvent
+
+	for _, et := range l.EnergyTowers {
+		if !et.Alive || !et.NextTickAt.Due(nowMS) || !et.EnergyReadyAt.Due(nowMS) {
+			continue
+		}
+		et.NextTickAt.Set(nowMS + 200)
+		var targets []int
+		for _, a := range actors {
+			if !a.Alive || a.IsNPC || a.Camp != et.Camp || a.Untargetable || a.InStasis {
+				continue
+			}
+			if intDist(et.Position, a.Position) <= 300.0 {
+				targets = append(targets, a.ID)
+			}
+		}
+		if len(targets) > 0 {
+			sort.Ints(targets)
+			et.EnergyReadyAt.Set(nowMS + 30000)
+			energyEvents = append(energyEvents, LightningEnergyEvent{
+				TowerID: et.ID,
+				Targets: targets,
+			})
+		}
+	}
+
+	for _, el := range l.ElectricTowers {
+		if !el.NextTickAt.Due(nowMS) || !el.ElectricReadyAt.Due(nowMS) {
+			continue
+		}
+		el.NextTickAt.Set(nowMS + 200)
+
+		type candidate struct {
+			dist  float64
+			actor MapModeActor
+		}
+		var cands []candidate
+		for _, a := range actors {
+			if !a.Alive || a.IsNPC || a.Camp == el.Camp || a.Untargetable || a.InStasis {
+				continue
+			}
+			if a.Stealthed && !a.AntiStealth {
+				continue
+			}
+			d := intDist(el.Position, a.Position)
+			if d <= 450.0 {
+				cands = append(cands, candidate{dist: d, actor: a})
+			}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+		sort.SliceStable(cands, func(i, j int) bool {
+			if cands[i].dist != cands[j].dist {
+				return cands[i].dist < cands[j].dist
+			}
+			return cands[i].actor.ID < cands[j].actor.ID
+		})
+
+		el.ElectricReadyAt.Set(nowMS + 5000)
+		visited := make(map[int]bool)
+		curr := cands[0].actor
+		visited[curr.ID] = true
+		dmgEvents = append(dmgEvents, LightningDamageEvent{
+			TowerID: el.ID,
+			ActorID: curr.ID,
+			Damage:  150,
+			Chain:   1,
+		})
+
+		for chain := 2; chain <= 5; chain++ {
+			var nextCands []candidate
+			for _, a := range actors {
+				if visited[a.ID] || !a.Alive || a.IsNPC || a.Camp == el.Camp || a.Untargetable || a.InStasis {
+					continue
+				}
+				if a.Stealthed && !a.AntiStealth {
+					continue
+				}
+				d := intDist(curr.Position, a.Position)
+				if d <= 360.0 {
+					nextCands = append(nextCands, candidate{dist: d, actor: a})
+				}
+			}
+			if len(nextCands) == 0 {
+				break
+			}
+			sort.SliceStable(nextCands, func(i, j int) bool {
+				if nextCands[i].dist != nextCands[j].dist {
+					return nextCands[i].dist < nextCands[j].dist
+				}
+				return nextCands[i].actor.ID < nextCands[j].actor.ID
+			})
+			curr = nextCands[0].actor
+			visited[curr.ID] = true
+			dmgEvents = append(dmgEvents, LightningDamageEvent{
+				TowerID: el.ID,
+				ActorID: curr.ID,
+				Damage:  150,
+				Chain:   chain,
+			})
+		}
+	}
+
+	return energyEvents, dmgEvents
+}
+
 // MascotState tracks a Map 17 KFC Mascot healer.
 type MascotState struct {
 	ID             int
@@ -1109,6 +1345,17 @@ type FastfoodState struct {
 	Mascots []*MascotState
 }
 
+// InstallFastfood initializes a FastfoodState.
+func InstallFastfood(mascots []*MascotState, introUntilMS int64) *FastfoodState {
+	for _, m := range mascots {
+		if m.HealIntervalMS <= 0 {
+			m.HealIntervalMS = 10000
+		}
+		m.NextHealAt.Set(introUntilMS + m.HealIntervalMS)
+	}
+	return &FastfoodState{Mascots: mascots}
+}
+
 // RegisterDeadlines registers FastfoodState deadlines.
 func (f *FastfoodState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	if f == nil || reg == nil {
@@ -1117,6 +1364,52 @@ func (f *FastfoodState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	for _, m := range f.Mascots {
 		reg.Register(&m.NextHealAt)
 	}
+}
+
+// MascotHealEvent records healing applied by a Map 17 KFC Mascot.
+type MascotHealEvent struct {
+	MascotID int
+	TargetID int
+	HealedHP int64
+}
+
+// TickFastfood advances KFC mascots and delivers periodic 10s heals to nearby damaged allies.
+func TickFastfood(f *FastfoodState, actors []MapModeActor, nowMS int64) []MascotHealEvent {
+	if f == nil {
+		return nil
+	}
+	var events []MascotHealEvent
+	for _, m := range f.Mascots {
+		if !m.Alive || !m.NextHealAt.Due(nowMS) {
+			continue
+		}
+		interval := m.HealIntervalMS
+		if interval <= 0 {
+			interval = 10000
+		}
+		m.NextHealAt.Set(nowMS + interval)
+
+		for _, a := range actors {
+			if !a.Alive || a.IsNPC || a.Camp != m.Camp || a.Untargetable || a.InStasis || a.HP >= a.MaxHP {
+				continue
+			}
+			if intDist(m.Position, a.Position) > 216.0 {
+				continue
+			}
+			heal := 300 + (a.MaxHP*5)/100
+			if a.HP+heal > a.MaxHP {
+				heal = a.MaxHP - a.HP
+			}
+			if heal > 0 {
+				events = append(events, MascotHealEvent{
+					MascotID: m.ID,
+					TargetID: a.ID,
+					HealedHP: heal,
+				})
+			}
+		}
+	}
+	return events
 }
 
 // CowObjective tracks a Map 20/36 escort cow/mine-cart.
@@ -1155,6 +1448,117 @@ func (c *CowState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	}
 }
 
+// CowScoreEvent records a cow reaching the barn.
+type CowScoreEvent struct {
+	CowID    int
+	BarnCamp int
+	Score    int
+}
+
+// TickCow advances cows and mine carts on Map 20/36.
+// Returns score events, matchFinished, and winner camp if finished.
+func TickCow(c *CowState, actors []MapModeActor, nowMS int64) ([]CowScoreEvent, bool, int) {
+	if c == nil {
+		return nil, false, 0
+	}
+	var scoreEvents []CowScoreEvent
+
+	for _, cow := range c.Cows {
+		if len(cow.Route) == 0 {
+			continue // Barns are stationary scenery
+		}
+		if !cow.Alive {
+			if cow.RespawnAt.Due(nowMS) {
+				cow.Alive = true
+				cow.Position = cow.Spawn
+				cow.RouteIndex = 1
+				cow.Moving = false
+				cow.CowSpeed = 0
+				cow.RespawnAt.Clear()
+			}
+			continue
+		}
+		if cow.Moving && cow.MotionEndAt.Due(nowMS) {
+			cow.Position = cow.MotionDest
+			cow.Moving = false
+			cow.MotionStartAt.Clear()
+			cow.MotionEndAt.Clear()
+			cow.RouteIndex++
+			if cow.RouteIndex >= len(cow.Route) {
+				cow.Alive = false
+				cow.CowSpeed = 0
+				cow.Herders = nil
+				cow.RespawnAt.Set(nowMS + 3000)
+				camp := cow.BarnCamp
+				if camp == 1 || camp == 2 {
+					c.Scores[camp]++
+					scoreEvents = append(scoreEvents, CowScoreEvent{
+						CowID:    cow.ID,
+						BarnCamp: camp,
+						Score:    c.Scores[camp],
+					})
+					if c.Scores[camp] >= 25 {
+						return scoreEvents, true, camp
+					}
+				}
+				continue
+			}
+		}
+
+		pos := cow.Position
+		if cow.Moving && cow.MotionEndAt.AtMS > cow.MotionStartAt.AtMS && nowMS > cow.MotionStartAt.AtMS {
+			frac := float64(nowMS-cow.MotionStartAt.AtMS) / float64(cow.MotionEndAt.AtMS-cow.MotionStartAt.AtMS)
+			if frac > 1.0 {
+				frac = 1.0
+			}
+			pos = geometry.IntPoint{
+				X: int(pycompat.Round(float64(cow.MotionStart.X) + float64(cow.MotionDest.X-cow.MotionStart.X)*frac)),
+				Y: int(pycompat.Round(float64(cow.MotionStart.Y) + float64(cow.MotionDest.Y-cow.MotionStart.Y)*frac)),
+			}
+		}
+
+		var herders []int
+		for _, a := range actors {
+			if !a.Alive || a.IsNPC || a.Untargetable || a.InStasis || a.Stealthed || a.Camp == cow.Camp {
+				continue
+			}
+			if intDist(pos, a.Position) <= 240.0 {
+				herders = append(herders, a.ID)
+			}
+		}
+		sort.Ints(herders)
+		cow.Herders = herders
+
+		speed := 0
+		if len(herders) > 0 {
+			speed = 100 + 12*(len(herders)-1)
+		}
+
+		if speed != cow.CowSpeed && cow.Moving {
+			cow.Position = pos
+			cow.Moving = false
+			cow.MotionStartAt.Clear()
+			cow.MotionEndAt.Clear()
+		}
+		cow.CowSpeed = speed
+		if speed > 0 && !cow.Moving && cow.RouteIndex < len(cow.Route) {
+			start := pos
+			dest := cow.Route[cow.RouteIndex]
+			durMS := pycompat.Round(intDist(start, dest) * 1000.0 / float64(speed))
+			if durMS < 1 {
+				durMS = 1
+			}
+			cow.Moving = true
+			cow.MotionStart = start
+			cow.MotionDest = dest
+			cow.MotionStartAt.Set(nowMS)
+			cow.MotionEndAt.Set(nowMS + durMS)
+		}
+	}
+
+	return scoreEvents, false, 0
+}
+
 // TotemObjective tracks a Map 18 stationary totem.
 type TotemObjective struct {
 	ID         int
@@ -1181,6 +1585,35 @@ func (t *TotemState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	for _, tot := range t.Totems {
 		reg.Register(&tot.RespawnAt)
 	}
+}
+
+// DestroyTotem marks a totem destroyed and schedules 30s respawn.
+func (t *TotemState) DestroyTotem(totemID int, nowMS int64) {
+	for _, tot := range t.Totems {
+		if tot.ID == totemID {
+			tot.Alive = false
+			tot.HP = 0
+			tot.RespawnAt.Set(nowMS + 30000)
+			break
+		}
+	}
+}
+
+// TickTotems handles periodic respawn of destroyed totems.
+func TickTotems(t *TotemState, nowMS int64) []int {
+	if t == nil {
+		return nil
+	}
+	var respawned []int
+	for _, tot := range t.Totems {
+		if !tot.Alive && tot.RespawnAt.Due(nowMS) {
+			tot.Alive = true
+			tot.HP = tot.MaxHP
+			tot.RespawnAt.Clear()
+			respawned = append(respawned, tot.ID)
+		}
+	}
+	return respawned
 }
 
 // PortalState tracks a one-way portal on Map 35 / Map 40.
@@ -1240,6 +1673,24 @@ func TickPortals(p *PortalsState, actors []MapModeActor, nowMS int64) ([]PortalT
 	changed := false
 	moved := make(map[int]bool)
 
+	// Clear PortalExitID when actor leaves exit portal radius (Map 40 rules)
+	for i := range actors {
+		a := &actors[i]
+		if a.PortalExitID != 0 {
+			exitPortal, ok := p.Portals[a.PortalExitID]
+			if ok && intDist(a.Position, exitPortal.Position) > exitPortal.Radius {
+				a.PortalExitID = 0
+			}
+		}
+	}
+
+	// Deterministic actor sorting by ID
+	sortedActors := make([]MapModeActor, len(actors))
+	copy(sortedActors, actors)
+	sort.SliceStable(sortedActors, func(i, j int) bool {
+		return sortedActors[i].ID < sortedActors[j].ID
+	})
+
 	for _, idx := range p.PortalOrder {
 		portal := p.Portals[idx]
 		if len(portal.Destinations) == 0 {
@@ -1253,7 +1704,7 @@ func TickPortals(p *PortalsState, actors []MapModeActor, nowMS int64) ([]PortalT
 		if portal.State != 1 {
 			continue
 		}
-		for _, a := range actors {
+		for _, a := range sortedActors {
 			if moved[a.ID] || !a.Alive || a.IsNPC || a.Untargetable || a.PortalExitID != 0 {
 				continue
 			}

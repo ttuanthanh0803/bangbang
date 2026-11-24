@@ -2,16 +2,24 @@ package battle
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/modes"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
@@ -228,7 +236,7 @@ func settlePvEMatchTx(ctx context.Context, pool *pgxpool.Pool, req PvESettleRequ
 			return err
 		}
 
-		prog, err := loadPvEProgress(txCtx, q, req.ProfileID)
+		prog, err := loadPvEProgressForUpdate(txCtx, q, req.ProfileID)
 		if err != nil {
 			return err
 		}
@@ -416,6 +424,7 @@ type WorldBossSettleOutcome struct {
 	GoldAfter        int64
 	SilverAfter      int64
 	TotalDamage      int64
+	IsKiller         bool
 }
 
 // SettleWorldBossMatch atomically debits ticket, applies boss HP damage, records contribution,
@@ -489,11 +498,25 @@ func settleWorldBossMatchTx(ctx context.Context, pool *pgxpool.Pool, req WorldBo
 			return fmt.Errorf("lock world boss round %d: %w", req.RoundID, err)
 		}
 		round := wbRoundFromDB(roundRow)
+		if req.NowMS > 0 && modes.ShouldCloseWorldBossRound(round, req.NowMS) {
+			closed := modes.CloseWorldBossRound(round, req.NowMS)
+			closedRow, closeErr := q.CloseWorldBossRound(txCtx, sqlcdb.CloseWorldBossRoundParams{
+				ID:       round.ID,
+				ClosedMs: pgtype.Int8{Int64: *closed.ClosedMS, Valid: true},
+				NextMs:   pgtype.Int8{Int64: *closed.NextMS, Valid: true},
+			})
+			if closeErr != nil {
+				return fmt.Errorf("close expired world boss round %d: %w", round.ID, closeErr)
+			}
+			round = wbRoundFromDB(closedRow)
+		}
 		appliedDmg := int64(0)
+		isKiller := false
 		if round.IsActive() && req.DamageThousandths > 0 && round.HP > 0 {
 			appliedDmg = req.DamageThousandths
-			if appliedDmg > round.HP {
+			if appliedDmg >= round.HP {
 				appliedDmg = round.HP
+				isKiller = true
 			}
 			newHP := round.HP - appliedDmg
 			updatedRound, hpErr := q.UpdateWorldBossRoundHP(txCtx, sqlcdb.UpdateWorldBossRoundHPParams{
@@ -518,16 +541,20 @@ func settleWorldBossMatchTx(ctx context.Context, pool *pgxpool.Pool, req WorldBo
 			round = wbRoundFromDB(closedRow)
 		}
 
-		contrib, err := q.UpsertWorldBossContribution(txCtx, sqlcdb.UpsertWorldBossContributionParams{
-			RoundID:    round.ID,
-			ProfileID:  req.ProfileID,
-			Uuid:       req.UUID,
-			Name:       req.Name,
-			Damage:     appliedDmg,
-			AttainedMs: req.NowMS,
-		})
-		if err != nil {
-			return fmt.Errorf("upsert world boss contribution: %w", err)
+		var totalDamage int64
+		if appliedDmg > 0 {
+			contrib, err := q.UpsertWorldBossContribution(txCtx, sqlcdb.UpsertWorldBossContributionParams{
+				RoundID:    round.ID,
+				ProfileID:  req.ProfileID,
+				Uuid:       req.UUID,
+				Name:       req.Name,
+				Damage:     appliedDmg,
+				AttainedMs: req.NowMS,
+			})
+			if err != nil {
+				return fmt.Errorf("upsert world boss contribution: %w", err)
+			}
+			totalDamage = contrib.Damage
 		}
 
 		updated, err := q.CreditProfileCurrencies(txCtx, sqlcdb.CreditProfileCurrenciesParams{
@@ -548,7 +575,8 @@ func settleWorldBossMatchTx(ctx context.Context, pool *pgxpool.Pool, req WorldBo
 			TicketsAfter: int(debited.Tickets),
 			GoldAfter:    updated.Gold,
 			SilverAfter:  updated.Silver,
-			TotalDamage:  contrib.Damage,
+			TotalDamage:  totalDamage,
+			IsKiller:     isKiller,
 		}
 		return nil
 	})
@@ -611,7 +639,14 @@ func wbRoundFromDB(r sqlcdb.WorldBossRound) modes.WorldBossRound {
 }
 
 func loadPvEProgress(ctx context.Context, q *sqlcdb.Queries, profileID int64) (modes.PvEProgress, error) {
-	row, err := q.GetPvEProgress(ctx, profileID)
+	return decodePvEProgressRow(q.GetPvEProgress(ctx, profileID))
+}
+
+func loadPvEProgressForUpdate(ctx context.Context, q *sqlcdb.Queries, profileID int64) (modes.PvEProgress, error) {
+	return decodePvEProgressRow(q.GetPvEProgressForUpdate(ctx, profileID))
+}
+
+func decodePvEProgressRow(row sqlcdb.PveProgress, err error) (modes.PvEProgress, error) {
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return modes.PvEProgress{
@@ -680,4 +715,881 @@ func encodeMapProgressJSON(m map[int]modes.PvEMapProgress) ([]byte, error) {
 		strMap[strconv.Itoa(k)] = v
 	}
 	return json.Marshal(strMap)
+}
+
+// WorldBossMatchRequest specifies parameters for launching a live World Boss Arena match.
+type WorldBossMatchRequest struct {
+	MatchID        string
+	SceneID        uint32
+	ProfileID      int64
+	UUID           string
+	PlayerName     string
+	PlayerTankID   int
+	PlayerLevel    int
+	PlayerStrength int
+	PlayerTankExt  int
+	TicketCost     int
+	TickInterval   time.Duration
+	PlayerBehavior arena.TankBehavior
+	PlayerLoadout  *arena.LoadoutInfo
+	PlayerGuild    *arena.GuildBuild
+	SkipDBCommit   bool
+}
+
+// StartWorldBossMatch enters a World Boss match, builds a live Map 40002 Arena with WorldBossNpc,
+// wires damage/drop/spawn/beam hooks, and settles atomically on finish.
+func (m *Manager) StartWorldBossMatch(ctx context.Context, req WorldBossMatchRequest) (*SoloMatchHandle, *WorldBossEntrySession, error) {
+	if m == nil || m.catalog == nil {
+		return nil, nil, errors.New("battle manager with catalog is required")
+	}
+	if req.MatchID == "" {
+		return nil, nil, errors.New("match_id is required")
+	}
+	if req.ProfileID <= 0 {
+		return nil, nil, errors.New("profile_id must be positive")
+	}
+
+	nowMS := m.clk.NowMillis()
+	var entry *WorldBossEntrySession
+	if m.pool != nil {
+		var err error
+		entry, err = m.EnterWorldBossMatch(ctx, WorldBossEntryRequest{
+			MatchID:    req.MatchID,
+			ProfileID:  req.ProfileID,
+			TicketCost: req.TicketCost,
+			NowMS:      nowMS,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if err := m.AcquireProfileLock(req.ProfileID, req.MatchID); err != nil {
+			return nil, nil, err
+		}
+		round := modes.NewWorldBossRound(1, nowMS)
+		entry = &WorldBossEntrySession{
+			MatchID:    req.MatchID,
+			ProfileID:  req.ProfileID,
+			Round:      round,
+			TicketCost: req.TicketCost,
+			ArenaState: modes.InstallWorldBossArena(round.ID, modes.WorldBossDurationMS, nowMS),
+		}
+	}
+
+	bmap, err := geometry.LoadBattleMap(m.catalog, modes.WorldBossMapID)
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("load world boss map 40002: %w", err)
+	}
+	tankID := req.PlayerTankID
+	if tankID == 0 {
+		tankID = 10000001
+	}
+	lvl := req.PlayerLevel
+	if lvl <= 0 {
+		lvl = 1
+	}
+	playerStats, err := m.catalog.TankStats(tankID, lvl, req.PlayerStrength)
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("load player tank stats %d: %w", tankID, err)
+	}
+	sceneID := req.SceneID
+	if sceneID == 0 {
+		sceneID = m.nextScene.Add(1)
+	}
+
+	handle := &SoloMatchHandle{
+		MatchID:    req.MatchID,
+		SceneID:    sceneID,
+		ProfileID:  req.ProfileID,
+		commitDone: make(chan struct{}),
+	}
+	managed := &managedMatch{
+		handle:  handle,
+		mapID:   modes.WorldBossMapID,
+		actorID: 1,
+		skinFighters: map[int]arena.SkinFighter{
+			1: {TankID: tankID, TankExt: req.PlayerTankExt},
+		},
+		connected: true,
+	}
+
+	var player *arena.TankActor
+	var ar *arena.Arena
+	ar, err = arena.NewArena(arena.ArenaConfig{
+		MatchID:       req.MatchID,
+		SceneID:       sceneID,
+		Mode:          "world_boss",
+		MapID:         modes.WorldBossMapID,
+		Map:           bmap,
+		Catalog:       m.catalog,
+		Clock:         m.clk,
+		KillTarget:    999999,
+		MaxDurationMS: entry.ArenaState.End.AtMS - nowMS,
+		TickInterval:  req.TickInterval,
+		OnPackets: func(sid uint32, pkts []arena.Packet) {
+			if m.sink != nil && len(pkts) > 0 {
+				m.mu.RLock()
+				connected := managed.connected && !managed.left
+				m.mu.RUnlock()
+				if connected {
+					pkts = arena.PresentPackets(pkts, managed.skinFighters, ar, player)
+					if len(pkts) > 0 {
+						m.sink(req.ProfileID, sid, EncodePackets(pkts))
+					}
+				}
+			}
+		},
+		OnFinish: func(res arena.MatchResult) {
+			defer close(handle.commitDone)
+			if !req.SkipDBCommit && m.pool != nil {
+				_, _ = m.SettleWorldBossMatch(context.Background(), WorldBossSettleRequest{
+					MatchID:           req.MatchID,
+					RoundID:           entry.Round.ID,
+					ProfileID:         req.ProfileID,
+					UUID:              req.UUID,
+					Name:              req.PlayerName,
+					DamageThousandths: entry.ArenaState.Damage,
+					TicketCost:        req.TicketCost,
+					NowMS:             m.clk.NowMillis(),
+				})
+			} else {
+				m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+			}
+			m.mu.Lock()
+			delete(m.matches, req.MatchID)
+			m.mu.Unlock()
+		},
+	})
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("create world boss arena: %w", err)
+	}
+
+	playerPos := geometry.IntPoint{X: 636, Y: 756}
+	if pts := bmap.Data.Spawns[1]; len(pts) > 0 {
+		playerPos = pts[0]
+	}
+	beh := req.PlayerBehavior
+	if beh == nil {
+		beh = &arena.BaseBehavior{}
+	}
+	player = arena.NewTankActor(arena.TankActorConfig{
+		ID:             1,
+		Name:           req.PlayerName,
+		TankID:         tankID,
+		TankLevel:      lvl,
+		Camp:           1,
+		Position:       playerPos,
+		RespawnDelayMS: 5000,
+		Stats:          playerStats,
+		Behavior:       beh,
+		Loadout:        req.PlayerLoadout,
+		Guild:          req.PlayerGuild,
+	})
+	ar.AddActor(player, nowMS)
+
+	wbMapData := modes.ParseWorldBossMapData(m.catalog)
+	modes.AttachWorldBossArena(ar, entry.ArenaState, wbMapData, player, entry.Round.HP, nowMS)
+	pk := modes.NewPKState(ar, nowMS)
+	managed.pk = pk
+
+	m.mu.Lock()
+	m.matches[req.MatchID] = managed
+	m.mu.Unlock()
+
+	handle.Arena = ar
+	handle.stop = ar.Start(ctx)
+	return handle, entry, nil
+}
+
+// PvEMatchRequest configures a live solo PvE Arena match.
+type PvEMatchRequest struct {
+	MatchID         string
+	SceneID         uint32
+	ProfileID       int64
+	UUID            string
+	PlayerName      string
+	RequestedMapID  int
+	PlayerTankID    int
+	PlayerTankExt   int
+	PlayerLevel     int
+	PlayerStrength  int
+	PlayerBehavior  arena.TankBehavior
+	PlayerLoadout   *arena.LoadoutInfo
+	PlayerGuild     *arena.GuildBuild
+	TickInterval    time.Duration
+	SkipDBCommit    bool
+	SkipUnlockCheck bool
+}
+
+// StartPvEMatch creates, starts, and registers a live solo PvE Arena match (Chapters 1-9),
+// wires full PvE chapter mechanics and grading hooks, and settles atomically on finish.
+func (m *Manager) StartPvEMatch(ctx context.Context, req PvEMatchRequest) (*SoloMatchHandle, *PvEEntrySession, error) {
+	if m == nil || m.catalog == nil {
+		return nil, nil, errors.New("battle manager with catalog is required")
+	}
+	if req.MatchID == "" {
+		return nil, nil, errors.New("match_id is required")
+	}
+	if req.ProfileID <= 0 {
+		return nil, nil, errors.New("profile_id must be positive")
+	}
+	canonical, diff, err := modes.ResolvePvERequest(req.RequestedMapID)
+	if err != nil {
+		return nil, nil, err
+	}
+	nowMS := m.clk.NowMillis()
+	var entry *PvEEntrySession
+	if m.pool != nil {
+		entry, err = m.EnterPvEMatch(ctx, PvEEntryRequest{
+			MatchID:        req.MatchID,
+			ProfileID:      req.ProfileID,
+			RequestedMapID: req.RequestedMapID,
+			EnforceUnlock:  !req.SkipUnlockCheck,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if err := m.AcquireProfileLock(req.ProfileID, req.MatchID); err != nil {
+			return nil, nil, err
+		}
+		entry = &PvEEntrySession{
+			MatchID:        req.MatchID,
+			ProfileID:      req.ProfileID,
+			CanonicalMapID: canonical,
+			Difficulty:     diff,
+			StaminaCost:    10,
+			State:          modes.InstallPvE(canonical, nowMS),
+		}
+	}
+
+	bmap, err := geometry.LoadBattleMap(m.catalog, canonical)
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("load pve map %d: %w", canonical, err)
+	}
+	tankID := req.PlayerTankID
+	if tankID == 0 {
+		tankID = 10000001
+	}
+	lvl := req.PlayerLevel
+	if lvl <= 0 {
+		lvl = 1
+	}
+	playerStats, err := m.catalog.TankStats(tankID, lvl, req.PlayerStrength)
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("load player tank stats %d: %w", tankID, err)
+	}
+	sceneID := req.SceneID
+	if sceneID == 0 {
+		sceneID = m.nextScene.Add(1)
+	}
+
+	handle := &SoloMatchHandle{
+		MatchID:    req.MatchID,
+		SceneID:    sceneID,
+		ProfileID:  req.ProfileID,
+		commitDone: make(chan struct{}),
+	}
+	managed := &managedMatch{
+		handle:  handle,
+		mapID:   canonical,
+		actorID: 1,
+		skinFighters: map[int]arena.SkinFighter{
+			1: {TankID: tankID, TankExt: req.PlayerTankExt},
+		},
+		connected: true,
+	}
+
+	var player *arena.TankActor
+	var ar *arena.Arena
+	ar, err = arena.NewArena(arena.ArenaConfig{
+		MatchID:       req.MatchID,
+		SceneID:       sceneID,
+		Mode:          "pve",
+		MapID:         canonical,
+		Map:           bmap,
+		Catalog:       m.catalog,
+		Clock:         m.clk,
+		KillTarget:    999999,
+		MaxDurationMS: entry.State.End.AtMS - nowMS,
+		TickInterval:  req.TickInterval,
+		OnPackets: func(sid uint32, pkts []arena.Packet) {
+			if m.sink != nil && len(pkts) > 0 {
+				m.mu.RLock()
+				connected := managed.connected && !managed.left
+				m.mu.RUnlock()
+				if connected {
+					pkts = arena.PresentPackets(pkts, managed.skinFighters, ar, player)
+					if len(pkts) > 0 {
+						m.sink(req.ProfileID, sid, EncodePackets(pkts))
+					}
+				}
+			}
+		},
+		OnFinish: func(res arena.MatchResult) {
+			defer close(handle.commitDone)
+			won := res.WinnerCamp == 1 && !res.Abandoned
+			elapsedSec := int((m.clk.NowMillis() - entry.State.Begin.AtMS) / 1000)
+			if elapsedSec < 0 {
+				elapsedSec = 0
+			}
+			metrics := modes.EvaluatePvEMetrics(modes.PvEScoringProfile{
+				MapID:          canonical,
+				RequestedMapID: req.RequestedMapID,
+				Difficulty:     diff,
+			}, modes.PvEMetricsInput{
+				Won:            won,
+				Damage:         entry.State.Damage,
+				DamageTotal:    entry.State.DamageTotal,
+				Deaths:         3 - entry.State.Lives,
+				ElapsedSeconds: elapsedSec,
+			})
+			stars := 0
+			if won {
+				if metrics.Grades[0] >= 6 {
+					stars = 3
+				} else if metrics.Grades[0] >= 4 {
+					stars = 2
+				} else {
+					stars = 1
+				}
+			}
+			grades := metrics.Grades
+			reward := modes.CalculatePvESettlement(canonical, won, stars, true, false)
+			if !req.SkipDBCommit && m.pool != nil {
+				_, _ = m.SettlePvEMatch(context.Background(), PvESettleRequest{
+					MatchID:        req.MatchID,
+					ProfileID:      req.ProfileID,
+					CanonicalMapID: canonical,
+					Difficulty:     diff,
+					Won:            won,
+					Grade:          stars,
+					StaminaCost:    entry.StaminaCost,
+					Reward: MatchReward{
+						Gold:   int64(reward.Gold),
+						Silver: int64(reward.Silver),
+					},
+				})
+			} else {
+				m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+			}
+			m.mu.RLock()
+			connected := managed.connected && !managed.left
+			m.mu.RUnlock()
+			if connected && m.sink != nil {
+				winnerCamp := uint8(2)
+				if won {
+					winnerCamp = 1
+				}
+				id1708, b1708 := modes.EncodePvESettlementPacketWithLives(
+					sceneID, uint32(canonical), uint32(elapsedSec),
+					winnerCamp, 1, int16(entry.State.Lives),
+					uint32(req.ProfileID), uint32(tankID), uint8(lvl),
+					[21]int32{}, won, grades, req.MatchID,
+				)
+				pkts := []arena.Packet{
+					{MsgID: protocol.MsgSLeaveBattle, Payload: protocol.EncodeLeaveBattlePayload(sceneID, uint32(req.ProfileID), 1)},
+					{MsgID: id1708, Payload: b1708},
+				}
+				if won {
+					id1104, b1104 := modes.EncodePvERewardPacket(true, true, reward.SecondPet)
+					pkts = append(pkts, arena.Packet{MsgID: id1104, Payload: b1104})
+				}
+				m.sink(req.ProfileID, sceneID, EncodePackets(pkts))
+			}
+			m.mu.Lock()
+			delete(m.matches, req.MatchID)
+			m.mu.Unlock()
+		},
+	})
+	if err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("create pve arena: %w", err)
+	}
+
+	playerPos := geometry.IntPoint{X: 200, Y: 200}
+	if pts := bmap.Data.Spawns[1]; len(pts) > 0 {
+		playerPos = pts[0]
+	}
+	beh := req.PlayerBehavior
+	if beh == nil {
+		beh = &arena.BaseBehavior{}
+	}
+	player = arena.NewTankActor(arena.TankActorConfig{
+		ID:             1,
+		AcctID:         uint32(req.ProfileID),
+		Name:           req.PlayerName,
+		TankID:         tankID,
+		TankLevel:      lvl,
+		Camp:           1,
+		Position:       playerPos,
+		RespawnDelayMS: 5000,
+		Stats:          playerStats,
+		Behavior:       beh,
+		Loadout:        req.PlayerLoadout,
+		Guild:          req.PlayerGuild,
+	})
+	ar.AddActor(player, nowMS)
+	if _, err := modes.AttachPvEArena(ar, entry.State, req.RequestedMapID, player, nil, nowMS); err != nil {
+		m.ReleaseProfileLock(req.ProfileID, req.MatchID)
+		return nil, nil, fmt.Errorf("attach pve arena: %w", err)
+	}
+	pk := modes.NewPKState(ar, nowMS)
+	pk.PvE = entry.State
+	managed.pk = pk
+
+	m.mu.Lock()
+	m.matches[req.MatchID] = managed
+	m.mu.Unlock()
+
+	handle.Arena = ar
+	handle.stop = ar.Start(ctx)
+	return handle, entry, nil
+}
+
+// SoloSceneForProfile returns the active solo match scene ID for profileID, if any.
+func (m *Manager) SoloSceneForProfile(profileID int64) (uint32, bool) {
+	if m == nil {
+		return 0, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	matchID := m.profileActive[profileID]
+	if matchID == "" {
+		return 0, false
+	}
+	solo := m.matches[matchID]
+	if solo == nil || solo.handle == nil {
+		return 0, false
+	}
+	return solo.handle.SceneID, true
+}
+
+// SoloInitialSnapshotFor builds the initial battle-entry snapshot frames for an active solo match.
+func (m *Manager) SoloInitialSnapshotFor(profileID int64, sceneID uint32) ([][]byte, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.RLock()
+	matchID := m.profileActive[profileID]
+	solo := m.matches[matchID]
+	m.mu.RUnlock()
+	if solo == nil || solo.handle == nil || solo.handle.SceneID != sceneID || solo.handle.Arena == nil {
+		return nil, false
+	}
+	var frames [][]byte
+	var ok bool
+	solo.handle.Arena.Do(func(a *arena.Arena) {
+		viewer, found := a.Actor(solo.actorID)
+		if !found || viewer == nil {
+			return
+		}
+		pkts := modes.BuildEntrySnapshot(a, solo.pk, viewer, a.Clock.NowMillis(), solo.handle.MatchID, false, nil)
+		pkts = arena.ForViewer(pkts, viewer)
+		pkts = arena.PresentPackets(pkts, solo.skinFighters, a, viewer)
+		pkts = append(pkts, arena.EncodeSceneUpdate(arena.SceneUpdate{}))
+		frames = EncodePackets(pkts)
+		ok = len(frames) > 0
+	})
+	return frames, ok
+}
+
+// SyncWorldBoss polls/advances the current World Boss round and builds S1951, S1952, and optional S60003 frames.
+func SyncWorldBoss(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	profileID int64,
+	nowMS int64,
+	transition bool,
+	includeMetadata bool,
+) ([][]byte, modes.WorldBossRound, error) {
+	if pool == nil {
+		return nil, modes.WorldBossRound{}, errors.New("postgres pool is required")
+	}
+	round, err := PollOrAdvanceWorldBossRound(ctx, pool, nowMS)
+	if err != nil {
+		return nil, modes.WorldBossRound{}, err
+	}
+	q := sqlcdb.New(pool)
+	rows, err := q.ListWorldBossContributions(ctx, round.ID)
+	if err != nil {
+		return nil, round, fmt.Errorf("list world boss contributions: %w", err)
+	}
+	contribs := make([]modes.WorldBossContribution, 0, len(rows))
+	rewardStatus := "none"
+	for _, r := range rows {
+		contribs = append(contribs, modes.WorldBossContribution{
+			RoundID:         r.RoundID,
+			ProfileID:       r.ProfileID,
+			UUID:            r.Uuid,
+			Name:            r.Name,
+			Damage:          r.Damage,
+			AttainedMS:      r.AttainedMs,
+			RewardDelivered: r.RewardDelivered,
+		})
+		if r.ProfileID == profileID && !round.IsActive() && r.Damage > 0 {
+			if r.RewardDelivered {
+				rewardStatus = "delivered"
+			} else {
+				rewardStatus = "pending"
+			}
+		}
+	}
+
+	var frames [][]byte
+	if transition && round.IsActive() {
+		id1, b1 := modes.WorldBossStatePacket(true)
+		frames = append(frames, protocol.EncodeFrame(id1, b1))
+	}
+	id2, b2 := modes.WorldBossBoardPacket(round, contribs, profileID)
+	frames = append(frames, protocol.EncodeFrame(id2, b2))
+	if transition && !round.IsActive() {
+		id1, b1 := modes.WorldBossStatePacket(false)
+		frames = append(frames, protocol.EncodeFrame(id1, b1))
+	}
+
+	if includeMetadata {
+		var pendingRounds int
+		err := pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM world_boss_contributions c
+			JOIN world_boss_rounds r ON r.id = c.round_id
+			WHERE c.profile_id = $1 AND c.damage > 0 AND c.reward_delivered = FALSE AND r.closed_ms IS NOT NULL
+		`, profileID).Scan(&pendingRounds)
+		if err != nil {
+			return nil, round, fmt.Errorf("count pending world boss rewards: %w", err)
+		}
+		metaID, metaBody, metaErr := modes.EncodeWorldBossMetadataPacket(round, nowMS, rewardStatus, pendingRounds)
+		if metaErr != nil {
+			return nil, round, metaErr
+		}
+		frames = append(frames, protocol.EncodeFrame(metaID, metaBody))
+	}
+
+	return frames, round, nil
+}
+
+// DeliverWorldBossRewards atomically delivers pending closed-round REWARD_V3 material packs
+// into container 3, marking each delivered round via MarkWorldBossRewardDelivered.
+func DeliverWorldBossRewards(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	profileID int64,
+	nowMS int64,
+) ([][]byte, error) {
+	if pool == nil || profileID <= 0 {
+		return nil, nil
+	}
+	if _, err := PollOrAdvanceWorldBossRound(ctx, pool, nowMS); err != nil {
+		return nil, err
+	}
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("begin world boss deliver tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	q := sqlcdb.New(tx)
+
+	rowsQ, err := tx.Query(ctx, `
+		SELECT c.round_id
+		FROM world_boss_contributions c
+		JOIN world_boss_rounds r ON r.id = c.round_id
+		WHERE c.profile_id = $1 AND c.damage > 0 AND c.reward_delivered = FALSE AND r.closed_ms IS NOT NULL
+		ORDER BY c.round_id ASC
+		FOR UPDATE OF c
+	`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	var rows []int64
+	for rowsQ.Next() {
+		var rid int64
+		if scanErr := rowsQ.Scan(&rid); scanErr != nil {
+			rowsQ.Close()
+			return nil, scanErr
+		}
+		rows = append(rows, rid)
+	}
+	rowsQ.Close()
+	if err := rowsQ.Err(); err != nil {
+		return nil, err
+	}
+
+	var frames [][]byte
+	if len(rows) > 0 {
+		items, err := q.ListInventoryItemsByProfile(ctx, profileID)
+		if err != nil {
+			return nil, fmt.Errorf("list inventory items: %w", err)
+		}
+		cont3 := make([]sqlcdb.InventoryItem, 0)
+		for _, it := range items {
+			if it.Container == 3 {
+				cont3 = append(cont3, it)
+			}
+		}
+
+		rewardCounts := make(map[int]int)
+		var rewardOrder []int
+		for _, tpl := range modes.PvERewardV3Items {
+			if rewardCounts[tpl] == 0 {
+				rewardOrder = append(rewardOrder, tpl)
+			}
+			rewardCounts[tpl]++
+		}
+		sort.Ints(rewardOrder)
+
+		delivered := 0
+		nowSec := int32(nowMS / 1000)
+		for _, roundID := range rows {
+			trial := make([]sqlcdb.InventoryItem, len(cont3))
+			copy(trial, cont3)
+			ok := true
+			for _, tpl := range rewardOrder {
+				if !grantContainer3Item(&trial, cat, profileID, tpl, rewardCounts[tpl], nowSec) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			cont3 = trial
+			if _, err := q.MarkWorldBossRewardDelivered(ctx, sqlcdb.MarkWorldBossRewardDeliveredParams{
+				RoundID:   roundID,
+				ProfileID: profileID,
+			}); err != nil {
+				return nil, fmt.Errorf("mark world boss reward delivered: %w", err)
+			}
+			delivered++
+		}
+
+		if delivered > 0 {
+			existingByUUID := make(map[string]sqlcdb.InventoryItem)
+			for _, it := range items {
+				if it.Container == 3 {
+					existingByUUID[it.Uuid] = it
+				}
+			}
+			for _, it := range cont3 {
+				if prev, exists := existingByUUID[it.Uuid]; exists {
+					if prev.Count != it.Count || prev.ExtFlag != it.ExtFlag {
+						if err := q.UpdateInventoryItemCountAndFlags(ctx, sqlcdb.UpdateInventoryItemCountAndFlagsParams{
+							ProfileID: profileID,
+							Container: 3,
+							Uuid:      it.Uuid,
+							Count:     it.Count,
+							ExtFlag:   it.ExtFlag,
+						}); err != nil {
+							return nil, err
+						}
+					}
+				} else {
+					if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+						ProfileID:  profileID,
+						Container:  3,
+						Uuid:       it.Uuid,
+						TemplateID: it.TemplateID,
+						LifeTime:   it.LifeTime,
+						ExtFlag:    it.ExtFlag,
+						Count:      it.Count,
+						Level:      it.Level,
+						UpLevel:    it.UpLevel,
+						Exp:        it.Exp,
+						Rank:       it.Rank,
+						UpCost:     it.UpCost,
+						RankCost:   it.RankCost,
+						CreateTime: it.CreateTime,
+						SlotNo:     it.SlotNo,
+					}); err != nil {
+						return nil, err
+					}
+				}
+			}
+			wire := make([]protocol.InventoryItem, 0, len(cont3))
+			for _, it := range cont3 {
+				wire = append(wire, protocol.InventoryItem{
+					UUID:       it.Uuid,
+					TemplateID: uint32(it.TemplateID),
+					LifeTime:   uint32(it.LifeTime),
+					ExtFlag:    uint32(it.ExtFlag),
+					Count:      it.Count,
+					Level:      uint8(it.Level),
+					UpLevel:    uint8(it.UpLevel),
+					Exp:        it.Exp,
+					Rank:       uint8(it.Rank),
+					UpCost:     it.UpCost,
+					RankCost:   it.RankCost,
+					CreateTime: uint32(it.CreateTime),
+					SlotNo:     it.SlotNo,
+				})
+			}
+			frames = append(frames, protocol.EncodeFrame(protocol.MsgSInventoryList, protocol.EncodeInventoryList(3, wire, 1)))
+			frames = append(frames, protocol.EncodeTip(0, fmt.Sprintf("Đã nhận %d bộ nguyên liệu Boss Thế Giới vào túi.", delivered)))
+		}
+		if delivered < len(rows) {
+			frames = append(frames, protocol.EncodeTip(0, "Túi nguyên liệu đầy. Thưởng Boss Thế Giới đã lưu; dọn túi rồi đăng nhập lại để nhận."))
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit world boss deliver tx: %w", err)
+	}
+	committed = true
+	return frames, nil
+}
+
+func grantContainer3Item(items *[]sqlcdb.InventoryItem, cat *gamedata.Catalog, profileID int64, tpl, count int, nowSec int32) bool {
+	maxStack := int32(999)
+	if cat != nil {
+		if row, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(tpl)}); err == nil && row != nil {
+			if n, err := strconv.Atoi(row["iMaxCount"]); err == nil && n > 0 {
+				maxStack = int32(n)
+			}
+		}
+	}
+	rem := int32(count)
+	for i := range *items {
+		if (*items)[i].TemplateID == int32(tpl) && (*items)[i].Count < maxStack {
+			add := maxStack - (*items)[i].Count
+			if add > rem {
+				add = rem
+			}
+			(*items)[i].Count += add
+			rem -= add
+			if rem == 0 {
+				return true
+			}
+		}
+	}
+	usedSlots := make(map[int16]bool, len(*items))
+	for _, it := range *items {
+		usedSlots[it.SlotNo] = true
+	}
+	for rem > 0 {
+		slot := int16(-1)
+		for s := int16(0); s < 50; s++ {
+			if !usedSlots[s] {
+				slot = s
+				break
+			}
+		}
+		if slot < 0 {
+			return false
+		}
+		usedSlots[slot] = true
+		add := maxStack
+		if add > rem {
+			add = rem
+		}
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		*items = append(*items, sqlcdb.InventoryItem{
+			ProfileID:  profileID,
+			Container:  3,
+			Uuid:       hex.EncodeToString(b[:]),
+			TemplateID: int32(tpl),
+			Count:      add,
+			CreateTime: nowSec,
+			SlotNo:     slot,
+		})
+		rem -= add
+	}
+	return true
+}
+
+// BuyPvEStamina atomically debits 1 Xu (Gold) and credits +100 thew / +1 thew_buy for C78.
+func BuyPvEStamina(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	profileID int64,
+	payload []byte,
+	restricted bool,
+) [][]byte {
+	if restricted {
+		return [][]byte{protocol.EncodeTip(uint32(modes.MsgCBuyThew), modes.ErrBuyThewInRestrictedState.Error())}
+	}
+	if err := modes.ParseBuyThewPayload(payload); err != nil {
+		return [][]byte{protocol.EncodeTip(uint32(modes.MsgCBuyThew), err.Error())}
+	}
+	if pool == nil {
+		return [][]byte{protocol.EncodeTip(uint32(modes.MsgCBuyThew), "Dữ liệu thể lực chưa hợp lệ; chưa trừ xu.")}
+	}
+
+	var frames [][]byte
+	err := pgstore.WithTx(ctx, pool, func(txCtx context.Context, q *sqlcdb.Queries) error {
+		prof, err := q.GetProfileForUpdate(txCtx, profileID)
+		if err != nil {
+			return errors.New("Dữ liệu xu chưa hợp lệ; chưa trừ xu.")
+		}
+		if prof.Gold < modes.PvEStaminaPrice {
+			return modes.ErrInsufficientXuForThew
+		}
+		if _, err := q.EnsurePvEStamina(txCtx, sqlcdb.EnsurePvEStaminaParams{
+			ProfileID: profileID,
+			Thew:      100,
+			Tickets:   3,
+		}); err != nil {
+			return errors.New("Dữ liệu thể lực chưa hợp lệ; chưa trừ xu.")
+		}
+		st, err := q.GetPvEStaminaForUpdate(txCtx, profileID)
+		if err != nil {
+			return errors.New("Dữ liệu thể lực chưa hợp lệ; chưa trừ xu.")
+		}
+		if st.Thew > modes.PvEStaminaMaxThew-modes.PvEStaminaGain || st.ThewBuy >= modes.PvEStaminaMaxThew {
+			return modes.ErrThewNearNativeLimit
+		}
+		updatedProf, err := q.CreditProfileCurrencies(txCtx, sqlcdb.CreditProfileCurrenciesParams{
+			ProfileID: profileID,
+			Gold:      -modes.PvEStaminaPrice,
+		})
+		if err != nil {
+			return err
+		}
+		updatedSt, err := q.CreditPvEStamina(txCtx, sqlcdb.CreditPvEStaminaParams{
+			ProfileID: profileID,
+			Thew:      modes.PvEStaminaGain,
+			ThewBuy:   1,
+		})
+		if err != nil {
+			return err
+		}
+		currencies := [6]int32{
+			clampInt32(updatedProf.Gold),
+			clampInt32(updatedProf.Silver),
+			clampInt32(prof.Voucher),
+			clampInt32(prof.Honor),
+			clampInt32(prof.Crystal),
+			clampInt32(prof.PresentPoint),
+		}
+		frames = [][]byte{
+			protocol.EncodeCurrencyUpdate(currencies),
+			modes.EncodeNotifyThew(updatedSt.Thew, updatedSt.ThewBuy, updatedSt.ThewVip),
+		}
+		return nil
+	})
+	if err != nil {
+		return [][]byte{protocol.EncodeTip(uint32(modes.MsgCBuyThew), err.Error())}
+	}
+	return frames
+}
+
+func clampInt32(v int64) int32 {
+	if v > 0x7fffffff {
+		return 0x7fffffff
+	}
+	if v < -0x80000000 {
+		return -0x80000000
+	}
+	return int32(v)
 }

@@ -9,6 +9,25 @@ import (
 	"context"
 )
 
+const checkProfileNameExists = `-- name: CheckProfileNameExists :one
+SELECT EXISTS (
+    SELECT 1 FROM profiles
+    WHERE profile_id != $1 AND LOWER(name) = LOWER($2)
+)::boolean
+`
+
+type CheckProfileNameExistsParams struct {
+	ProfileID int64  `json:"profile_id"`
+	Lower     string `json:"lower"`
+}
+
+func (q *Queries) CheckProfileNameExists(ctx context.Context, arg CheckProfileNameExistsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, checkProfileNameExists, arg.ProfileID, arg.Lower)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createProfile = `-- name: CreateProfile :one
 INSERT INTO profiles (
     profile_id, username, char_uuid, name, level, sex, vip_level,
@@ -439,6 +458,54 @@ func (q *Queries) ListInventoryItemsByProfile(ctx context.Context, profileID int
 	return items, nil
 }
 
+const listInventoryItemsByProfileAndContainer = `-- name: ListInventoryItemsByProfileAndContainer :many
+SELECT profile_id, container, uuid, template_id, life_time, ext_flag, count, level, up_level, exp, rank, up_cost, rank_cost, create_time, slot_no
+FROM inventory_items
+WHERE profile_id = $1 AND container = $2
+ORDER BY slot_no ASC
+`
+
+type ListInventoryItemsByProfileAndContainerParams struct {
+	ProfileID int64 `json:"profile_id"`
+	Container int32 `json:"container"`
+}
+
+func (q *Queries) ListInventoryItemsByProfileAndContainer(ctx context.Context, arg ListInventoryItemsByProfileAndContainerParams) ([]InventoryItem, error) {
+	rows, err := q.db.Query(ctx, listInventoryItemsByProfileAndContainer, arg.ProfileID, arg.Container)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []InventoryItem{}
+	for rows.Next() {
+		var i InventoryItem
+		if err := rows.Scan(
+			&i.ProfileID,
+			&i.Container,
+			&i.Uuid,
+			&i.TemplateID,
+			&i.LifeTime,
+			&i.ExtFlag,
+			&i.Count,
+			&i.Level,
+			&i.UpLevel,
+			&i.Exp,
+			&i.Rank,
+			&i.UpCost,
+			&i.RankCost,
+			&i.CreateTime,
+			&i.SlotNo,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProfileSettingsByProfile = `-- name: ListProfileSettingsByProfile :many
 SELECT profile_id, setting_key, value, updated_at
 FROM profile_settings
@@ -597,6 +664,60 @@ func (q *Queries) UpdateProfileCurrencies(ctx context.Context, arg UpdateProfile
 		arg.Honor,
 		arg.Crystal,
 		arg.PresentPoint,
+	)
+	return err
+}
+
+const updateProfileName = `-- name: UpdateProfileName :exec
+UPDATE profiles
+SET name = $2, updated_at = NOW()
+WHERE profile_id = $1
+`
+
+type UpdateProfileNameParams struct {
+	ProfileID int64  `json:"profile_id"`
+	Name      string `json:"name"`
+}
+
+func (q *Queries) UpdateProfileName(ctx context.Context, arg UpdateProfileNameParams) error {
+	_, err := q.db.Exec(ctx, updateProfileName, arg.ProfileID, arg.Name)
+	return err
+}
+
+const updateProfileSelectedTank = `-- name: UpdateProfileSelectedTank :exec
+UPDATE profiles
+SET selected_tank_uuid = $2,
+    tank_id = $3,
+    tank_level = $4,
+    tank_strength = $5,
+    tank_ext = $6,
+    halo_id = $7,
+    skin_frame_type = $8,
+    updated_at = NOW()
+WHERE profile_id = $1
+`
+
+type UpdateProfileSelectedTankParams struct {
+	ProfileID        int64  `json:"profile_id"`
+	SelectedTankUuid string `json:"selected_tank_uuid"`
+	TankID           int32  `json:"tank_id"`
+	TankLevel        int16  `json:"tank_level"`
+	TankStrength     int16  `json:"tank_strength"`
+	TankExt          int32  `json:"tank_ext"`
+	HaloID           int32  `json:"halo_id"`
+	SkinFrameType    int16  `json:"skin_frame_type"`
+}
+
+func (q *Queries) UpdateProfileSelectedTank(ctx context.Context, arg UpdateProfileSelectedTankParams) error {
+	_, err := q.db.Exec(ctx, updateProfileSelectedTank,
+		arg.ProfileID,
+		arg.SelectedTankUuid,
+		arg.TankID,
+		arg.TankLevel,
+		arg.TankStrength,
+		arg.TankExt,
+		arg.HaloID,
+		arg.SkinFrameType,
 	)
 	return err
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,12 +39,12 @@ type scenarioInputSpec struct {
 }
 
 type scenarioSpec struct {
-	Name         string              `json:"name"`
-	MapID        int                 `json:"map_id"`
-	StartMS      int64               `json:"start_ms"`
-	EndMS        int64               `json:"end_ms"`
-	StepMS       int64               `json:"step_ms"`
-	Seed         int64               `json:"seed"`
+	Name         string `json:"name"`
+	MapID        int    `json:"map_id"`
+	StartMS      int64  `json:"start_ms"`
+	EndMS        int64  `json:"end_ms"`
+	StepMS       int64  `json:"step_ms"`
+	Seed         int64  `json:"seed"`
 	RNGOverrides *struct {
 		RandomFloats []float64 `json:"random_floats"`
 	} `json:"rng_overrides"`
@@ -65,13 +66,21 @@ type goldenTrace struct {
 	Frames   []goldenFrame `json:"frames"`
 }
 
+var (
+	tankTestCatOnce sync.Once
+	tankTestCat     *gamedata.Catalog
+	tankTestCatErr  error
+)
+
 func loadCatalogForTanks(t *testing.T) *gamedata.Catalog {
 	t.Helper()
-	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
-	if err != nil {
-		t.Fatalf("gamedata.Load: %v", err)
+	tankTestCatOnce.Do(func() {
+		tankTestCat, tankTestCatErr = gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	})
+	if tankTestCatErr != nil {
+		t.Fatalf("gamedata.Load: %v", tankTestCatErr)
 	}
-	return cat
+	return tankTestCat
 }
 
 func runGoldenDiffScenario(t *testing.T, cat *gamedata.Catalog, name string) {

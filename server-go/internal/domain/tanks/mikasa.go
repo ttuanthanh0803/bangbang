@@ -52,8 +52,81 @@ func NewMikasaBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *MikasaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.eNextCharge, &t.spaceNextCharge)
+func (t *MikasaBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *MikasaBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *MikasaBehavior) syncChargeSlot(self *arena.TankActor, slot int) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(slot)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: slot, SkillID: mikasaSlots[slot]}
+		self.Cooldowns.Set(slot, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	if slot == 1 {
+		cs.Charges.Available = t.eCount
+		if t.eNextCharge.Active {
+			cs.NextCharge.Set(t.eNextCharge.AtMS)
+		} else {
+			cs.NextCharge.Clear()
+		}
+	} else if slot == 2 {
+		cs.Charges.Available = t.spaceCount
+		if t.spaceNextCharge.Active {
+			cs.NextCharge.Set(t.spaceNextCharge.AtMS)
+		} else {
+			cs.NextCharge.Clear()
+		}
+	}
+}
+
+func (t *MikasaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range mikasaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncChargeSlot(self, 1)
+	t.syncChargeSlot(self, 2)
+}
+
+func (t *MikasaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sid, ok := mikasaSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next int64
+	switch slot {
+	case 1:
+		cnt = int8(t.eCount)
+		if t.eNextCharge.Active {
+			next = t.eNextCharge.AtMS
+		}
+	case 2:
+		cnt = int8(t.spaceCount)
+		if t.spaceNextCharge.Active {
+			next = t.spaceNextCharge.AtMS
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), uint64(max64(0, next)), uint32(self.ID))
+	return &pkt
 }
 
 func (t *MikasaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -89,11 +162,13 @@ func (t *MikasaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *MikasaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eNextCharge, &t.spaceNextCharge)
 	self.MP = rowInt(self.Stats, "iMp", 100)
 	t.hook = nil
 	t.dash = nil
 	t.ready = nil
 	t.reload = nil
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 352101)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	t.stepEnergy(a, self.ID, self.Generation, nowMS+1000)
@@ -130,8 +205,9 @@ func (t *MikasaBehavior) endReload(a *arena.Arena, self *arena.TankActor, nowMS 
 		return
 	}
 	t.reload = nil
-	startSlotCooldown(a, self, 352401, 10, 7000, nowMS)
+	self.SetCooldown(10, 352401, nowMS+self.SkillCooldown(a, 7000, 10))
 	removeBuffIDs(a, self, nowMS, 352404, 352405, 352407)
+	t.emitCD(a, self, 10)
 }
 
 func (t *MikasaBehavior) cleanseAll(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -186,22 +262,24 @@ func (t *MikasaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		for t.eCount < 3 && nowMS >= t.eNextCharge.AtMS {
 			t.eCount++
 			if t.eCount < 3 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 4000))
+				t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 4000, -1))
 			} else {
 				t.eNextCharge.Clear()
 			}
 		}
+		t.syncChargeSlot(self, 1)
 		t.emitCD(a, self, 1)
 	}
 	if t.spaceNextCharge.Active && nowMS >= t.spaceNextCharge.AtMS {
 		for t.spaceCount < 3 && nowMS >= t.spaceNextCharge.AtMS {
 			t.spaceCount++
 			if t.spaceCount < 3 {
-				t.spaceNextCharge.Set(t.spaceNextCharge.AtMS + skillCooldown(a, 4000))
+				t.spaceNextCharge.Set(t.spaceNextCharge.AtMS + self.SkillCooldown(a, 4000, -1))
 			} else {
 				t.spaceNextCharge.Clear()
 			}
 		}
+		t.syncChargeSlot(self, 2)
 		t.emitCD(a, self, 2)
 	}
 }
@@ -306,7 +384,7 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	ownerID := self.ID
 	switch slot {
 	case 0:
-		self.SetCooldown(0, 352100, nowMS+self.FireIntervalMS(a, nowMS))
+		self.SetCooldown(0, 352100, nowMS+self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 352100,
 			School:        combatmath.SchoolPhysical,
@@ -318,9 +396,10 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 1:
 		t.eCount--
 		if !t.eNextCharge.Active {
-			t.eNextCharge.Set(nowMS + skillCooldown(a, 4000))
+			t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 4000, -1))
 		}
-		self.SetCooldown(1, 352201, nowMS+skillCooldown(a, 1500))
+		t.syncChargeSlot(self, 1)
+		self.SetCooldown(1, 352201, nowMS+self.SkillCooldown(a, 1500, 1))
 		t.resource(a, self, -50, nowMS)
 		hook := &mikasaHook{generation: self.Generation, power: self.CombatStat(a, "iAttack", nowMS)}
 		t.hook = hook
@@ -335,18 +414,15 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 2:
 		t.spaceCount--
 		if !t.spaceNextCharge.Active {
-			t.spaceNextCharge.Set(nowMS + skillCooldown(a, 4000))
+			t.spaceNextCharge.Set(nowMS + self.SkillCooldown(a, 4000, -1))
 		}
-		self.SetCooldown(2, 352301, nowMS+skillCooldown(a, 1500))
+		t.syncChargeSlot(self, 2)
+		self.SetCooldown(2, 352301, nowMS+self.SkillCooldown(a, 1500, 2))
 		emitSkillScene(a, self, 352301, start, start, 0)
 		critical := self.HasBuff(352502, nowMS)
 		power := self.CombatStat(a, "iAttack", nowMS)
 		if critical {
 			power = decMulStr(a.DecCtx, power, "2")
-		}
-		var fury uint8
-		if critical {
-			fury = 1
 		}
 		for _, tgt := range areaEnemyTargets(a, self, start, 144, nowMS) {
 			stacks := 0
@@ -359,11 +435,11 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			}
 			factor := decAdd(a.DecCtx, pycompat.DecimalFromInt(1), decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.25"))
 			_, _ = self.Damage(a, tgt, decMul(a.DecCtx, power, factor), arena.DamageOptions{
-				School:       combatmath.SchoolPhysical,
-				SkillID:      352301,
-				Lifesteal:    pycompat.MustDecimal("0.5"),
-				InverseArmor: true,
-				FuryFlag:     fury,
+				School:          combatmath.SchoolPhysical,
+				SkillID:         352301,
+				Lifesteal:       pycompat.MustDecimal("0.5"),
+				InverseArmor:    true,
+				CriticalDisplay: critical,
 			}, nowMS)
 			nextStacks := stacks + 1
 			if nextStacks > 3 {
@@ -372,13 +448,19 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 352302, SourceID: self.ID, Stacks: nextStacks, HasStacks: true}, nowMS)
 		}
 	case 10:
+		wasMoving := self.Motion != nil
 		origin := self.PrepareDisplacement(a, nowMS, false, false)
+		stopped := wasMoving && self.Motion == nil
 		t.removeHookLine(a)
 		t.hook = nil
 		t.dash = nil
 		removeBuffIDs(a, self, nowMS, 352201, 352601)
 		t.cleanseAll(a, self, nowMS)
-		self.Position = origin
+		if stopped {
+			self.Position = origin
+		} else {
+			self.Position = req.Start
+		}
 		self.Motion = nil
 		self.ForcedUntil.Set(nowMS)
 		ready := &mikasaReady{dest: dest}
@@ -409,7 +491,9 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		emitSkillReadyScene(a, self, skillID, start, dest, 0)
 		self.SyncSpeed(a, nowMS)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 
@@ -421,7 +505,10 @@ func (t *MikasaBehavior) stepDash(a *arena.Arena, ownerID int, dash *mikasaDash,
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if dash.hits[key] {
 				continue

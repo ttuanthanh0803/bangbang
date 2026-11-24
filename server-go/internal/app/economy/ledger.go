@@ -70,7 +70,7 @@ func CurrencyLabel(currency string) string {
 	}
 }
 
-// CoinTypeToCurrency maps Sixcube coinType integers (1=cash/gold, 2=golden/silver, 3=gift/voucher).
+// CoinTypeToCurrency maps Sixcube coinType integers (1=cash/gold, 2=golden/silver, 3=gift/voucher, 4=honor, 5=crystal, 6=present_point).
 func CoinTypeToCurrency(coinType int) (string, error) {
 	switch coinType {
 	case 1:
@@ -79,12 +79,18 @@ func CoinTypeToCurrency(coinType int) (string, error) {
 		return CurrencySilver, nil
 	case 3:
 		return CurrencyVoucher, nil
+	case 4:
+		return CurrencyHonor, nil
+	case 5:
+		return CurrencyCrystal, nil
+	case 6:
+		return CurrencyPresentPoint, nil
 	default:
 		return "", fmt.Errorf("unsupported coinType %d", coinType)
 	}
 }
 
-// CurrencyToCoinType maps canonical/catalog currency identifiers to Sixcube coinType (1..3).
+// CurrencyToCoinType maps canonical/catalog currency identifiers to Sixcube coinType (1..6).
 func CurrencyToCoinType(cur string) int {
 	switch cur {
 	case CurrencyGold, "cash":
@@ -93,12 +99,18 @@ func CurrencyToCoinType(cur string) int {
 		return 2
 	case CurrencyVoucher, "gift":
 		return 3
+	case CurrencyHonor:
+		return 4
+	case CurrencyCrystal:
+		return 5
+	case CurrencyPresentPoint:
+		return 6
 	default:
 		return 0
 	}
 }
 
-// CatalogCurrencyToColumn converts normal_shop_catalog currency keys (cash/golden/gift) to DB names.
+// CatalogCurrencyToColumn converts normal_shop_catalog currency keys to DB column names.
 func CatalogCurrencyToColumn(key string) (string, error) {
 	switch key {
 	case "cash", CurrencyGold:
@@ -107,6 +119,12 @@ func CatalogCurrencyToColumn(key string) (string, error) {
 		return CurrencySilver, nil
 	case "gift", CurrencyVoucher:
 		return CurrencyVoucher, nil
+	case CurrencyHonor:
+		return CurrencyHonor, nil
+	case CurrencyCrystal:
+		return CurrencyCrystal, nil
+	case CurrencyPresentPoint:
+		return CurrencyPresentPoint, nil
 	default:
 		return "", fmt.Errorf("unsupported catalog currency %q", key)
 	}

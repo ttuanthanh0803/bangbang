@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/app/lobby"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/gamedata"
@@ -50,6 +52,7 @@ func dialWS(t *testing.T, ctx context.Context, srvURL, role string, cookies []*h
 	if err != nil {
 		t.Fatalf("dialWS(%s) failed: %v", role, err)
 	}
+	conn.SetReadLimit(protocol.MaxStreamBuffer)
 	// Expect initial 0x0000 Sixcube handshake.
 	typ, hs, err := conn.Read(ctx)
 	if err != nil || typ != websocket.MessageBinary || !bytes.Equal(hs, protocol.HandshakeBytes) {
@@ -470,4 +473,436 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 	if _, _, err := chatWS.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatalf("expected CHAT immediate close 1008 on logout, got %v (status=%d)", err, websocket.CloseStatus(err))
 	}
+}
+
+func encodeEconomyV1Frame(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, 2+len(raw))
+	binary.LittleEndian.PutUint16(body[:2], uint16(len(raw)))
+	copy(body[2:], raw)
+	return protocol.EncodeFrame(economy.MsgCEconomyV1Request, body)
+}
+
+func decodeEconomyV1Reply(t *testing.T, frames []protocol.Frame) map[string]any {
+	t.Helper()
+	for i := len(frames) - 1; i >= 0; i-- {
+		if frames[i].MsgID == economy.MsgSEconomyV1Reply {
+			body := frames[i].Payload
+			if len(body) < 2 {
+				t.Fatalf("truncated S60005")
+			}
+			var out map[string]any
+			if err := json.Unmarshal(body[2:], &out); err != nil {
+				t.Fatalf("unmarshal S60005: %v", err)
+			}
+			return out
+		}
+	}
+	t.Fatalf("missing S60005 in %d frames", len(frames))
+	return nil
+}
+
+func TestEconomyV1C60004AndLobbyGuardsE2EOverWebSocket(t *testing.T) {
+	t.Parallel()
+	pool, _, lobbySvc, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "econ_ws_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+
+	q := sqlcdb.New(pool)
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: alpha.profileID, Container: 3, Uuid: "ws-mat-1", TemplateID: 4050041, Count: 4, SlotNo: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: alpha.profileID, Container: 3, Uuid: "ws-chip-1", TemplateID: 3700002, Count: 2, SlotNo: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: alpha.profileID, Container: 5, Uuid: "ws-pet-1", TemplateID: 4100000, Count: 1, Level: 1, Exp: 0, SlotNo: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.UpsertBoosterProfile(ctx, sqlcdb.UpsertBoosterProfileParams{
+		ProfileID: alpha.profileID, StarterReceived: true, ActiveUuid: "ws-pet-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. C60004 preview + apply sell over live WebSocket.
+	sellIntent := map[string]any{
+		"kind": "sell",
+		"items": []map[string]any{{
+			"container": 3, "uuid": "ws-mat-1", "template_id": 4050041, "count": 4, "slot_no": 0, "quantity": 4,
+		}},
+	}
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, encodeEconomyV1Frame(t, map[string]any{
+		"v": 1, "request_id": "ws-p1", "operation_id": "ws-sell-1", "action": "preview", "intent": sellIntent,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	prevFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, economy.MsgSEconomyV1Reply)
+	prevRep := decodeEconomyV1Reply(t, prevFrames)
+	if prevRep["ok"] != true {
+		t.Fatalf("WS C60004 preview failed: %+v", prevRep)
+	}
+
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, encodeEconomyV1Frame(t, map[string]any{
+		"v": 1, "request_id": "ws-a1", "operation_id": "ws-sell-1", "action": "apply", "intent": sellIntent, "proof": prevRep["proof"],
+	})); err != nil {
+		t.Fatal(err)
+	}
+	appFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, economy.MsgSEconomyV1Reply)
+	appRep := decodeEconomyV1Reply(t, appFrames)
+	if appRep["ok"] != true || appRep["status"] != "committed" {
+		t.Fatalf("WS C60004 apply failed: %+v", appRep)
+	}
+
+	// 2. C558 solo PvE record query returns exact Python S1516 bytes.
+	w558 := protocol.NewWriter(4)
+	w558.WriteU32(304)
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(558, w558.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	recFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, 1516)
+	const wantS1516Hex = "300100000000000000000000000001"
+	if got := hex.EncodeToString(recFrames[len(recFrames)-1].Payload); got != wantS1516Hex {
+		t.Fatalf("S1516 hex mismatch: got %s, want %s", got, wantS1516Hex)
+	}
+
+	// 3. Create waiting room -> C60004 feed IS allowed in waiting room (matching economy_actions.py) and updates room BoosterAttack.
+	createFrame, _ := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "create", "request_id": "ew-c1",
+	})
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, createFrame)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	feedIntent := map[string]any{
+		"kind": "feed",
+		"helper": map[string]any{
+			"container": 5, "uuid": "ws-pet-1", "template_id": 4100000, "count": 1, "slot_no": 0,
+		},
+		"chips": []map[string]any{{
+			"container": 3, "uuid": "ws-chip-1", "template_id": 3700002, "count": 2, "slot_no": 1,
+		}},
+		"level": 1,
+		"exp":   0,
+	}
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, encodeEconomyV1Frame(t, map[string]any{
+		"v": 1, "request_id": "ws-fp1", "operation_id": "ws-feed-1", "action": "preview", "intent": feedIntent,
+	}))
+	feedPrev := decodeEconomyV1Reply(t, readFramesUntil(t, ctx, alpha.ws, alpha.dec, economy.MsgSEconomyV1Reply))
+	if feedPrev["ok"] != true {
+		t.Fatalf("waiting-room C60004 feed preview failed: %+v", feedPrev)
+	}
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, encodeEconomyV1Frame(t, map[string]any{
+		"v": 1, "request_id": "ws-fa1", "operation_id": "ws-feed-1", "action": "apply", "intent": feedIntent, "proof": feedPrev["proof"],
+	}))
+	feedApp := decodeEconomyV1Reply(t, readFramesUntil(t, ctx, alpha.ws, alpha.dec, economy.MsgSEconomyV1Reply))
+	if feedApp["ok"] != true || feedApp["status"] != "committed" {
+		t.Fatalf("waiting-room C60004 feed apply failed: %+v", feedApp)
+	}
+	rd, _ := lobbySvc.RoomHub().RoomFor(alpha.profileID)
+	if len(rd.Members) == 0 || rd.Members[0].Profile.BoosterAttack <= 0 {
+		t.Fatalf("expected waiting-room BoosterAttack updated after feed, got %+v", rd.Members)
+	}
+
+	// 4. Begin selection -> C60004 must be rejected with economy_phase, and C207 blocked once locked (C614).
+	wStart := protocol.NewWriter(5)
+	wStart.WriteU8(24)
+	wStart.WriteU32(uint32(alpha.profileID))
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
+
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, encodeEconomyV1Frame(t, map[string]any{
+		"v": 1, "request_id": "ws-ph1", "operation_id": "ws-phase-1", "action": "preview", "intent": sellIntent,
+	}))
+	phaseRep := decodeEconomyV1Reply(t, readFramesUntil(t, ctx, alpha.ws, alpha.dec, economy.MsgSEconomyV1Reply))
+	if phaseRep["ok"] != false || phaseRep["error"].(map[string]any)["code"] != "economy_phase" {
+		t.Fatalf("expected economy_phase during PhaseSelecting, got %+v", phaseRep)
+	}
+
+	wLock := protocol.NewWriter(4)
+	wLock.WriteU32(rd.View.RoomID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
+
+	// Send C207 after locked/loading -> must receive S1501 tip rejecting tank swap.
+	w207 := protocol.NewWriter(32)
+	w207.WritePString(fmt.Sprintf("char-%d-tank-10000001", alpha.profileID))
+	w207.WritePString("")
+	w207.WriteU8(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCTankSkin, w207.Bytes()))
+	tipFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSTip)
+	if len(tipFrames) == 0 {
+		t.Fatal("expected S1501 tip rejecting C207 after selection lock")
+	}
+}
+
+func TestCharactersAndSettingsOracleParity(t *testing.T) {
+	t.Parallel()
+	pool, _, _, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := connectGateAccount(t, ctx, srv.URL, "char_settings_u1", "password123")
+	defer func() { _ = client.ws.CloseNow() }()
+
+	// Verify starter Ash 2801001 in closet (container 4) + starter tanks.
+	closetItems, err := sqlcdb.New(pool).ListInventoryItemsByProfileAndContainer(ctx, sqlcdb.ListInventoryItemsByProfileAndContainerParams{
+		ProfileID: client.profileID,
+		Container: 4,
+	})
+	if err != nil || len(closetItems) == 0 || closetItems[0].TemplateID != 2801001 || closetItems[0].ExtFlag != 32 {
+		t.Fatalf("expected starter Ash 2801001 equipped in closet, got %+v err=%v", closetItems, err)
+	}
+
+	// 1. C79 -> S1036 exact Python struct.pack('<I', 0x105) = 05010000
+	c79Hex, _ := hex.DecodeString("05010000")
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSaveSettingFlags, c79Hex)); err != nil {
+		t.Fatalf("send C79: %v", err)
+	}
+	s1036 := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSSettingFlags)
+	if !bytes.Equal(s1036[len(s1036)-1].Payload, c79Hex) {
+		t.Fatalf("S1036 payload mismatch: got %x want %x", s1036[len(s1036)-1].Payload, c79Hex)
+	}
+
+	// 2. C88 -> S1047 exact Python bytes & validation (accept default, reject null skillSlot).
+	wantC88Bytes, _ := hex.DecodeString("29007b22736b696c6c536c6f74223a5b31302c312c322c345d2c226b6579426f617264536574223a5b5d7d")
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSaveCharOptions, wantC88Bytes)); err != nil {
+		t.Fatalf("send C88: %v", err)
+	}
+	s1047 := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSCharOptions)
+	if !bytes.Equal(s1047[len(s1047)-1].Payload, wantC88Bytes) {
+		t.Fatalf("S1047 payload mismatch: got %x want %x", s1047[len(s1047)-1].Payload, wantC88Bytes)
+	}
+
+	// 3. C75 Rename with NFD "A\u0301nh" -> NFC "Ánh", consuming 1 rename card (2600002), idempotent retry consumes 0.
+	if err := sqlcdb.New(pool).InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  client.profileID,
+		Container:  2,
+		Uuid:       "rename-card-1",
+		TemplateID: 2600002,
+		Count:      2,
+		SlotNo:     0,
+		CreateTime: int32(time.Now().Unix()),
+	}); err != nil {
+		t.Fatalf("insert rename card: %v", err)
+	}
+	c75Bytes, _ := hex.DecodeString("050041cc816e6800000000")
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRenameCharacter, c75Bytes)); err != nil {
+		t.Fatalf("send C75: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSCharacterData)
+
+	prof, err := sqlcdb.New(pool).GetProfileByID(ctx, client.profileID)
+	if err != nil || prof.Name != "Ánh" {
+		t.Fatalf("expected NFC name Ánh, got %q err=%v", prof.Name, err)
+	}
+	// Idempotent retry with same name must not consume second card.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRenameCharacter, c75Bytes)); err != nil {
+		t.Fatalf("send C75 retry: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSCharacterData)
+	bag2, err := sqlcdb.New(pool).ListInventoryItemsByProfileAndContainer(ctx, sqlcdb.ListInventoryItemsByProfileAndContainerParams{
+		ProfileID: client.profileID,
+		Container: 2,
+	})
+	if err != nil || len(bag2) != 1 || bag2[0].Count != 1 {
+		t.Fatalf("expected 1 rename card remaining after idempotent retry, got %+v err=%v", bag2, err)
+	}
+
+	// 4. Invalid C88 (null skillSlot) is rejected without mutating saved setting.
+	badC88 := protocol.NewWriter(32)
+	badC88.WritePString(`{"skillSlot":null,"keyBoardSet":[]}`)
+	_ = client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSaveCharOptions, badC88.Bytes()))
+	_, _, readErr := client.ws.Read(ctx)
+	if readErr == nil {
+		t.Fatal("expected wsbridge guard to reject null skillSlot in C88")
+	}
+}
+
+func TestDeferredGuildOpcodesE2E(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := connectGateAccount(t, ctx, srv.URL, "guild_deferred_u1", "password123")
+	defer func() { _ = client.ws.CloseNow() }()
+
+	const wantTipMsg = "Nhánh này chưa được mở trong bản Guild hiện tại."
+	deferredOps := []uint16{70, 71, 671, 673, 674, 675, 676}
+
+	for _, mid := range deferredOps {
+		if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(mid, nil)); err != nil {
+			t.Fatalf("write C%d: %v", mid, err)
+		}
+		frames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSTip)
+		tipFrame := frames[len(frames)-1]
+
+		r := protocol.NewReader(tipFrame.Payload)
+		reqID, err := r.ReadU32()
+		if err != nil {
+			t.Fatalf("C%d tip ReadU32 reqID: %v", mid, err)
+		}
+		code, err := r.ReadI32()
+		if err != nil {
+			t.Fatalf("C%d tip ReadI32 code: %v", mid, err)
+		}
+		count, err := r.ReadU16()
+		if err != nil {
+			t.Fatalf("C%d tip ReadU16 count: %v", mid, err)
+		}
+		msg, err := r.ReadString(512, false)
+		if err != nil {
+			t.Fatalf("C%d tip ReadString msg: %v", mid, err)
+		}
+		if r.Remaining() != 0 {
+			t.Fatalf("C%d tip trailing bytes: %d", mid, r.Remaining())
+		}
+		if reqID != uint32(mid) || code != 3997 || count != 1 || msg != wantTipMsg {
+			t.Fatalf("C%d tip = (reqID=%d, code=%d, count=%d, msg=%q), want (%d, 3997, 1, %q)",
+				mid, reqID, code, count, msg, mid, wantTipMsg)
+		}
+	}
+
+	// Verify connection remains healthy (no 1008 disconnect) by sending C61 ping -> S1003.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPing, nil)); err != nil {
+		t.Fatalf("write C61 after deferred guild ops: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSPingReply)
+}
+
+func TestLobbyWorldBossAndBuyThewEndToEnd(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := connectGateAccount(t, ctx, srv.URL, "wb_e2e_player", "password123")
+	defer func() { _ = client.ws.CloseNow() }()
+
+	// 1. C78 Buy PvE Stamina -> S1039 + S1027 (100 -> 200 thew, thewBuy=1).
+	buyPayload := make([]byte, 10)
+	binary.LittleEndian.PutUint16(buyPayload[0:2], 1)
+	binary.LittleEndian.PutUint32(buyPayload[2:6], 1)
+	binary.LittleEndian.PutUint32(buyPayload[6:10], 1)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(78, buyPayload)); err != nil {
+		t.Fatalf("write C78: %v", err)
+	}
+	frames78 := readFramesUntil(t, ctx, client.ws, client.dec, 1027)
+	var saw1039, saw1027 bool
+	for _, fr := range frames78 {
+		if fr.MsgID == protocol.MsgSCurrencyUpdate {
+			saw1039 = true
+		}
+		if fr.MsgID == 1027 {
+			saw1027 = true
+			if len(fr.Payload) != 12 || binary.LittleEndian.Uint32(fr.Payload[0:4]) != 200 || binary.LittleEndian.Uint32(fr.Payload[4:8]) != 1 {
+				t.Fatalf("unexpected S1027 payload: %x", fr.Payload)
+			}
+		}
+	}
+	if !saw1039 || !saw1027 {
+		t.Fatalf("missing S1039/S1027 after C78: 1039=%v 1027=%v", saw1039, saw1027)
+	}
+
+	// 2. C60002 World Boss metadata -> S1951 + S1952 + S60003.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(60002, []byte{1})); err != nil {
+		t.Fatalf("write C60002: %v", err)
+	}
+	framesMeta := readFramesUntil(t, ctx, client.ws, client.dec, 60003)
+	if framesMeta[len(framesMeta)-1].MsgID != 60003 {
+		t.Fatalf("expected S60003 frame")
+	}
+
+	// 3. C556 World Boss UI open -> S1951 + S1952, then C557 close.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(556, nil)); err != nil {
+		t.Fatalf("write C556: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, 1952)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(557, nil)); err != nil {
+		t.Fatalf("write C557: %v", err)
+	}
+
+	// 4. C350 Enter World Boss -> S1705 (mapID=40002, roomType=7).
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(350, nil)); err != nil {
+		t.Fatalf("write C350: %v", err)
+	}
+	frames350 := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSStartGame)
+	startFrame := frames350[len(frames350)-1]
+	mapID := binary.LittleEndian.Uint32(startFrame.Payload[4:8])
+	roomType := startFrame.Payload[8]
+	if mapID != 40002 || roomType != 7 {
+		t.Fatalf("expected S1705 mapID=40002 roomType=7, got mapID=%d roomType=%d", mapID, roomType)
+	}
+}
+
+func TestLobbySoloPvEC304EndToEnd(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, srv, _ := setupRoomsTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := connectGateAccount(t, ctx, srv.URL, "pve_c304_player", "password123")
+	defer func() { _ = client.ws.CloseNow() }()
+
+	// 1. Locked map 204 -> S1004 Tip.
+	lockedBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lockedBuf, 204)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(304, lockedBuf)); err != nil {
+		t.Fatalf("write C304 locked: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSTip)
+
+	// 2. Unlocked map 201 -> S1700 (roomType=4) + S1705 (mapID=201, roomType=4).
+	okBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(okBuf, 201)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(304, okBuf)); err != nil {
+		t.Fatalf("write C304 201: %v", err)
+	}
+	frames304 := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSStartGame)
+	var saw1700 bool
+	for _, fr := range frames304 {
+		if fr.MsgID == protocol.MsgSEnterRoomOK {
+			saw1700 = true
+		}
+	}
+	if !saw1700 {
+		t.Fatalf("missing S1700 before S1705 on C304")
+	}
+	startFrame := frames304[len(frames304)-1]
+	sceneID := binary.LittleEndian.Uint32(startFrame.Payload[0:4])
+	mapID := binary.LittleEndian.Uint32(startFrame.Payload[4:8])
+	roomType := startFrame.Payload[8]
+	if mapID != 201 || roomType != 4 {
+		t.Fatalf("expected S1705 mapID=201 roomType=4, got mapID=%d roomType=%d", mapID, roomType)
+	}
+
+	// 3. C552 SceneReady -> S1564 battle scene.
+	w552 := protocol.NewWriter(4)
+	w552.WriteU32(sceneID)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes())); err != nil {
+		t.Fatalf("write C552: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSBattleScene)
+
+	// 4. C215 LeaveBattle -> S1707 ReturnLobby.
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleLeave, w552.Bytes())); err != nil {
+		t.Fatalf("write C215: %v", err)
+	}
+	_ = readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSReturnLobby)
 }

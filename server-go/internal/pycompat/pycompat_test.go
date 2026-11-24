@@ -41,23 +41,23 @@ type pycompatVectors struct {
 	DamageAmount []struct {
 		Name   string `json:"name"`
 		Params struct {
-			Raw                      string   `json:"raw"`
-			School                   string   `json:"school"`
-			Armor                    string   `json:"armor"`
-			ReductionPct             string   `json:"reduction_pct"`
-			ReductionFlat            string   `json:"reduction_flat"`
-			PenetrationPct           string   `json:"penetration_pct"`
-			PenetrationFlat          string   `json:"penetration_flat"`
-			SourceConditionMult      string   `json:"source_condition_multiplier"`
-			TargetClassMult          string   `json:"target_class_multiplier"`
-			OutgoingBonus            string   `json:"outgoing_bonus"`
-			IncomingBonus            string   `json:"incoming_bonus"`
-			Reductions               []string `json:"reductions"`
-			Critical                 bool     `json:"critical"`
-			CanCritical              bool     `json:"can_critical"`
-			CriticalMultiplier       string   `json:"critical_multiplier"`
-			InverseArmor             bool     `json:"inverse_armor"`
-			ArmorConstant            string   `json:"armor_constant"`
+			Raw                 string   `json:"raw"`
+			School              string   `json:"school"`
+			Armor               string   `json:"armor"`
+			ReductionPct        string   `json:"reduction_pct"`
+			ReductionFlat       string   `json:"reduction_flat"`
+			PenetrationPct      string   `json:"penetration_pct"`
+			PenetrationFlat     string   `json:"penetration_flat"`
+			SourceConditionMult string   `json:"source_condition_multiplier"`
+			TargetClassMult     string   `json:"target_class_multiplier"`
+			OutgoingBonus       string   `json:"outgoing_bonus"`
+			IncomingBonus       string   `json:"incoming_bonus"`
+			Reductions          []string `json:"reductions"`
+			Critical            bool     `json:"critical"`
+			CanCritical         bool     `json:"can_critical"`
+			CriticalMultiplier  string   `json:"critical_multiplier"`
+			InverseArmor        bool     `json:"inverse_armor"`
+			ArmorConstant       string   `json:"armor_constant"`
 		} `json:"params"`
 		Expected string `json:"expected"`
 	} `json:"damage_amount"`

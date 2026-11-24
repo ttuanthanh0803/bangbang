@@ -20,15 +20,34 @@ func newHuluBehavior(_ *gamedata.Catalog) *HuluBehavior {
 	return &HuluBehavior{}
 }
 
+func (h *HuluBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (h *HuluBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range huluSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (h *HuluBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
 	if sid, ok := huluSlots[slot]; ok {
-		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
 		return &pkt
 	}
 	return nil
 }
 
 func (h *HuluBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	h.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 311101, SourceID: self.ID}, nowMS)
 	h.queuePassive(a, self, self.Generation, nowMS+3000)
 }
@@ -60,10 +79,11 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	dest := ptFromInt(req.Dest)
 	var target *arena.TankActor
 	if slot == 1 {
-		target = findAllyTargetActor(a, self, req.TargetID, 480, true, nowMS)
-		if target == nil {
+		t, ok := a.Actor(req.TargetID)
+		if !ok || !t.Alive || t.Camp != self.Camp || geometry.Dist(start, t.PositionAt(nowMS)) > 480 {
 			return false
 		}
+		target = t
 	} else {
 		if !a.Map.Inside(dest) || (slot == 0 && start == dest) {
 			return false
@@ -83,7 +103,10 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if a.ActiveCaster != self {
+		emitCooldownSlot(a, self, skillID, slot, -1, self.CooldownEnd(slot), 0, false)
+	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 311100,
@@ -112,24 +135,33 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				if !ok || !tgt.Alive || tgt.Generation != tgen || tgt.BuffVersion(311201) != ver {
 					return
 				}
-				var rem *apd.Decimal
-				for _, sh := range tgt.Shields {
+				shieldIdx := -1
+				for idx, sh := range tgt.Shields {
 					if sh.ShieldID == "311201" && sh.ExpiresMS >= dueMS {
-						rem = sh.Remaining
+						shieldIdx = idx
 						break
 					}
 				}
-				if rem == nil || rem.Sign() <= 0 {
+				if shieldIdx < 0 {
 					return
 				}
+				origRem := tgt.Shields[shieldIdx].Remaining
 				conv := convAmt
-				if rem.Cmp(conv) < 0 {
-					conv = rem
+				if origRem.Cmp(conv) < 0 {
+					conv = origRem
+				}
+				nextRem, err := ar.Calc.Quantize(decSub(ar.DecCtx, origRem, conv))
+				if err == nil {
+					tgt.Shields[shieldIdx].Remaining = nextRem
 				}
 				_, _ = tgt.RestoreHP(ar, conv, tgt, dueMS)
-				if conv.Cmp(rem) == 0 {
+				if conv.Cmp(origRem) == 0 {
 					tgt.RemoveBuffByTemplate(ar, 311201, dueMS)
 				}
+				ar.QueueSceneUpdate().Shields = append(ar.QueueSceneUpdate().Shields, arena.ValueEvent{
+					Owner: uint32(tgt.ID),
+					Value: tgt.ActiveShieldCeil(dueMS),
+				})
 			})
 		}
 		target.AddBuffShield(a, 311201, decMulStr(a.DecCtx, power, "2.25"), self, 0, false, nowMS)
@@ -155,6 +187,8 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
 			summon.MaxHP = hp
 			summon.HP = hp
+			summon.LastSpeed = 0
+			summon.LastInterval = 1000
 			for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
 				summon.Stats[k] = self.CombatStat(a, k, nowMS).String()
 			}
@@ -162,6 +196,9 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			summon.Stats["iSpeed"] = "0"
 			summon.Stats["iFireInterv"] = "1000"
 			summon.Stats["nFireRange"] = "360"
+			sp := intPoint(dest)
+			hpCeil, _ := a.DecCtx.CeilInt64(hp)
+			a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(summon.ID), 20017, int16(sp.X), int16(sp.Y), int32(hpCeil), uint8(summon.Camp), int32(hpCeil), uint32(self.ID)))
 		}
 	}
 	return true
@@ -206,6 +243,10 @@ type huluTurretBehavior struct {
 
 func (t *huluTurretBehavior) RejectBuff(_ *arena.Arena, _ *arena.TankActor, spec arena.BuffSpec, _ int64) bool {
 	return spec.TemplateID == 50353
+}
+
+func (t *huluTurretBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, _ int64) {
+	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
 }
 
 func (t *huluTurretBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {

@@ -30,16 +30,17 @@ type HubConfig struct {
 }
 
 type peerRecord struct {
-	profileID   int64
-	generation  string
-	public      PeerPublic
-	profile     PeerProfile
-	connected   bool
-	sequence    int64
-	events      []PeerEvent
-	needsResync bool
-	reqOrder    []string
-	requests    map[string]cachedCommandReply
+	profileID      int64
+	generation     string
+	public         PeerPublic
+	profile        PeerProfile
+	primaryProfile PeerProfile
+	connected      bool
+	sequence       int64
+	events         []PeerEvent
+	needsResync    bool
+	reqOrder       []string
+	requests       map[string]cachedCommandReply
 }
 
 type cachedCommandReply struct {
@@ -223,18 +224,20 @@ func (h *Hub) Register(profile PeerProfile) (string, error) {
 		profile.Status = "lobby"
 	}
 	peer := &peerRecord{
-		profileID:  profile.ProfileID,
-		generation: gen,
-		public:     profile.Public(),
-		profile:    profile.Clone(),
-		connected:  true,
-		sequence:   h.sequence,
-		requests:   make(map[string]cachedCommandReply),
+		profileID:      profile.ProfileID,
+		generation:     gen,
+		public:         profile.Public(),
+		profile:        profile.Clone(),
+		primaryProfile: profile.Clone(),
+		connected:      true,
+		sequence:       h.sequence,
+		requests:       make(map[string]cachedCommandReply),
 	}
 	h.peers[profile.ProfileID] = peer
 
 	if roomID, ok := h.membership[profile.ProfileID]; ok {
 		if room := h.rooms[roomID]; room != nil {
+			now := h.clk.Now()
 			for _, s := range humanSeats(room) {
 				if s.accountID == profile.ProfileID {
 					s.connected = true
@@ -243,8 +246,22 @@ func (h *Hub) Register(profile PeerProfile) (string, error) {
 					if room.phase == PhaseWaiting {
 						s.public = peer.public
 						s.profile = peer.profile.Clone()
+					} else {
+						// Preserve match-selected tank on reconnect during Selecting/Loading/Battle.
+						peer.profile.TankID = s.profile.TankID
+						peer.profile.TankLevel = s.profile.TankLevel
+						peer.profile.TankStrength = s.profile.TankStrength
+						peer.profile.ExternalID = s.profile.ExternalID
+						peer.profile.HaloID = s.profile.HaloID
+						peer.profile.SkinFrameType = s.profile.SkinFrameType
+						peer.profile.MatchTankUUID = s.profile.MatchTankUUID
+						peer.public = peer.profile.Public()
+						s.public = peer.public
+						s.profile = peer.profile.Clone()
 					}
-					break
+				} else if !s.connected && s.graceReported && s.disconnectedAt != nil && !now.Before(s.disconnectedAt.Add(h.reconnectGrace)) {
+					// Re-enable Sweep emission for any offline peer whose grace was skipped while all humans were disconnected.
+					s.graceReported = false
 				}
 			}
 			h.broadcastRoomLocked(room, PeerEvent{
@@ -273,11 +290,17 @@ func (h *Hub) UpdatePeer(profileID int64, generation string, prof PeerProfile) e
 	}
 	oldPublic := peer.public
 	oldStatus := peer.profile.Status
-	peer.profile = prof.Clone()
-	peer.public = prof.Public()
+	peer.primaryProfile = prof.Clone()
 
-	if roomID, ok := h.membership[profileID]; ok {
-		if room := h.rooms[roomID]; room != nil && room.phase == PhaseWaiting {
+	roomID, inRoom := h.membership[profileID]
+	var room *roomRecord
+	if inRoom {
+		room = h.rooms[roomID]
+	}
+	if room == nil || room.phase == PhaseWaiting {
+		peer.profile = prof.Clone()
+		peer.public = prof.Public()
+		if room != nil {
 			changed := oldPublic != peer.public
 			for _, s := range humanSeats(room) {
 				if s.accountID == profileID {
@@ -290,6 +313,18 @@ func (h *Hub) UpdatePeer(profileID int64, generation string, prof PeerProfile) e
 				h.changedLocked(room, "member_changed", profileID, false)
 			}
 		}
+	} else {
+		// Preserve active match tank selection/UUID while refreshing non-tank metadata (ELO, BoosterAttack, Name, etc.).
+		updated := prof.Clone()
+		updated.TankID = peer.profile.TankID
+		updated.TankLevel = peer.profile.TankLevel
+		updated.TankStrength = peer.profile.TankStrength
+		updated.ExternalID = peer.profile.ExternalID
+		updated.HaloID = peer.profile.HaloID
+		updated.SkinFrameType = peer.profile.SkinFrameType
+		updated.MatchTankUUID = peer.profile.MatchTankUUID
+		peer.profile = updated
+		peer.public = updated.Public()
 	}
 	if oldPublic != peer.public || oldStatus != peer.profile.Status {
 		h.broadcastPresenceLocked()
@@ -318,6 +353,7 @@ func (h *Hub) UpdateWaitingPlayer(profileID int64, generation string, prof PeerP
 	}
 	oldPublic := peer.public
 	peer.profile = prof.Clone()
+	peer.primaryProfile = prof.Clone()
 	peer.public = prof.Public()
 	for _, s := range humanSeats(room) {
 		if s.accountID == profileID {
@@ -481,7 +517,18 @@ func (h *Hub) Leave(profileID int64, generation string) error {
 func (h *Hub) Detach(profileID int64, generation, reason string) *RoomView {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.detachLocked(profileID, generation, reason, false)
+}
 
+// DetachIfDisconnected removes profileID only if their room seat is still disconnected,
+// preventing a race between Sweep() grace-expiry and a concurrent WS reconnect.
+func (h *Hub) DetachIfDisconnected(profileID int64, reason string) *RoomView {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.detachLocked(profileID, "", reason, true)
+}
+
+func (h *Hub) detachLocked(profileID int64, generation, reason string, onlyIfDisconnected bool) *RoomView {
 	if _, err := h.requirePeerLocked(profileID, generation, false); err != nil {
 		return nil
 	}
@@ -494,6 +541,18 @@ func (h *Hub) Detach(profileID int64, generation, reason string) *RoomView {
 		delete(h.membership, profileID)
 		return nil
 	}
+	if onlyIfDisconnected {
+		stillDisconnected := false
+		for _, s := range humanSeats(room) {
+			if s.accountID == profileID {
+				stillDisconnected = !s.connected
+				break
+			}
+		}
+		if !stillDisconnected {
+			return nil
+		}
+	}
 	if reason == "" {
 		reason = "left"
 	}
@@ -503,9 +562,13 @@ func (h *Hub) Detach(profileID int64, generation, reason string) *RoomView {
 	}
 	if room.phase == PhaseSelecting {
 		room.phase = PhaseWaiting
+		room.selectionDeadline = time.Time{}
 		room.selectionID = ""
 		room.locked = make(map[int64]bool)
 		room.runtimeIDs = nil
+		for _, s := range humanSeats(room) {
+			h.restorePeerPrimaryLocked(s.accountID)
+		}
 		h.broadcastRoomLocked(room, PeerEvent{
 			Kind:      "selection_cancelled",
 			RoomID:    room.roomID,
@@ -556,7 +619,7 @@ func (h *Hub) ListRooms() []RoomView {
 			ids = append(ids, id)
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	sort.SliceStable(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out := make([]RoomView, 0, len(ids))
 	for _, id := range ids {
 		out = append(out, h.publicRoomLocked(h.rooms[id]))
@@ -796,7 +859,7 @@ func (h *Hub) ClaimRankGroups() []RankReservation {
 	for _, e := range h.queue {
 		pending = append(pending, *e)
 	}
-	sort.Slice(pending, func(i, j int) bool {
+	sort.SliceStable(pending, func(i, j int) bool {
 		if !pending[i].queuedAt.Equal(pending[j].queuedAt) {
 			return pending[i].queuedAt.Before(pending[j].queuedAt)
 		}
@@ -937,16 +1000,21 @@ func (h *Hub) CreateRanked(reservationID string, cfg RoomConfig, botList []BotSp
 	h.rooms[room.roomID] = room
 	for _, p := range peers {
 		h.membership[p.profileID] = room.roomID
+	}
+	// Transition immediately into prebattle tank selection before releasing reservation.
+	if err := h.startSelectionLocked(room, room.ownerID); err != nil {
+		delete(h.rooms, room.roomID)
+		for _, p := range peers {
+			delete(h.membership, p.profileID)
+		}
+		return RoomData{}, err
+	}
+	for _, p := range peers {
 		delete(h.reserved, p.profileID)
 		h.emitLocked(p.profileID, PeerEvent{Kind: "queue_changed"})
 	}
 	delete(h.reservations, reservationID)
 	h.changedLocked(room, "rank_matched", room.ownerID, false)
-
-	// Transition immediately into prebattle tank selection.
-	if err := h.startSelectionLocked(room, room.ownerID); err != nil {
-		return RoomData{}, err
-	}
 	return h.roomDataLocked(room), nil
 }
 
@@ -1018,7 +1086,7 @@ func (h *Hub) sweepLocked(advanceBarriers bool) ([]SweepAction, []BarrierResult)
 	for id := range h.rooms {
 		roomIDs = append(roomIDs, id)
 	}
-	sort.Slice(roomIDs, func(i, j int) bool { return roomIDs[i] < roomIDs[j] })
+	sort.SliceStable(roomIDs, func(i, j int) bool { return roomIDs[i] < roomIDs[j] })
 
 	for _, id := range roomIDs {
 		room := h.rooms[id]
@@ -1029,16 +1097,18 @@ func (h *Hub) sweepLocked(advanceBarriers bool) ([]SweepAction, []BarrierResult)
 			h.enterLoadingLocked(room)
 			actions = append(actions, SweepAction{Kind: "loading_started", RoomID: room.roomID})
 		}
-		if advanceBarriers && room.phase == PhaseLoading && !room.barrierOpened &&
-			!now.Before(room.loadingStartedAt.Add(h.loadingTimeout)) {
+		if advanceBarriers && room.phase == PhaseLoading && !room.barrierOpened {
 			hasConnected := false
+			allReady := true
 			for _, s := range humanSeats(room) {
 				if s.connected {
 					hasConnected = true
-					break
+					if !room.readyHumans[s.accountID] {
+						allReady = false
+					}
 				}
 			}
-			if hasConnected {
+			if hasConnected && (allReady || !now.Before(room.loadingStartedAt.Add(h.loadingTimeout))) {
 				res := h.openBarrierLocked(room)
 				openedBarriers = append(openedBarriers, res)
 				cp := res
@@ -1097,6 +1167,7 @@ func BuildBotSpecs(
 		Name:     roomName,
 		MapID:    mapID,
 		Mode:     modeInt,
+		ModeKey:  eff.Mode,
 		RoomType: roomType,
 		Ranked:   isRanked,
 		Camp:     1,
@@ -1121,7 +1192,7 @@ func BuildBotSpecs(
 			elo = ranked.BotSeedRating(ownerRating)
 		}
 		sec := ranked.SectionForRating(elo)
-		return BotSpec{
+		spec := BotSpec{
 			TankID:        desc.ID,
 			Name:          desc.Name,
 			Level:         36,
@@ -1134,6 +1205,23 @@ func BuildBotSpecs(
 			Camp:          camp,
 			Side:          side,
 		}
+		if cosCat, err := bots.DefaultCosmeticCatalog(); err == nil && cosCat != nil {
+			botState := &bots.BotCosmeticState{
+				TankID: desc.ID,
+			}
+			rng := bots.NewCosmeticSeededRNG(int64(desc.ID*1000 + idx*37))
+			if err := bots.Roll(cosCat, botState, rng, false); err == nil {
+				if botState.Avatar > 0 {
+					spec.AvatarID = botState.Avatar
+				}
+				if botState.TankExt > 0 {
+					spec.TankExternal = botState.TankExt
+				}
+				spec.HaloID = botState.HaloID
+				spec.DecorateID = botState.DecorateID
+			}
+		}
+		return spec
 	}
 	for _, lvl := range eff.Allies {
 		specs = append(specs, makeSpec(lvl, 1, "allies"))
@@ -1153,7 +1241,7 @@ func BuildSingleBotSpec(level, camp, seq int, catalog *gamedata.Catalog) BotSpec
 	if camp == 1 {
 		side = "allies"
 	}
-	return BotSpec{
+	spec := BotSpec{
 		TankID:        desc.ID,
 		Name:          desc.Name,
 		Level:         36,
@@ -1166,6 +1254,23 @@ func BuildSingleBotSpec(level, camp, seq int, catalog *gamedata.Catalog) BotSpec
 		Camp:          camp,
 		Side:          side,
 	}
+	if cosCat, err := bots.DefaultCosmeticCatalog(); err == nil && cosCat != nil {
+		botState := &bots.BotCosmeticState{
+			TankID: desc.ID,
+		}
+		rng := bots.NewCosmeticSeededRNG(int64(desc.ID*1000 + seq*37))
+		if err := bots.Roll(cosCat, botState, rng, false); err == nil {
+			if botState.Avatar > 0 {
+				spec.AvatarID = botState.Avatar
+			}
+			if botState.TankExt > 0 {
+				spec.TankExternal = botState.TankExt
+			}
+			spec.HaloID = botState.HaloID
+			spec.DecorateID = botState.DecorateID
+		}
+	}
+	return spec
 }
 
 func resolveTankExternal(catalog *gamedata.Catalog, tankID, level int) int {
@@ -1457,15 +1562,22 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 	}
 	switch req.Action {
 	case "ready":
+		readyVal := true
+		if req.Ready != nil {
+			readyVal = *req.Ready
+		}
 		for _, s := range humanSeats(room) {
 			if s.accountID == profileID {
-				s.ready = *req.Ready
+				s.ready = readyVal
 				break
 			}
 		}
 		h.changedLocked(room, "ready", profileID, false)
 		return nil
 	case "team":
+		if req.Camp == nil {
+			return newRoomError("invalid_camp", "Phe không hợp lệ.")
+		}
 		target := profileID
 		if req.AccountID != nil {
 			target = *req.AccountID
@@ -1503,15 +1615,27 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 	}
 	switch req.Action {
 	case "kick", "remove_bot":
-		seat := room.seats[*req.Slot]
-		if seat == nil || seat.accountID != *req.ExpectedAccountID {
+		var seat *seatRecord
+		if req.Slot != nil {
+			if *req.Slot >= 0 && *req.Slot < len(room.seats) {
+				seat = room.seats[*req.Slot]
+			}
+		} else if req.ExpectedAccountID != nil {
+			for _, s := range room.seats {
+				if s != nil && s.accountID == *req.ExpectedAccountID {
+					seat = s
+					break
+				}
+			}
+		}
+		if seat == nil || (req.ExpectedAccountID != nil && seat.accountID != *req.ExpectedAccountID) {
 			return newRoomError("occupant_changed", "Vị trí này đã đổi người. Hãy kiểm tra lại.")
 		}
-		if req.Action == "remove_bot" {
+		if req.Action == "remove_bot" || seat.kind == SeatBot {
 			if seat.kind != SeatBot {
 				return newRoomError("not_a_bot", "Vị trí này đang có người chơi.")
 			}
-			room.seats[*req.Slot] = nil
+			room.seats[seat.slot] = nil
 			h.changedLocked(room, "bot_removed", profileID, true)
 			return nil
 		}
@@ -1521,11 +1645,14 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 		h.leaveLocked(seat.accountID, room, "kicked", profileID)
 		return nil
 	case "add_bot":
+		if req.Camp == nil {
+			return newRoomError("invalid_camp", "Phe không hợp lệ.")
+		}
 		slot, ok := emptySlotLocked(room, *req.Camp, false)
 		if !ok {
 			return newRoomError("room_full", "Phe này đã đủ 5 vị trí.")
 		}
-		if addBotSpec == nil || addBotSpec.TankLevel != *req.Level {
+		if req.Level == nil || addBotSpec == nil || addBotSpec.TankLevel != *req.Level {
 			return newRoomError("bot_not_prepared", "Server chưa chuẩn bị cấu hình bot.")
 		}
 		cp := *addBotSpec
@@ -1538,6 +1665,9 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 		h.changedLocked(room, "bot_added", profileID, true)
 		return nil
 	case "bot_policy":
+		if req.Camp == nil {
+			return newRoomError("invalid_camp", "Phe không hợp lệ.")
+		}
 		room.config.BotAICamps[*req.Camp] = req.BotAI
 		h.changedLocked(room, "bot_policy", profileID, true)
 		return nil
@@ -1649,6 +1779,7 @@ func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, acto
 	room.seats[slot] = nil
 	delete(room.locked, profileID)
 	delete(h.membership, profileID)
+	h.restorePeerPrimaryLocked(profileID)
 	h.emitLocked(profileID, PeerEvent{
 		Kind:      "room_left",
 		RoomID:    room.roomID,
@@ -1662,7 +1793,7 @@ func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, acto
 		return
 	}
 	if room.ownerID == profileID {
-		sort.Slice(rem, func(i, j int) bool {
+		sort.SliceStable(rem, func(i, j int) bool {
 			if !rem[i].joined.Equal(rem[j].joined) {
 				return rem[i].joined.Before(rem[j].joined)
 			}
@@ -1679,11 +1810,39 @@ func (h *Hub) deleteRoomLocked(room *roomRecord) {
 		if h.membership[s.accountID] == room.roomID {
 			delete(h.membership, s.accountID)
 		}
+		h.restorePeerPrimaryLocked(s.accountID)
 	}
 	for id, inv := range h.invites {
 		if inv.roomID == room.roomID {
 			delete(h.invites, id)
 			h.emitLocked(inv.toID, PeerEvent{Kind: "invitation_changed"})
+		}
+	}
+}
+
+func (h *Hub) restorePeerPrimaryLocked(profileID int64) {
+	peer := h.peers[profileID]
+	if peer == nil {
+		return
+	}
+	if peer.primaryProfile.ProfileID != 0 {
+		status := peer.profile.Status
+		peer.profile = peer.primaryProfile.Clone()
+		peer.profile.MatchTankUUID = ""
+		if status != "" {
+			peer.profile.Status = status
+		}
+		peer.public = peer.profile.Public()
+	}
+	if rid, ok := h.membership[profileID]; ok {
+		if room := h.rooms[rid]; room != nil && room.phase == PhaseWaiting {
+			for _, s := range humanSeats(room) {
+				if s.accountID == profileID {
+					s.public = peer.public
+					s.profile = peer.profile.Clone()
+					break
+				}
+			}
 		}
 	}
 }
@@ -1766,7 +1925,7 @@ func (h *Hub) snapshotLocked(p *peerRecord, requestID, action string, ok bool, e
 			pids = append(pids, pid)
 		}
 	}
-	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	sort.SliceStable(pids, func(i, j int) bool { return pids[i] < pids[j] })
 	online := make([]OnlinePeerView, 0, len(pids))
 	for _, pid := range pids {
 		other := h.peers[pid]
@@ -1837,6 +1996,16 @@ func (h *Hub) snapshotLocked(p *peerRecord, requestID, action string, ok bool, e
 		ServerTimeMS: now.UnixMilli(),
 		Error:        err,
 	}
+}
+
+// IsInQueue reports whether profileID is currently in a ranked matchmaking queue or reservation.
+func (h *Hub) IsInQueue(profileID int64) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.reserved[profileID] != "" || h.queue[profileID] != nil
 }
 
 func (h *Hub) publicRoomLocked(room *roomRecord) RoomView {
@@ -1941,7 +2110,7 @@ func (h *Hub) roomDataLocked(room *roomRecord) RoomData {
 			lockedIDs = append(lockedIDs, id)
 		}
 	}
-	sort.Slice(lockedIDs, func(i, j int) bool { return lockedIDs[i] < lockedIDs[j] })
+	sort.SliceStable(lockedIDs, func(i, j int) bool { return lockedIDs[i] < lockedIDs[j] })
 
 	var remMS int64
 	if !room.selectionDeadline.IsZero() {

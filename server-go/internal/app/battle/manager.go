@@ -56,24 +56,30 @@ type ManagerConfig struct {
 
 // SoloMatchRequest specifies parameters for launching a 1v1 solo match against a bot/NPC.
 type SoloMatchRequest struct {
-	MatchID         string
-	SceneID         uint32
-	MapID           int
-	ProfileID       int64
-	PlayerName      string
-	PlayerTankID    int
-	PlayerLevel     int
-	PlayerStrength  int
-	BotTankID       int
-	BotLevel        int
-	KillTarget      int
-	MaxDurationMS   int64
-	TickInterval    time.Duration
-	PlayerBehavior  arena.TankBehavior
-	BotBehavior     arena.TankBehavior
-	EnableBotAI     bool
-	BotPolicy       string
-	SkipDBCommit    bool
+	MatchID        string
+	SceneID        uint32
+	MapID          int
+	ProfileID      int64
+	PlayerName     string
+	PlayerTankID   int
+	PlayerLevel    int
+	PlayerStrength int
+	PlayerTankExt  int
+	BotTankID      int
+	BotLevel       int
+	BotTankExt     int
+	KillTarget     int
+	MaxDurationMS  int64
+	TickInterval   time.Duration
+	PlayerBehavior arena.TankBehavior
+	BotBehavior    arena.TankBehavior
+	PlayerLoadout  *arena.LoadoutInfo
+	PlayerGuild    *arena.GuildBuild
+	BotLoadout     *arena.LoadoutInfo
+	BotGuild       *arena.GuildBuild
+	EnableBotAI    bool
+	BotPolicy      string
+	SkipDBCommit   bool
 }
 
 // SoloMatchHandle tracks an active or finished solo match and its idempotent commit state.
@@ -110,6 +116,7 @@ type managedMatch struct {
 	pk             *modes.PKState
 	mapID          int
 	actorID        int
+	skinFighters   map[int]arena.SkinFighter
 	connected      bool
 	left           bool
 	disconnectedAt *time.Time
@@ -250,13 +257,19 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		commitDone: make(chan struct{}),
 	}
 	managed := &managedMatch{
-		handle:    handle,
-		mapID:     mapID,
-		actorID:   1,
+		handle:  handle,
+		mapID:   mapID,
+		actorID: 1,
+		skinFighters: map[int]arena.SkinFighter{
+			1: {TankID: playerTankID, TankExt: req.PlayerTankExt},
+			2: {TankID: botTankID, TankExt: req.BotTankExt},
+		},
 		connected: true,
 	}
 
-	ar, err := arena.NewArena(arena.ArenaConfig{
+	var player *arena.TankActor
+	var ar *arena.Arena
+	ar, err = arena.NewArena(arena.ArenaConfig{
 		MatchID:       req.MatchID,
 		SceneID:       sceneID,
 		Mode:          "solo",
@@ -273,7 +286,10 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 				connected := managed.connected && !managed.left
 				m.mu.RUnlock()
 				if connected {
-					m.sink(req.ProfileID, sid, EncodePackets(pkts))
+					pkts = arena.PresentPackets(pkts, managed.skinFighters, ar, player)
+					if len(pkts) > 0 {
+						m.sink(req.ProfileID, sid, EncodePackets(pkts))
+					}
 				}
 			}
 		},
@@ -289,7 +305,7 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	nowMS := m.clk.NowMillis()
 	spawn1 := bmap.Spawn(1, 0, false)
 	spawn2 := bmap.Spawn(2, 0, false)
-	player := arena.NewTankActor(arena.TankActorConfig{
+	player = arena.NewTankActor(arena.TankActorConfig{
 		ID:           1,
 		AcctID:       uint32(req.ProfileID),
 		Name:         req.PlayerName,
@@ -301,6 +317,8 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		Position:     spawn1,
 		Stats:        playerStats,
 		Behavior:     req.PlayerBehavior,
+		Loadout:      req.PlayerLoadout,
+		Guild:        req.PlayerGuild,
 	})
 	bot := arena.NewTankActor(arena.TankActorConfig{
 		ID:        2,
@@ -312,6 +330,8 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		Position:  spawn2,
 		Stats:     botStats,
 		Behavior:  req.BotBehavior,
+		Loadout:   req.BotLoadout,
+		Guild:     req.BotGuild,
 	})
 	ar.AddActor(player, nowMS)
 	ar.AddActor(bot, nowMS)

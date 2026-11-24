@@ -37,17 +37,51 @@ func (t *TransformerBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.rNextCharge)
 }
 
-func (t *TransformerBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	cnt := -1
-	var next int64
-	if slot == 10 {
-		cnt = t.rCount
-		next = t.rNextCharge.AtMS
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to the
+// generic physical basic attack when TransformerBehavior.Cast rejects slot 0.
+func (t *TransformerBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *TransformerBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *TransformerBehavior) syncRCharge(self *arena.TankActor) {
+	if cs, ok := self.Cooldowns.Get(10); ok && cs != nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2, Available: t.rCount}
+		cs.NextCharge = t.rNextCharge
 	}
-	emitCooldownSlot(a, self, transformerSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including
+// R charge count and next refill deadline on slot 10.
+func (t *TransformerBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := transformerSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		if t.rNextCharge.Active {
+			next = uint64(max64(0, t.rNextCharge.AtMS))
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+	return &pkt
+}
+
+func (t *TransformerBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if pkt := t.CooldownPacket(a, self, slot, 0); pkt != nil {
+		a.EmitPacket(*pkt)
+	}
 }
 
 func (t *TransformerBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge)
+	t.syncRCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 324101)
 }
 
@@ -76,20 +110,24 @@ func (t *TransformerBehavior) Update(a *arena.Arena, self *arena.TankActor, nowM
 	if t.ready != nil && self.SkillSealed(a, t.ready.slot, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
-	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
-		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
+	for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+		if t.rCount < 2 {
 			t.rCount++
-			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 6000))
-			} else {
-				t.rNextCharge.Clear()
-			}
 		}
+		if t.rCount < 2 {
+			t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
+		} else {
+			t.rNextCharge.Clear()
+		}
+		t.syncRCharge(self)
 		t.emitCD(a, self, 10)
 	}
 }
 
 func (t *TransformerBehavior) passive(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
+	if self.TankID != 0 && self.TankID != 10000049 {
+		return
+	}
 	if self.Alive && gen == self.Generation {
 		applyBuffIDs(a, self, self, nowMS, 324111, 324112)
 	}
@@ -126,6 +164,7 @@ func (t *TransformerBehavior) hit(a *arena.Arena, self, target *arena.TankActor,
 		if t.rNextCharge.Active {
 			t.rNextCharge.Set(max64(nowMS, t.rNextCharge.AtMS-900))
 		}
+		t.syncRCharge(self)
 		t.emitCD(a, self, 1)
 		t.emitCD(a, self, 10)
 	}
@@ -137,7 +176,10 @@ func (t *TransformerBehavior) OnBulletHit(a *arena.Arena, self, target *arena.Ta
 		return
 	}
 	pos := target.PositionAt(nowMS)
-	for _, enemy := range areaEnemyTargets(a, self, pos, 144, nowMS) {
+	for _, enemy := range a.ActorsInOrder() {
+		if !enemy.Alive || enemy.Camp == self.Camp || geometry.Dist(pos, enemy.PositionAt(nowMS)) > 144 {
+			continue
+		}
 		t.hit(a, self, enemy, 1, proj.Power, proj.SourceGeneration, nowMS)
 	}
 }
@@ -167,8 +209,19 @@ func (t *TransformerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		return false
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 20000, 10: 3000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	var cdMS int64
+	switch slot {
+	case 0:
+		cdMS = self.FireIntervalMS(a, nowMS)
+	case 1:
+		cdMS = self.SkillCooldown(a, 8000, 1)
+	case 2:
+		cdMS = self.SkillCooldown(a, 20000, 2)
+	case 10:
+		// Python skill_cooldown(3000, 10) exempts r_next_charge use-interval from CDR.
+		cdMS = 3000
+	}
+	self.SetCooldown(slot, skillID, nowMS+cdMS)
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 324100,
@@ -177,14 +230,17 @@ func (t *TransformerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0)
+		}
 		return true
 	}
 	if slot == 10 {
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncRCharge(self)
 	}
 	body := self.PrepareDisplacement(a, nowMS, false, false)
 	self.Position = body
@@ -208,7 +264,10 @@ func (t *TransformerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 				if !ok2 {
 					return
 				}
-				for _, tgt := range areaEnemyTargets(a2, c2, cast.dest, 192, bMS) {
+				for _, tgt := range a2.ActorsInOrder() {
+					if !tgt.Alive || tgt.Camp == c2.Camp || geometry.Dist(cast.dest, tgt.PositionAt(bMS)) > 192 {
+						continue
+					}
 					raw := decAdd(a2.DecCtx, decMulStr(a2.DecCtx, cast.power, "2.5"), decMulStr(a2.DecCtx, tgt.MaxHP, "0.15"))
 					if tgt.HasBuff(324413, bMS) && tgt.BuffSource(324413) == c2.ID {
 						raw = decMulStr(a2.DecCtx, raw, "1.5")
@@ -230,7 +289,9 @@ func (t *TransformerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		}
 		cur.SyncSpeed(ar, dueMS)
 	})
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	emitSkillReadyScene(a, self, skillID, start, dest, 0)
 	self.SyncSpeed(a, nowMS)
 	return true

@@ -34,8 +34,67 @@ func NewCaptainBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *CaptainBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.eNextCharge)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *CaptainBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Captain is winding up Courage (323301).
+func (t *CaptainBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *CaptainBehavior) syncESlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: captainSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = captainSlots[1]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *CaptainBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range captainSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncESlot(self)
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including E charge state on slot 1.
+func (t *CaptainBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := captainSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 1 {
+		cnt = int8(t.eCount)
+		if t.eNextCharge.Active {
+			next = uint64(t.eNextCharge.AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+	return &pkt
 }
 
 func (t *CaptainBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -43,12 +102,16 @@ func (t *CaptainBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 	var next int64
 	if slot == 1 {
 		cnt = t.eCount
-		next = t.eNextCharge.AtMS
+		if t.eNextCharge.Active {
+			next = t.eNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, captainSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
 }
 
 func (t *CaptainBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eNextCharge)
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 323101)
 	t.stepCommandAura(a, self.ID, self.Generation, nowMS)
 }
@@ -86,19 +149,28 @@ func (t *CaptainBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 		return
 	}
 	t.ready = nil
-	startSlotCooldown(a, self, 323301, 2, 10000, nowMS)
+	self.SetCooldown(2, 323301, nowMS+self.SkillCooldown(a, 10000, 2))
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 323301))
+	t.emitCD(a, self, 2)
+}
+
+func (t *CaptainBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, inst *arena.BuffInstance, nowMS int64) {
+	if inst != nil && inst.TemplateID == 323301 {
+		self.RemoveBuffByTemplate(a, 323302, nowMS)
+		self.RemoveBuffByTemplate(a, 323303, nowMS)
+	}
 }
 
 func (t *CaptainBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
 		for t.eCount < 2 && nowMS >= t.eNextCharge.AtMS {
 			t.eCount++
-			t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 8000))
+			t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		}
 		if t.eCount == 2 {
 			t.eNextCharge.Clear()
 		}
+		t.syncESlot(self)
 		t.emitCD(a, self, 1)
 	}
 }
@@ -140,7 +212,7 @@ func (t *CaptainBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if _, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, 72.0); !ok {
 			continue
 		}
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -154,6 +226,7 @@ func (t *CaptainBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		applyBuffIDs(a, self, tgt, nowMS, buffID)
 		if returning && t.eNextCharge.Active {
 			t.eNextCharge.Set(max64(nowMS, t.eNextCharge.AtMS-1200))
+			t.syncESlot(self)
 			t.Update(a, self, nowMS)
 			t.emitCD(a, self, 1)
 		}
@@ -237,16 +310,18 @@ func (t *CaptainBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	var target *arena.TankActor
 	if slot == 10 {
-		target = findAllyTargetActor(a, self, req.TargetID, 600, true, nowMS)
+		if tgt, ok2 := a.Actor(req.TargetID); ok2 && tgt.Alive && tgt.Camp == self.Camp && geometry.Dist(start, tgt.PositionAt(nowMS)) <= 600 {
+			target = tgt
+		}
 		if target == nil {
 			return false
 		}
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 4000, 2: 30000, 10: 6000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
-		for _, ally := range t.allies(a, self, start, 480, nowMS) {
+		for _, ally := range t.allies(a, self, self.PositionAt(nowMS), 480, nowMS) {
 			applyBuffIDs(a, self, ally, nowMS, 323121, 323122)
 		}
 	}
@@ -256,8 +331,9 @@ func (t *CaptainBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if slot == 1 {
 			t.eCount--
 			if !t.eNextCharge.Active {
-				t.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+				t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 			}
+			t.syncESlot(self)
 			raw = decMulStr(a.DecCtx, power, "0.76")
 		}
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -312,7 +388,9 @@ func (t *CaptainBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		})
 		emitSkillReadyScene(a, self, 323301, start, start, self.ID)
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	return true
 }
 
@@ -322,14 +400,22 @@ func (t *CaptainBehavior) decayShield(a *arena.Arena, target *arena.TankActor, s
 			continue
 		}
 		rem := decSub(a.DecCtx, target.Shields[i].Remaining, amount)
+		var q apd.Decimal
+		if err := a.DecCtx.QuantizeMilli(&q, rem); err == nil {
+			rem = &q
+		}
 		if rem.Sign() <= 0 {
 			target.RemoveBuffByTemplate(a, 323301, nowMS)
+			target.RemoveBuffByTemplate(a, 323302, nowMS)
+			target.RemoveBuffByTemplate(a, 323303, nowMS)
 			return
 		}
 		target.Shields[i].Remaining = rem
 		total := pycompat.DecimalFromInt(0)
 		for _, s := range target.Shields {
-			total = decAdd(a.DecCtx, total, s.Remaining)
+			if s.ExpiresMS > nowMS {
+				total = decAdd(a.DecCtx, total, s.Remaining)
+			}
 		}
 		ceilVal, _ := a.DecCtx.CeilInt64(total)
 		a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, arena.ValueEvent{

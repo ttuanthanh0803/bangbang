@@ -51,11 +51,70 @@ func NewPegasusBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *PegasusBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *PegasusBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
 func (t *PegasusBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.rNextCharge)
 }
 
+func (t *PegasusBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skill, ok := pegasusSlots[slot]
+	if !ok {
+		return nil
+	}
+	end := self.CooldownEnd(slot)
+	if slot == 1 && t.vanish != nil {
+		skill = 309211
+		end = t.vanish.begin.AtMS + 1000
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		next = t.rNextCharge.AtMS
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), cnt, uint64(max64(0, end)), uint64(max64(0, next)), uint32(self.ID))
+	return &pkt
+}
+
+func (t *PegasusBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range pegasusSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (t *PegasusBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := pegasusSlots[slot]
 	end := self.CooldownEnd(slot)
 	if slot == 1 && t.vanish != nil {
@@ -88,10 +147,12 @@ func (t *PegasusBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff
 }
 
 func (t *PegasusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge)
 	t.assists = make(map[arena.ActorGenKey]int64)
 	t.rewarded = make(map[arena.ActorGenKey]bool)
 	t.shieldBlocked = make(map[string]bool)
 	t.combat = nil
+	t.syncRCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 309101, 309102, 309103, 309104, 309105)
 	t.ward(a, self, false, nowMS)
 	emitCooldownSlot(a, self, 309201, 1, -1, self.CooldownEnd(1), 0, true)
@@ -115,6 +176,21 @@ func (t *PegasusBehavior) engage(a *arena.Arena, self *arena.TankActor, nowMS in
 func (t *PegasusBehavior) OnCombat(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if self.Alive {
 		t.engage(a, self, nowMS)
+	}
+}
+
+func (t *PegasusBehavior) OnDamageDealt(a *arena.Arena, self, target *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	if !self.Alive {
+		return
+	}
+	if opts.HasSourceGen && opts.SourceGeneration != self.Generation {
+		return
+	}
+	if out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 {
+		t.engage(a, self, nowMS)
+	}
+	if out.Killed {
+		t.ward(a, self, false, nowMS)
 	}
 }
 
@@ -176,7 +252,7 @@ func (t *PegasusBehavior) appear(a *arena.Arena, self *arena.TankActor, dead boo
 	if cast == nil {
 		return
 	}
-	self.SetCooldown(1, 309201, nowMS+skillCooldown(a, 8000))
+	self.SetCooldown(1, 309201, nowMS+self.SkillCooldown(a, 8000, 1))
 	for tmpl := 309201; tmpl <= 309210; tmpl++ {
 		self.RemoveBuffByTemplate(a, tmpl, nowMS)
 	}
@@ -188,7 +264,10 @@ func (t *PegasusBehavior) appear(a *arena.Arena, self *arena.TankActor, dead boo
 			if !ok || !cur.Alive || cur.Generation != cast.generation {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, cast.pos, 144, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(cast.pos, tgt.PositionAt(dueMS)) > 144 {
+					continue
+				}
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.17"), combatmath.SchoolEnergy, 309211, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 309222)
 			}
@@ -221,11 +300,12 @@ func (t *PegasusBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
 			t.rCount++
 			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 6000))
+				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.rNextCharge.Clear()
 			}
 		}
+		t.syncRCharge(self)
 		t.emitCD(a, self, 10)
 	}
 }
@@ -271,11 +351,12 @@ func (t *PegasusBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 				}
 			}
 		}
-		before := target.Alive
-		dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, proj.SkillTemplate, nowMS)
-		if before && !target.Alive && self.Alive && proj.SourceGeneration == self.Generation {
-			t.ward(a, self, false, nowMS)
-		}
+		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
+			School:           combatmath.SchoolEnergy,
+			SkillID:          proj.SkillTemplate,
+			HasSourceGen:     true,
+			SourceGeneration: proj.SourceGeneration,
+		}, nowMS)
 		if proj.SkillTemplate == 309401 {
 			applyBuffIDs(a, self, target, nowMS, 309402)
 		}
@@ -306,7 +387,7 @@ func (t *PegasusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 0, 2: 20000, 10: 3000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 309100,
@@ -340,8 +421,9 @@ func (t *PegasusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	case 10:
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncRCharge(self)
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 309401,
 			School:        combatmath.SchoolEnergy,

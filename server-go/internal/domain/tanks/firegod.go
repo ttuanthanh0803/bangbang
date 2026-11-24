@@ -55,6 +55,26 @@ func newFireGodBehavior(_ *gamedata.Catalog) *FireGodBehavior {
 	return &FireGodBehavior{marks: make(map[int]*fireGodMark)}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (f *FireGodBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether FireGod is in 300ms E ready windup or jump.
+func (f *FireGodBehavior) IsReady() bool { return f.ready != nil || f.jump != nil }
+
+func (f *FireGodBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range fireGodSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (f *FireGodBehavior) meleeStage(self *arena.TankActor, nowMS int64) int {
 	for i := 0; i < 3; i++ {
 		if self.HasBuff(380402+i, nowMS) {
@@ -94,6 +114,7 @@ func (f *FireGodBehavior) emitBasicSlot(a *arena.Arena, self *arena.TankActor, n
 }
 
 func (f *FireGodBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	f.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 380101, 380102)
 	f.emitBasicSlot(a, self, nowMS)
 }
@@ -112,6 +133,10 @@ func (f *FireGodBehavior) validMark(target *arena.TankActor, mark *fireGodMark, 
 		return nowMS <= mark.end.AtMS
 	}
 	return nowMS < mark.end.AtMS && target.HasBuff(mark.template, nowMS)
+}
+
+func (f *FireGodBehavior) BurningCount(a *arena.Arena, self *arena.TankActor, nowMS int64) int {
+	return f.burningCount(a, self, nowMS)
 }
 
 func (f *FireGodBehavior) burningCount(a *arena.Arena, self *arena.TankActor, nowMS int64) int {
@@ -143,7 +168,7 @@ func (f *FireGodBehavior) DamageBonus(a *arena.Arena, self, _ *arena.TankActor, 
 }
 
 func (f *FireGodBehavior) burn(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive || target.InStasis(nowMS) || a.Finished() || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201}, nowMS)) {
+	if !target.Alive || target.InStasis(nowMS) || a.Finished() || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID}, nowMS)) {
 		return
 	}
 	old := f.marks[target.ID]
@@ -260,8 +285,7 @@ func (f *FireGodBehavior) OnTargetDeath(a *arena.Arena, self *arena.TankActor, v
 		if !ok {
 			return
 		}
-		mult := 1.0 + 0.25*float64(mark.stacks-1)
-		mDec, _, _ := apd.NewFromString(strconv.FormatFloat(mult, 'f', -1, 64))
+		mDec := decAdd(ar.DecCtx, pycompat.DecimalFromInt(1), decMulStr(ar.DecCtx, pycompat.DecimalFromInt(int64(mark.stacks-1)), "0.25"))
 		raw := decMul(ar.DecCtx, mark.power, mDec)
 		for _, tgt := range areaEnemyTargets(ar, cur, pos, 168, dueMS) {
 			dealSchoolDamage(ar, cur, tgt, raw, combatmath.SchoolTrue, 0, dueMS)
@@ -348,9 +372,11 @@ func (f *FireGodBehavior) queueLava(a *arena.Arena, ownerID int, objID uint32, p
 func (f *FireGodBehavior) radial(a *arena.Arena, self *arena.TankActor, pos geometry.Point, maxMult string, cast *fireGodCast, space bool, nowMS int64) {
 	for _, tgt := range areaEnemyTargets(a, self, pos, 192, nowMS) {
 		d := geometry.Dist(pos, tgt.PositionAt(nowMS))
-		factor := 1.0 - d/384.0
-		fDec, _, _ := apd.NewFromString(strconv.FormatFloat(factor, 'f', -1, 64))
-		raw := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, maxMult), fDec)
+		dDec, _, _ := apd.NewFromString(strconv.FormatFloat(d, 'f', -1, 64))
+		var dDiv, factor apd.Decimal
+		_ = a.DecCtx.Quo(&dDiv, dDec, pycompat.DecimalFromInt(384))
+		_ = a.DecCtx.Sub(&factor, pycompat.DecimalFromInt(1), &dDiv)
+		raw := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, maxMult), &factor)
 		f.hit(a, self, tgt, raw, cast.power, cast.generation, nowMS)
 		if a.Finished() {
 			return
@@ -389,7 +415,7 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 20000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
 		f.beginTrail(a, self, power, nowMS)
 	}
@@ -405,7 +431,9 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				Raw:           power,
 				Start:         &start,
 			}, nowMS)
-			f.emitCD(a, self, 0, false, nowMS)
+			if a.ActiveCaster != self {
+				f.emitCD(a, self, 0, false, nowMS)
+			}
 			return true
 		}
 		emitSkillScene(a, self, 380141+st, start, dest, 0)
@@ -443,7 +471,15 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		f.emitBasicSlot(a, self, nowMS)
 	case 1:
 		dest = clampDistDest(start, dest, 480)
+		forcedUntil := int64(0)
+		if self.ForcedUntil.Active {
+			forcedUntil = self.ForcedUntil.AtMS
+		}
+		hadForcedMotion := self.Motion != nil && (self.Motion.Kind != 0 || forcedUntil > nowMS) && self.Motion.End.AtMS > nowMS
 		body := self.PrepareDisplacement(a, nowMS, false, false)
+		if !hadForcedMotion || self.Motion != nil {
+			body = req.Start
+		}
 		cast := &fireGodCast{dest: dest, power: power, generation: self.Generation}
 		f.ready = cast
 		self.Position = body
@@ -512,6 +548,8 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		self.AddBuffShield(a, 380413, decMulStr(a.DecCtx, power, "1.5"), self, 0, false, nowMS)
 		f.emitBasicSlot(a, self, nowMS)
 	}
-	f.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		f.emitCD(a, self, slot, false, nowMS)
+	}
 	return true
 }

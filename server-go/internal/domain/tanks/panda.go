@@ -51,7 +51,41 @@ func NewPandaBehavior(cat *gamedata.Catalog) arena.TankBehavior {
 	}
 }
 
+func (t *PandaBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *PandaBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *PandaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sk, ok := pandaSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *PandaBehavior) OnSpawn(_ *arena.Arena, self *arena.TankActor, _ int64) {
+	t.ready, t.aura, t.roll = nil, nil, nil
+	if self.Cooldowns != nil {
+		for s, sk := range pandaSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
+}
+
 func (t *PandaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	emitCooldownSlot(a, self, pandaSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
@@ -65,7 +99,8 @@ func (t *PandaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 		t.ready = nil
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(pandaSlots[slot])))
 		if slot == 2 {
-			startSlotCooldown(a, self, 301301, 2, 20000, nowMS)
+			self.SetCooldown(2, 301301, nowMS+self.SkillCooldown(a, 20000, 2))
+			t.emitCD(a, self, 2)
 		}
 	}
 	if t.roll != nil {
@@ -75,7 +110,8 @@ func (t *PandaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 	}
 	if !self.Alive && t.aura != nil {
 		t.aura = nil
-		startSlotCooldown(a, self, 301301, 2, 20000, nowMS)
+		self.SetCooldown(2, 301301, nowMS+self.SkillCooldown(a, 20000, 2))
+		t.emitCD(a, self, 2)
 	}
 }
 
@@ -181,7 +217,7 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	if slot == 0 {
 		baseCD = self.FireIntervalMS(a, nowMS)
 	}
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 301100,
@@ -245,7 +281,7 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	if slot == 2 {
 		cast.targetID = target.ID
 		cast.targetGeneration = target.Generation
-		self.SetCooldown(2, 301301, nowMS+readyTime+5000+skillCooldown(a, skillCDMS(row, 20000)))
+		self.SetCooldown(2, 301301, nowMS+readyTime+5000+self.SkillCooldown(a, skillCDMS(row, 20000), 2))
 	}
 	t.ready = cast
 	a.Queue(nowMS+readyTime, func(ar *arena.Arena, dueMS int64) {
@@ -259,7 +295,10 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			emitSkillScene(ar, cur, 301201, curStart, curStart, cur.ID)
 			t.cleanse(ar, cur, dueMS)
 			cur.AddBuffShield(ar, 301201, decMulStr(ar.DecCtx, cur.MaxHP, "0.15"), cur, 0, false, dueMS)
-			for _, tgt := range areaEnemyTargets(ar, cur, curStart, 192, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || geometry.Dist(curStart, tgt.PositionAt(dueMS)) > 192 {
+					continue
+				}
 				t.pullTarget(ar, cur, tgt, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 301204)
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.57"), combatmath.SchoolPhysical, 301201, dueMS)
@@ -271,7 +310,8 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		tgt := t.spaceTarget(ar, cur, cast.targetID, dueMS)
 		if tgt == nil || tgt.Generation != cast.targetGeneration {
-			startSlotCooldown(ar, cur, 301301, 2, 20000, dueMS)
+			cur.SetCooldown(2, 301301, dueMS+cur.SkillCooldown(ar, 20000, 2))
+			t.emitCD(ar, cur, 2)
 			ar.EmitPacket(arena.EncodeInterrupt(uint32(cur.ID), 301301))
 			return
 		}
@@ -296,7 +336,10 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 					return
 				}
 				cPos := c2.PositionAt(tMS)
-				for _, e := range areaEnemyTargets(a2, c2, cPos, 192, tMS) {
+				for _, e := range a2.ActorsInOrder() {
+					if !e.Alive || e.Camp == c2.Camp || !e.IsAreaTargetable(a2, tMS) || geometry.Dist(cPos, e.PositionAt(tMS)) > 192 {
+						continue
+					}
 					_, _ = c2.Damage(a2, e, decMulStr(a2.DecCtx, cast.power, "0.25"), arena.DamageOptions{
 						School:    combatmath.SchoolPhysical,
 						SkillID:   301301,
@@ -312,7 +355,8 @@ func (t *PandaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				return
 			}
 			t.aura = nil
-			startSlotCooldown(a2, c2, 301301, 2, 20000, tMS)
+			c2.SetCooldown(2, 301301, tMS+c2.SkillCooldown(a2, 20000, 2))
+			t.emitCD(a2, c2, 2)
 		})
 	})
 	emitMoveScene(a, self, intPoint(start), 0, 5)
@@ -330,8 +374,8 @@ func (t *PandaBehavior) stepRoll(a *arena.Arena, ownerID int, roll *pandaRoll, a
 		frac := float64(roll.previous.AtMS-roll.began.AtMS) / float64(roll.duration)
 		start := geometry.PointAt(roll.start, roll.dest, frac)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
-			if roll.hit[tgt.ID] {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || roll.hit[tgt.ID] {
 				continue
 			}
 			if _, ok := arena.ActorContact(start, end, tgt, roll.previous.AtMS, dueMS, geometry.TankContactRadius); ok {

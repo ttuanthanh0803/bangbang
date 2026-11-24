@@ -1,6 +1,9 @@
 package tanks
 
 import (
+	"encoding/binary"
+	"strconv"
+
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -38,11 +41,15 @@ type kakashiKamuiState struct {
 }
 
 type kakashiBorrowSession struct {
-	serial     int
-	tankID     int
-	generation int
-	used       bool
-	donor      arena.TankBehavior
+	serial        int
+	tankID        int
+	generation    int
+	baseSkill     int
+	used          bool
+	scatterCount  int
+	enhancedCount int
+	comboUntil    arena.Deadline
+	donor         arena.TankBehavior
 }
 
 // KakashiBehavior ports server/domain/actions/kakashi_actions.py + kakashi_borrowing.py (10000055).
@@ -56,13 +63,37 @@ type KakashiBehavior struct {
 	kamui          *kakashiKamuiState
 	passiveReadyAt arena.Deadline
 
-	borrowedSerial int
-	activeBorrow   *kakashiBorrowSession
-	sessions       []*kakashiBorrowSession
+	borrowedSerial   int
+	activeBorrow     *kakashiBorrowSession
+	sessions         []*kakashiBorrowSession
+	borrowBuffOwners map[int]int
+	borrowPen        *apd.Decimal
 }
 
 func newKakashiBehavior(cat *gamedata.Catalog) *KakashiBehavior {
 	return &KakashiBehavior{cat: cat}
+}
+
+func (k *KakashiBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (k *KakashiBehavior) IsReady() bool {
+	return k.ready != nil
+}
+
+func (k *KakashiBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range kakashiSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
 }
 
 // BorrowedKitTankID reports the active borrowed donor tank ID if Kakashi currently holds a copied E.
@@ -99,21 +130,128 @@ func (k *KakashiBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor
 	return false
 }
 
-func (k *KakashiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+// OnTargetCleanse forwards target cleanse notifications to any borrowed donor behaviors (e.g. Naruto eHits).
+func (k *KakashiBehavior) OnTargetCleanse(a *arena.Arena, self *arena.TankActor, target *arena.TankActor, nowMS int64) {
+	for _, s := range k.sessions {
+		if s.donor != nil {
+			if obs, ok := s.donor.(arena.CleanseTargetObserver); ok {
+				obs.OnTargetCleanse(a, self, target, nowMS)
+			}
+		}
+	}
+}
+
+func (k *KakashiBehavior) donorSlotSkill(a *arena.Arena, self *arena.TankActor, sess *kakashiBorrowSession, slot int, nowMS int64) int {
+	if sess == nil {
+		return 0
+	}
+	if slot == 0 && (sess.tankID == 10000051 || sess.tankID == 10000077) {
+		return 330100
+	}
+	if pkt := sess.donor.CooldownPacket(a, self, slot, nowMS); pkt != nil && len(pkt.Payload) >= 4 {
+		return int(binary.LittleEndian.Uint32(pkt.Payload[0:4]))
+	}
+	if k.cat != nil {
+		field := map[int]string{0: "nBullet", 1: "nSkill1", 2: "nSkill2", 10: "nSkill4"}[slot]
+		if field != "" {
+			if row, err := k.cat.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(sess.tankID)}); err == nil {
+				if sid := rowInt(row, field, 0); sid > 0 {
+					return sid
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func (k *KakashiBehavior) slotCooldownSpec(a *arena.Arena, self *arena.TankActor, slot int, nowMS int64) (int, int8, int64) {
+	if slot == 1 && k.activeBorrow != nil {
+		if sid := k.donorSlotSkill(a, self, k.activeBorrow, 1, nowMS); sid > 0 {
+			end := self.CooldownEnd(1)
+			if !k.activeBorrow.used {
+				end = 0
+			}
+			return sid, -1, end
+		}
+	}
+	if slot == 0 {
+		if bs := k.borrowedBasicSession(self, nowMS); bs != nil {
+			if sid := k.donorSlotSkill(a, self, bs, 0, nowMS); sid > 0 {
+				return sid, -1, self.CooldownEnd(0)
+			}
+		}
+	}
 	skill := kakashiSlots[slot]
 	end := self.CooldownEnd(slot)
-	nowMS := a.Clock.NowMillis()
 	if slot == 0 && self.HasBuff(330111, nowMS) {
 		skill = 330141
 	} else if slot == 2 && k.kamui != nil {
 		skill = 330311
 		end = k.kamui.begin.AtMS + 1000
 	}
-	emitCooldownSlot(a, self, skill, slot, -1, end, 0, changed)
+	return skill, -1, end
+}
+
+// CooldownPacket returns the active or borrowed cooldown packet matching kakashi_borrowing.py::borrowed_slot.
+func (k *KakashiBehavior) CooldownPacket(a *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	skill, count, end := k.slotCooldownSpec(a, self, slot, nowMS)
+	if skill == 0 {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), count, uint64(end), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (k *KakashiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	skill, count, end := k.slotCooldownSpec(a, self, slot, a.Clock.NowMillis())
+	emitCooldownSlot(a, self, skill, slot, count, end, 0, changed)
+}
+
+// ShiftDeadlines forwards pause/resume deadline shifts to any active or used borrowed donor behaviors.
+func (k *KakashiBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if k.activeBorrow != nil {
+		k.activeBorrow.comboUntil.Shift(deltaMS)
+		if sh, ok := k.activeBorrow.donor.(arena.DeadlineShifter); ok {
+			sh.ShiftDeadlines(deltaMS)
+		}
+	}
+	for _, s := range k.sessions {
+		s.comboUntil.Shift(deltaMS)
+		if s.used {
+			if sh, ok := s.donor.(arena.DeadlineShifter); ok {
+				sh.ShiftDeadlines(deltaMS)
+			}
+		}
+	}
+}
+
+// HandleInput forwards Tsubasa reflect/steer packets (C510/C514) to borrowed Tsubasa sessions.
+func (k *KakashiBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
+	if msgID == 510 || msgID == 514 {
+		for _, s := range k.sessions {
+			if s.used && s.tankID == 10000111 {
+				snap := k.beginDonorRun(a, self, s, msgID == 510, nowMS)
+				handled := s.donor.HandleInput(a, self, msgID, payload, nowMS)
+				k.endDonorRun(a, self, s, snap, msgID == 510, nowMS)
+				if handled {
+					if k.activeBorrow != nil && k.activeBorrow.used {
+						k.borrowFinished(a, self, k.activeBorrow, nowMS)
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (k *KakashiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	k.passiveReadyAt.Clear()
 	a.RegisterDeadline(&k.passiveReadyAt)
+	k.syncCooldownSlots(self)
 	self.MP = 150
 	self.MaxMP = 150
 	k.ready = nil
@@ -122,6 +260,8 @@ func (k *KakashiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 	k.kamui = nil
 	k.activeBorrow = nil
 	k.sessions = nil
+	k.borrowBuffOwners = make(map[int]int)
+	k.borrowPen = nil
 	self.AddMP(a, 0, true)
 	for _, tmpl := range []int{330101, 330102, 330103} {
 		self.ApplyBuff(a, arena.BuffSpec{TemplateID: tmpl, SourceID: self.ID}, nowMS)
@@ -140,6 +280,18 @@ func (k *KakashiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 		cur.AddMP(ar, 5, false)
 	}
 	a.Queue(nowMS+1000, regenFn)
+}
+
+func (k *KakashiBehavior) AttrBonus(_ *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
+	if attr == 34 {
+		if k.borrowPen != nil {
+			return k.borrowPen
+		}
+		if self.HasBuff(305201, nowMS) {
+			return pycompat.MustDecimal("0.25")
+		}
+	}
+	return nil
 }
 
 func (k *KakashiBehavior) DamageBonus(a *arena.Arena, self, _ *arena.TankActor, _ arena.DamageOptions, nowMS int64) *apd.Decimal {
@@ -166,6 +318,19 @@ func (k *KakashiBehavior) OnDamageDealt(a *arena.Arena, self, target *arena.Tank
 func (k *KakashiBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 330111, SourceID: self.ID}, nowMS)
 	k.emitCD(a, self, 0, true)
+}
+
+func (k *KakashiBehavior) activeSessions(self *arena.TankActor) []*kakashiBorrowSession {
+	if self == nil {
+		return nil
+	}
+	var active []*kakashiBorrowSession
+	for _, s := range k.sessions {
+		if s != nil && s.used && s.generation == self.Generation {
+			active = append(active, s)
+		}
+	}
+	return active
 }
 
 func (k *KakashiBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
@@ -234,25 +399,63 @@ func (k *KakashiBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action 
 	return false
 }
 
-func (k *KakashiBehavior) Speed(a *arena.Arena, self *arena.TankActor, base float64, nowMS int64) float64 {
+func (k *KakashiBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
 	if k.ready != nil || k.dash != nil || k.vanish != nil {
-		return 0
+		return 0, true
 	}
-	minSpd := base
+	var best float64
+	overridden := false
 	for _, s := range k.sessions {
-		if s.used {
-			v := s.donor.Speed(a, self, base, nowMS)
-			if v < minSpd {
-				minSpd = v
+		if !s.used {
+			continue
+		}
+		if so, ok := s.donor.(interface {
+			SpeedOverride(*arena.Arena, *arena.TankActor, int64) (float64, bool)
+		}); ok {
+			if v, ov := so.SpeedOverride(a, self, nowMS); ov && (!overridden || v < best) {
+				best = v
+				overridden = true
 			}
 		}
 	}
-	return minSpd
+	return best, overridden
+}
+
+func (k *KakashiBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, nowMS int64) bool {
+	for _, s := range k.sessions {
+		if !s.used {
+			continue
+		}
+		if ruleForDonor(s.tankID).RejectBuffFalse {
+			continue
+		}
+		if s.donor.RejectBuff(a, self, spec, nowMS) {
+			return true
+		}
+	}
+	return false
 }
 
 func (k *KakashiBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	if buff != nil && buff.TemplateID == 330111 {
 		k.emitCD(a, self, 0, true)
+	}
+	if buff != nil && k.borrowBuffOwners != nil {
+		if serial, ok := k.borrowBuffOwners[buff.TemplateID]; ok {
+			delete(k.borrowBuffOwners, buff.TemplateID)
+			for _, s := range k.sessions {
+				if s.serial == serial && s.used {
+					snap := k.beginDonorRun(a, self, s, false, nowMS)
+					s.donor.RemoveBuff(a, self, buff, nowMS)
+					k.endDonorRun(a, self, s, snap, false, nowMS)
+					if k.activeBorrow != nil && k.activeBorrow.used {
+						k.borrowFinished(a, self, k.activeBorrow, nowMS)
+					}
+					return
+				}
+			}
+			return
+		}
 	}
 	for _, s := range k.sessions {
 		if s.used {
@@ -306,13 +509,33 @@ func (k *KakashiBehavior) PreventLethalHit(a *arena.Arena, self *arena.TankActor
 	return pycompat.DecimalFromInt(1), true
 }
 
-func (k *KakashiBehavior) OnDamage(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, out arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
-	if self.Alive && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.HasBuff(330131, nowMS) {
-		self.RemoveBuffByTemplate(a, 330131, nowMS)
+func (k *KakashiBehavior) OnDamage(a *arena.Arena, self *arena.TankActor, src *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	for _, s := range k.sessions {
+		if s.used && ruleForDonor(s.tankID).AllowOnDamage {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
+			s.donor.OnDamage(a, self, src, out, opts, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
+		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
+	}
+	if self.Alive && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
+		k.breakBorrowedStealth(a, self, nowMS)
 	}
 }
 
-func (k *KakashiBehavior) OnSkillDamage(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, out arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
+func (k *KakashiBehavior) OnSkillDamage(a *arena.Arena, self *arena.TankActor, src *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	for _, s := range k.sessions {
+		if s.used && ruleForDonor(s.tankID).AllowOnSkillDamage {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
+			s.donor.OnSkillDamage(a, self, src, out, opts, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
+		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
+	}
 	if self.Alive && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.HasBuff(330403, nowMS) {
 		self.RemoveBuffByTemplate(a, 330403, nowMS)
 		k.substitute(a, self, false, nowMS)
@@ -321,9 +544,14 @@ func (k *KakashiBehavior) OnSkillDamage(a *arena.Arena, self *arena.TankActor, _
 
 func (k *KakashiBehavior) OnControl(a *arena.Arena, self, src *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	for _, s := range k.sessions {
-		if s.used {
+		if s.used && !ruleForDonor(s.tankID).SuppressOnControl {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
 			s.donor.OnControl(a, self, src, buff, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
 		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
 	}
 	if buff != nil && buff.TemplateID != 330304 && (buff.EffectType == 30 || buff.EffectType == 35 || buff.EffectType == 66) {
 		k.Interrupt(a, self, "cc", nowMS)
@@ -367,7 +595,7 @@ func (k *KakashiBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, reaso
 		k.ready = nil
 	}
 	if k.dash != nil {
-		origin := ptFromInt(self.Position)
+		origin := k.dash.start
 		if self.Motion != nil {
 			origin = self.Motion.Start
 		}
@@ -394,6 +622,7 @@ func (k *KakashiBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, reaso
 
 func (k *KakashiBehavior) OnDeath(a *arena.Arena, self, killer *arena.TankActor, nowMS int64) {
 	k.activeBorrow = nil
+	k.borrowBuffOwners = make(map[int]int)
 	for _, s := range k.sessions {
 		if s.used {
 			s.donor.OnDeath(a, self, killer, nowMS)
@@ -401,10 +630,58 @@ func (k *KakashiBehavior) OnDeath(a *arena.Arena, self, killer *arena.TankActor,
 	}
 }
 
+func (k *KakashiBehavior) sessionHasLiveBuff(self *arena.TankActor, sess *kakashiBorrowSession, nowMS int64) bool {
+	for tmpl, serial := range k.borrowBuffOwners {
+		if serial == sess.serial && self.HasBuff(tmpl, nowMS) {
+			return true
+		}
+	}
+	return k.borrowedBasicActive(self, sess, nowMS)
+}
+
+func (k *KakashiBehavior) sessionHasLiveSummon(a *arena.Arena, self *arena.TankActor, sess *kakashiBorrowSession) bool {
+	if sess.tankID != 10000060 {
+		return false
+	}
+	for _, act := range a.ActorsInOrder() {
+		if act.Alive && act.IsSummon && act.OwnerID == self.ID {
+			return true
+		}
+	}
+	return false
+}
+
 func (k *KakashiBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	for _, s := range k.sessions {
-		if s.used {
+		if s.used && s.generation == self.Generation {
+			snap := k.beginDonorRun(a, self, s, false, nowMS)
 			s.donor.Update(a, self, nowMS)
+			k.endDonorRun(a, self, s, snap, false, nowMS)
+		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
+	}
+	// Prune expired borrow sessions (kakashi_borrowing.py:240-250).
+	if len(k.sessions) > 0 {
+		kept := k.sessions[:0]
+		keptSerials := make(map[int]bool, len(k.sessions))
+		for _, s := range k.sessions {
+			keep := s == k.activeBorrow ||
+				isDonorPending(a, self, s, nowMS) ||
+				k.sessionHasLiveBuff(self, s, nowMS) ||
+				k.sessionHasLiveSummon(a, self, s) ||
+				(s.comboUntil.Active && s.comboUntil.AtMS > nowMS)
+			if keep {
+				kept = append(kept, s)
+				keptSerials[s.serial] = true
+			}
+		}
+		k.sessions = kept
+		for tmpl, serial := range k.borrowBuffOwners {
+			if !keptSerials[serial] {
+				delete(k.borrowBuffOwners, tmpl)
+			}
 		}
 	}
 }
@@ -423,30 +700,85 @@ func (k *KakashiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 
 func (k *KakashiBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, out arena.HitOutcome, nowMS int64) {
 	for _, s := range k.sessions {
-		if s.used {
+		if s.used && !ruleForDonor(s.tankID).SuppressOnBulletHit {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
 			s.donor.OnBulletHit(a, self, target, proj, out, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
 		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
 	}
 }
 
 func (k *KakashiBehavior) OnDashHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, out arena.HitOutcome, nowMS int64) {
 	for _, s := range k.sessions {
 		if s.used {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
 			s.donor.OnDashHit(a, self, target, proj, out, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
 		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
 	}
 }
 
 func (k *KakashiBehavior) OnTargetDeath(a *arena.Arena, self, victim *arena.TankActor, nowMS int64) {
 	for _, s := range k.sessions {
-		if s.used {
+		if s.used && ruleForDonor(s.tankID).AllowOnTargetDeath {
+			snap := k.beginDonorRun(a, self, s, true, nowMS)
 			s.donor.OnTargetDeath(a, self, victim, nowMS)
+			k.endDonorRun(a, self, s, snap, true, nowMS)
+		}
+	}
+	if k.activeBorrow != nil && k.activeBorrow.used {
+		k.borrowFinished(a, self, k.activeBorrow, nowMS)
+	}
+}
+
+func (k *KakashiBehavior) breakBorrowedStealth(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	for _, tmpl := range []int{330131, 322201, 305202, 390201} {
+		if self.HasBuff(tmpl, nowMS) {
+			self.RemoveBuffByTemplate(a, tmpl, nowMS)
 		}
 	}
 }
 
+func (k *KakashiBehavior) borrowedBasicSession(self *arena.TankActor, nowMS int64) *kakashiBorrowSession {
+	for i := len(k.sessions) - 1; i >= 0; i-- {
+		s := k.sessions[i]
+		if !s.used || s.generation != self.Generation {
+			continue
+		}
+		if k.borrowedBasicActive(self, s, nowMS) {
+			return s
+		}
+	}
+	return nil
+}
+
+func (k *KakashiBehavior) borrowFinished(a *arena.Arena, self *arena.TankActor, sess *kakashiBorrowSession, nowMS int64) {
+	if sess == nil || k.activeBorrow != sess || !sess.used {
+		return
+	}
+	skill := k.donorSlotSkill(a, self, sess, 1, nowMS)
+	if skill == sess.baseSkill && !isDonorPending(a, self, sess, nowMS) {
+		k.activeBorrow = nil
+		k.emitCD(a, self, 1, true)
+	}
+}
+
 func (k *KakashiBehavior) castBorrowed(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
-	if k.ready != nil || k.dash != nil || k.vanish != nil {
+	if k.ready != nil || k.dash != nil || k.vanish != nil || self.SkillSealed(a, 1, nowMS) {
+		return true
+	}
+	for _, s := range k.sessions {
+		if s != k.activeBorrow && s.used && s.donor.Blocked(a, self, "attack", nowMS) {
+			return true
+		}
+	}
+	if k.activeBorrow == nil && self.Blocked(a, "attack", nowMS) {
 		return true
 	}
 	start := ptFromInt(req.Start)
@@ -461,19 +793,26 @@ func (k *KakashiBehavior) castBorrowed(a *arena.Arena, self *arena.TankActor, re
 		if target.Camp != self.Camp && !a.TeamVisible(self, target, nowMS) {
 			return true
 		}
-		k.borrowedSerial++
 		donor := NewBehavior(target.TankID, k.cat)
+		if _, isBase := donor.(*arena.BaseBehavior); isBase {
+			return true
+		}
+		k.borrowedSerial++
 		if bb, okB := donor.(arena.BorrowableBehavior); okB {
 			bb.SetBorrowedMode(true)
 		}
-		k.activeBorrow = &kakashiBorrowSession{
-			serial:     k.borrowedSerial,
-			tankID:     target.TankID,
-			generation: self.Generation,
-			donor:      donor,
+		sess := &kakashiBorrowSession{
+			serial:        k.borrowedSerial,
+			tankID:        target.TankID,
+			generation:    self.Generation,
+			scatterCount:  3,
+			enhancedCount: 2,
+			donor:         donor,
 		}
-		self.SetCooldown(1, 330201, nowMS+skillCooldown(a, 10000))
-		self.RemoveBuffByTemplate(a, 330131, nowMS)
+		sess.baseSkill = k.donorSlotSkill(a, self, sess, 1, nowMS)
+		k.activeBorrow = sess
+		self.SetCooldown(1, 330201, nowMS+self.SkillCooldown(a, 10000, 1))
+		k.breakBorrowedStealth(a, self, nowMS)
 		self.AddMP(a, -10, false)
 		k.empower(a, self, nowMS)
 		self.ApplyBuff(a, arena.BuffSpec{TemplateID: 330203, SourceID: self.ID, DurationMS: -1, HasDuration: true}, nowMS)
@@ -493,18 +832,39 @@ func (k *KakashiBehavior) castBorrowed(a *arena.Arena, self *arena.TankActor, re
 	if cs, ok := self.Cooldowns.Get(1); ok && cs.SkillID != 0 {
 		savedSkill = cs.SkillID
 	}
-	self.SetCooldown(1, savedSkill, 0)
-	beforePktLen := len(a.QueueSceneUpdate().Skills) + len(a.QueueSceneUpdate().Fires) + len(a.QueueSceneUpdate().Moves)
+	if !sess.used {
+		self.SetCooldown(1, savedSkill, 0)
+	}
+	su := a.QueueSceneUpdate()
+	beforeSkills, beforeFires, beforeMoves, beforeHP, beforeShields := len(su.Skills), len(su.Fires), len(su.Moves), len(su.HP), len(su.Shields)
+	beforeBuffs := len(self.Buffs.Values())
+	stealthVers := [4]int{
+		self.BuffVersion(330131),
+		self.BuffVersion(322201),
+		self.BuffVersion(305202),
+		self.BuffVersion(390201),
+	}
+	snap := k.beginDonorRun(a, self, sess, false, nowMS)
 	used := sess.donor.Cast(a, self, req, nowMS)
-	afterPktLen := len(a.QueueSceneUpdate().Skills) + len(a.QueueSceneUpdate().Fires) + len(a.QueueSceneUpdate().Moves)
+	k.endDonorRun(a, self, sess, snap, false, nowMS)
+	su = a.QueueSceneUpdate()
+	castDidAct := len(su.Skills) > beforeSkills || len(su.Fires) > beforeFires || len(su.Moves) > beforeMoves || len(su.HP) > beforeHP || len(su.Shields) > beforeShields || len(self.Buffs.Values()) > beforeBuffs || self.CooldownEnd(1) > 0
 	self.SetCooldown(1, savedSkill, savedCDEnd)
-	if used && (afterPktLen > beforePktLen || len(a.QueueSceneUpdate().Moves) >= 0) {
-		sess.used = true
-		k.sessions = append(k.sessions, sess)
-		k.activeBorrow = nil
-		self.RemoveBuffByTemplate(a, 330131, nowMS)
+	if used && castDidAct {
+		if !sess.used {
+			sess.used = true
+			k.sessions = append(k.sessions, sess)
+		}
+		for i, tmpl := range []int{330131, 322201, 305202, 390201} {
+			if self.HasBuff(tmpl, nowMS) && self.BuffVersion(tmpl) == stealthVers[i] {
+				self.RemoveBuffByTemplate(a, tmpl, nowMS)
+			}
+		}
 		k.empower(a, self, nowMS)
-		k.emitCD(a, self, 1, true)
+		k.borrowFinished(a, self, sess, nowMS)
+		if k.activeBorrow == sess {
+			k.emitCD(a, self, 1, true)
+		}
 	}
 	return true
 }
@@ -524,8 +884,32 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	if !ok {
 		return false
 	}
-	if self.Blocked(a, "attack", nowMS) || self.CooldownEnd(req.Slot) > nowMS {
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, req.Slot, nowMS) || self.CooldownEnd(req.Slot) > nowMS {
 		return true
+	}
+	if req.Slot == 0 {
+		if bs := k.borrowedBasicSession(self, nowMS); bs != nil {
+			if handled, acted := k.donorCastCustom(a, self, bs, req, nowMS); handled {
+				if acted {
+					k.breakBorrowedStealth(a, self, nowMS)
+				}
+				return true
+			}
+			su := a.QueueSceneUpdate()
+			beforeSkills, beforeFires, beforeMoves := len(su.Skills), len(su.Fires), len(su.Moves)
+			snap := k.beginDonorRun(a, self, bs, false, nowMS)
+			used := bs.donor.Cast(a, self, req, nowMS)
+			k.endDonorRun(a, self, bs, snap, false, nowMS)
+			if used {
+				su = a.QueueSceneUpdate()
+				if len(su.Skills) > beforeSkills || len(su.Fires) > beforeFires || len(su.Moves) > beforeMoves {
+					k.breakBorrowedStealth(a, self, nowMS)
+					k.emitCD(a, self, 0, true)
+					return true
+				}
+			}
+			return true
+		}
 	}
 	fee := map[int]int{0: 0, 2: 75, 10: 25}[req.Slot]
 	start := ptFromInt(req.Start)
@@ -535,17 +919,17 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 
 	power := self.CombatStat(a, "iEgAtk", nowMS)
-	self.RemoveBuffByTemplate(a, 330131, nowMS)
+	k.breakBorrowedStealth(a, self, nowMS)
 	self.AddMP(a, -fee, false)
 
 	var cdMS int64
 	switch req.Slot {
 	case 0:
-		cdMS = self.FireIntervalMS(a, nowMS)
+		cdMS = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
 	case 2:
-		cdMS = skillCooldown(a, 30000)
+		cdMS = self.SkillCooldown(a, 30000, 2)
 	case 10:
-		cdMS = skillCooldown(a, 8000)
+		cdMS = self.SkillCooldown(a, 8000, 10)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 
@@ -557,7 +941,9 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			Start:         &start,
 			Raw:           power,
 		}, nowMS)
-		k.emitCD(a, self, 0, false)
+		if a.ActiveCaster != self {
+			k.emitCD(a, self, 0, false)
+		}
 		return true
 	}
 	if req.Slot == 0 {
@@ -573,9 +959,11 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 
 	body := self.PrepareDisplacement(a, nowMS, false, false)
+	a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(body.X), int16(body.Y)))
 	bodyPt := ptFromInt(body)
 	if req.Slot == 10 {
 		dur := self.SetMotion(a, bodyPt, aimedPoint(start, dest, 480.0, false), 720, 8, 3, nowMS)
+		emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
 		dash := &kakashiDashState{start: start, generation: self.Generation, power: power}
 		dash.previous.Set(nowMS)
 		a.RegisterDeadline(&dash.previous)
@@ -643,6 +1031,7 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 						}
 						kDur := tgt.SetMotion(ar, p, knockDest, 480, 8, 1, dueMS)
 						tgt.ForcedUntil.Set(dueMS + kDur)
+						emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 480, 1)
 					}
 				}
 			}
@@ -779,7 +1168,9 @@ func (k *KakashiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
 		})
 	}
-	k.emitCD(a, self, req.Slot, false)
+	if a.ActiveCaster != self {
+		k.emitCD(a, self, req.Slot, false)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

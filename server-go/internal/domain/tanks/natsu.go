@@ -61,6 +61,28 @@ func (n *NatsuBehavior) slotSkill(self *arena.TankActor, slot int, nowMS int64) 
 	return natsuSlots[slot]
 }
 
+func (n *NatsuBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (n *NatsuBehavior) IsReady() bool {
+	return n.ready != nil
+}
+
+func (n *NatsuBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range natsuSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (n *NatsuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	emitCooldownSlot(a, self, n.slotSkill(self, slot, nowMS), slot, -1, self.CooldownEnd(slot), 0, changed)
 }
@@ -81,6 +103,7 @@ func (n *NatsuBehavior) emitSlots(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (n *NatsuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	n.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 365101, SourceID: self.ID}, nowMS)
 	n.emitSlots(a, self, nowMS)
 }
@@ -94,11 +117,11 @@ func (n *NatsuBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _ 
 	return n.ready != nil || n.dash != nil
 }
 
-func (n *NatsuBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+func (n *NatsuBehavior) SpeedOverride(_ *arena.Arena, _ *arena.TankActor, _ int64) (float64, bool) {
 	if n.ready != nil || n.dash != nil {
-		return 0
+		return 0, true
 	}
-	return base
+	return 0, false
 }
 
 func (n *NatsuBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
@@ -161,7 +184,7 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	skill := n.slotSkill(self, slot, nowMS)
 	enhanced := skill == 365501 || skill == 365601
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skill, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
 		n.passive(a, self, slot, nowMS)
 	}
@@ -178,7 +201,11 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	case 1:
 		cast := &natsuReady{skill: skill, dest: dest, power: power, generation: self.Generation, enhanced: enhanced}
 		n.ready = cast
-		body := self.PrepareDisplacement(a, nowMS, false, true)
+		hadMotion := self.Motion != nil
+		body := self.PrepareDisplacement(a, nowMS, false, false)
+		if !(hadMotion && self.Motion == nil) {
+			body = req.Start
+		}
 		self.Position = body
 		self.Motion = nil
 		ownerID := self.ID
@@ -238,7 +265,12 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		if geometry.Dist(start, dest) > 336 {
 			dest = clampDistDest(start, dest, 336)
 		}
-		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, true))
+		hadMotion := self.Motion != nil
+		stoppedBody := self.PrepareDisplacement(a, nowMS, false, false)
+		body := start
+		if hadMotion && self.Motion == nil {
+			body = ptFromInt(stoppedBody)
+		}
 		dur := self.SetMotion(a, body, dest, 600, 0, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		buffID := 365301
@@ -309,7 +341,9 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		n.emitSlots(a, self, nowMS)
 		n.queueAura(a, self, aura, 1, nowMS+500)
 	}
-	n.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		n.emitCD(a, self, slot, false, nowMS)
+	}
 	return true
 }
 

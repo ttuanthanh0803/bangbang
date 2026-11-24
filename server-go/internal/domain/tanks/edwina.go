@@ -45,8 +45,37 @@ func NewEdwinaBehavior() arena.TankBehavior {
 	return &EdwinaBehavior{}
 }
 
-func (t *EdwinaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.combatUntil)
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (t *EdwinaBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Edwina is in 500ms Space sword windup (341301).
+func (t *EdwinaBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *EdwinaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range edwinaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot.
+func (t *EdwinaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skill, ok := edwinaSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 1 && t.channel != nil {
+		skill = 341221
+	}
+	pkt := arena.EncodeCooldown(uint32(skill), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *EdwinaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
@@ -76,8 +105,10 @@ func (t *EdwinaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *EdwinaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.combatUntil)
 	self.MP = rowInt(self.Stats, "iMp", 100)
 	t.combatUntil.Clear()
+	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 341101, 341102, 341103, 341104)
 	t.emitCD(a, self, 1, true)
 	t.stepIdle(a, self.ID, self.Generation, nowMS+1000)
@@ -151,9 +182,11 @@ func (t *EdwinaBehavior) endChannel(a *arena.Arena, self *arena.TankActor, nowMS
 		return
 	}
 	t.channel = nil
-	startSlotCooldown(a, self, 341201, 1, 1000, nowMS)
+	cd := self.SkillCooldown(a, 1000, 1)
+	self.SetCooldown(1, 341201, nowMS+cd)
 	removeBuffIDs(a, self, nowMS, 341201, 341202, 341203, 341204)
 	t.emitCD(a, self, 1, true)
+	t.emitCD(a, self, 1, false)
 	self.SyncSpeed(a, nowMS)
 }
 
@@ -191,9 +224,15 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		return false
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 1000, 2: skillCooldown(a, 25000), 10: skillCooldown(a, 10000)}[slot]
+	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 1000, 2: self.SkillCooldown(a, 25000, 2), 10: self.SkillCooldown(a, 10000, 10)}[slot]
 	self.SetCooldown(slot, skillID, nowMS+baseCD)
-	t.emitCD(a, self, slot, false)
+	if slot == 1 && self.MP < 10 {
+		self.SetCooldown(1, 341201, nowMS)
+		return false
+	}
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false)
+	}
 	ownerID := self.ID
 	switch slot {
 	case 0:
@@ -205,10 +244,6 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Start:         &start,
 		}, nowMS)
 	case 1:
-		if self.MP < 10 {
-			self.SetCooldown(1, 341201, nowMS)
-			return false
-		}
 		ch := &edwinaChannel{generation: self.Generation, slows: make(map[arena.ActorGenKey]edwinaSlow)}
 		t.channel = ch
 		applyBuffIDs(a, self, self, nowMS, 341201, 341202, 341203, 341204)
@@ -216,7 +251,11 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		t.emitCD(a, self, 1, true)
 	case 10:
 		endpoint := aimedPoint(start, dest, 336, true)
+		hadMotion := self.Motion != nil
 		origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		if !(hadMotion && self.Motion == nil) {
+			origin = start
+		}
 		dur := self.SetMotion(a, origin, endpoint, 600, 0, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		ver := self.BuffVersion(341401) + 1
@@ -235,7 +274,11 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			emitMoveScene(a, self, intPoint(self.Motion.Dest), 600, 3)
 		}
 	case 2:
+		hadMotion := self.Motion != nil
 		origin := self.PrepareDisplacement(a, nowMS, false, false)
+		if !(hadMotion && self.Motion == nil) {
+			origin = req.Start
+		}
 		self.Position = origin
 		self.Motion = nil
 		sw := &edwinaSword{
@@ -254,7 +297,7 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			t.ready = nil
 			removeBuffIDs(ar, cur, dueMS, 341321)
 			emitSkillScene(ar, cur, 341301, sw.start, sw.dest, 0)
-			for _, tgt := range stripEnemyTargets(ar, cur, sw.start, sw.dest, 600, 150, dueMS) {
+			for _, tgt := range edwinaStripEnemies(ar, cur, sw.start, sw.dest, 600, 150, dueMS) {
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, sw.power, "2.23"), combatmath.SchoolEnergy, 341301, dueMS)
 			}
 			sw.id = ar.AddObject(341302, cur.Camp, cur.ID, intPoint(sw.start))
@@ -264,7 +307,7 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				ar.Queue(dueMS+int64(idx)*500, func(a2 *arena.Arena, fMS int64) {
 					c2, ok2 := a2.Actor(ownerID)
 					if ok2 {
-						for _, tgt := range stripEnemyTargets(a2, c2, sw.start, sw.dest, 600, 150, fMS) {
+						for _, tgt := range edwinaStripEnemies(a2, c2, sw.start, sw.dest, 600, 150, fMS) {
 							_, _ = c2.Damage(a2, tgt, decMulStr(a2.DecCtx, sw.power, "0.82"), arena.DamageOptions{
 								School:   combatmath.SchoolEnergy,
 								SkillID:  341301,
@@ -273,7 +316,7 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 							applyBuffDur(a2, c2, tgt, 341311, 550, fMS)
 							applyBuffDur(a2, c2, tgt, 341312, 550, fMS)
 						}
-						if c2.Alive && c2.Generation == sw.generation && stripHitCircleDistance(c2.PositionAt(fMS), sw.start, sw.dest, 600, 150) <= geometry.TankContactRadius {
+						if c2.Alive && c2.Generation == sw.generation && geometry.InStrip(c2.PositionAt(fMS), sw.start, sw.dest, 600, 150) {
 							applyBuffDur(a2, c2, c2, 341313, min64(550, max64(1, sw.end.AtMS-fMS)), fMS)
 							if fIdx%2 == 0 {
 								_, _ = c2.RestoreHP(a2, decMulStr(a2.DecCtx, c2.MaxHP, "0.03"), c2, fMS)
@@ -308,7 +351,10 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 		t.resource(ar, cur, -10, dueMS)
 		if idx%2 == 0 {
 			start := cur.PositionAt(dueMS)
-			for _, tgt := range areaEnemyTargets(ar, cur, start, 144, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(start, tgt.PositionAt(dueMS)) > 144 {
+					continue
+				}
 				_, _ = cur.Damage(ar, tgt, decMulStr(ar.DecCtx, cur.CombatStat(ar, "iEgAtk", dueMS), "1.52"), arena.DamageOptions{
 					School:    combatmath.SchoolEnergy,
 					SkillID:   341201,
@@ -339,6 +385,19 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 		}
 		t.stepAura(ar, ownerID, ch, idx+1, dueMS+500)
 	})
+}
+
+func edwinaStripEnemies(a *arena.Arena, self *arena.TankActor, start, dest geometry.Point, length, width float64, nowMS int64) []*arena.TankActor {
+	var out []*arena.TankActor
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp {
+			continue
+		}
+		if geometry.InStrip(tgt.PositionAt(nowMS), start, dest, length, width) {
+			out = append(out, tgt)
+		}
+	}
+	return out
 }
 
 var _ = math.Abs

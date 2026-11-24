@@ -228,10 +228,10 @@ func TestAssetServerNonWhitelistedPathsNeverProxied(t *testing.T) {
 	}
 
 	direct := newAssetServer(assetConfig{
-		WWWDir:           www,
-		R2URL:            r2.URL,
-		FallbackURL:      fb.URL,
-		CacheFallback:    true,
+		WWWDir:        www,
+		R2URL:         r2.URL,
+		FallbackURL:   fb.URL,
+		CacheFallback: true,
 	})
 	recDirect := httptest.NewRecorder()
 	direct.ServeHTTP(recDirect, httptest.NewRequest(http.MethodGet, "/../etc/passwd", nil))
@@ -313,5 +313,67 @@ func TestDynamicFlashCubs(t *testing.T) {
 	}
 	if !strings.Contains(recList.Body.String(), `ip="192.168.10.19" port="49119"`) {
 		t.Fatalf("serverList.cub unexpected body:\n%s", recList.Body.String())
+	}
+}
+
+func TestAssetServerPreferR2HeadXMLAndAdminHeaders(t *testing.T) {
+	t.Parallel()
+	www := t.TempDir()
+	localPath := filepath.Join(www, "rez", "pref.png")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("local-old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	adminIndex := filepath.Join(www, "admin", "buff", "index.html")
+	if err := os.MkdirAll(filepath.Dir(adminIndex), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adminIndex, []byte("<h1>Admin</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rez/pref.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("r2-fresh"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer r2.Close()
+
+	mux := NewMux(Options{
+		WWWDir:          www,
+		AssetR2URL:      r2.URL,
+		AssetPreferR2:   true,
+		EnableAdminBuff: true,
+	})
+
+	// 1. AssetPreferR2 serves R2 before local www file.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rez/pref.png", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "r2-fresh" || rec.Header().Get("X-Asset-Source") != "r2" {
+		t.Fatalf("preferR2 = (%d, %q, %q), want (200, r2-fresh, r2)", rec.Code, rec.Header().Get("X-Asset-Source"), rec.Body.String())
+	}
+
+	// 2. HEAD missing .xml returns 200 with Content-Length and empty body.
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/rez/missing.xml", nil))
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 || recHead.Header().Get("Content-Length") == "" {
+		t.Fatalf("HEAD missing.xml = (%d, bodyLen=%d, CL=%q)", recHead.Code, recHead.Body.Len(), recHead.Header().Get("Content-Length"))
+	}
+
+	// 3. Loopback /admin/buff/ sets strict CSP and Referrer-Policy: no-referrer.
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/admin/buff/", nil)
+	reqAdmin.RemoteAddr = "127.0.0.1:12345"
+	recAdmin := httptest.NewRecorder()
+	mux.ServeHTTP(recAdmin, reqAdmin)
+	if recAdmin.Code != http.StatusOK {
+		t.Fatalf("loopback /admin/buff/ = %d, want 200", recAdmin.Code)
+	}
+	if recAdmin.Header().Get("Referrer-Policy") != "no-referrer" || !strings.Contains(recAdmin.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("missing admin security headers: RP=%q CSP=%q", recAdmin.Header().Get("Referrer-Policy"), recAdmin.Header().Get("Content-Security-Policy"))
 	}
 }

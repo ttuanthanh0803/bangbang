@@ -14,7 +14,7 @@ import (
 var minionSlots = map[int]int{0: 335100, 1: 335201, 2: 335301, 10: 335401}
 
 type minionCast struct {
-	dest geometry.Point
+	dest  geometry.Point
 	power *apd.Decimal
 }
 
@@ -49,8 +49,62 @@ func NewMinionBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *MinionBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.eNextCharge)
+func (t *MinionBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *MinionBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *MinionBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: minionSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *MinionBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range minionSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncECharge(self)
+}
+
+func (t *MinionBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if sid, ok := minionSlots[slot]; ok {
+		cnt := int8(-1)
+		var next uint64
+		if slot == 1 {
+			cnt = int8(t.eCount)
+			next = uint64(max64(0, t.eNextCharge.AtMS))
+		}
+		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
+		return &pkt
+	}
+	return nil
 }
 
 func (t *MinionBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -81,8 +135,10 @@ func (t *MinionBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *MinionBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eNextCharge)
 	self.MP = 100
 	t.ready = nil
+	t.syncCooldownSlots(self)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: 100})
 	t.emitCD(a, self, 1)
 	t.stepEnergy(a, self.ID, self.Generation, nowMS+1000)
@@ -97,6 +153,14 @@ func (t *MinionBehavior) stepEnergy(a *arena.Arena, ownerID, gen int, atMS int64
 		t.stepEnergy(ar, ownerID, gen, dueMS+1000)
 		t.resource(ar, cur, 5, dueMS)
 	})
+}
+
+func (t *MinionBehavior) baseBlocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
+	saved := t.ready
+	t.ready = nil
+	blocked := self.Blocked(a, action, nowMS)
+	t.ready = saved
+	return blocked
 }
 
 func (t *MinionBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action string, nowMS int64) bool {
@@ -115,33 +179,40 @@ func (t *MinionBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 		return
 	}
 	t.ready = nil
-	startSlotCooldown(a, self, 335401, 10, 3000, nowMS)
+	self.SetCooldown(10, 335401, nowMS+self.SkillCooldown(a, 3000, 10))
+	t.emitCD(a, self, 10)
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 335401))
 	self.SyncSpeed(a, nowMS)
 }
 
 func (t *MinionBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.ready != nil && (t.BaseBehavior.Blocked(a, self, "attack", nowMS) || self.SkillSealed(a, 10, nowMS)) {
+	for k, mk := range t.turretMarks {
+		if mk.endMS <= nowMS {
+			delete(t.turretMarks, k)
+		}
+	}
+	if t.ready != nil && (t.baseBlocked(a, self, "attack", nowMS) || self.SkillSealed(a, 10, nowMS)) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
 	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
 		for t.eCount < 2 && nowMS >= t.eNextCharge.AtMS {
 			t.eCount++
 			if t.eCount < 2 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 6000))
+				t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.eNextCharge.Clear()
 			}
 		}
+		t.syncECharge(self)
 		t.emitCD(a, self, 1)
 	}
 }
 
-func (t *MinionBehavior) OutgoingBonus(a *arena.Arena, self, target *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
+func (t *MinionBehavior) DamageBonus(a *arena.Arena, self, target *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
 	if opts.Basic && target != nil && target.HasBuff(335311, nowMS) && target.BuffSource(335311) == self.ID {
-		return pycompat.MustDecimal("0.25")
+		return pycompat.MustDecimal("1.25")
 	}
-	return pycompat.DecimalFromInt(0)
+	return nil
 }
 
 func (t *MinionBehavior) dropComponent(a *arena.Arena, self *arena.TankActor, pos geometry.Point, gen int, nowMS int64) {
@@ -206,6 +277,11 @@ func (t *MinionBehavior) decayShield(a *arena.Arena, self *arena.TankActor, shie
 		if rem.Sign() < 0 {
 			rem = pycompat.DecimalFromInt(0)
 		}
+		if a.Calc != nil {
+			if q, err := a.Calc.Quantize(rem); err == nil {
+				rem = q
+			}
+		}
 		self.Shields[i].Remaining = rem
 		total := pycompat.DecimalFromInt(0)
 		for _, s := range self.Shields {
@@ -222,7 +298,8 @@ func (t *MinionBehavior) deviceArea(a *arena.Arena, self *arena.TankActor, pos g
 		d := geometry.Dist(pos, tgt.PositionAt(nowMS))
 		if d <= 240 {
 			applyBuffIDs(a, self, tgt, nowMS, 335311, 335312)
-		} else {
+		}
+		if d >= 240 && d <= 264 {
 			applyBuffIDs(a, self, tgt, nowMS, 335313, 335314)
 		}
 	}
@@ -264,8 +341,10 @@ func (t *MinionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 1000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
-	t.emitCD(a, self, slot)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	ownerID := self.ID
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -287,7 +366,7 @@ func (t *MinionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if !ok || t.ready != cast || !cur.Alive {
 				return
 			}
-			if t.BaseBehavior.Blocked(ar, cur, "attack", dueMS) || cur.SkillSealed(ar, 10, dueMS) {
+			if t.baseBlocked(ar, cur, "attack", dueMS) || cur.SkillSealed(ar, 10, dueMS) {
 				t.Interrupt(ar, cur, "blocked", dueMS)
 				return
 			}
@@ -295,9 +374,14 @@ func (t *MinionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			cStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, 335401, cStart, cast.dest, 0)
 			cur.SyncSpeed(ar, dueMS)
-			for _, tgt := range stripEnemyTargets(ar, cur, cStart, cast.dest, 600, 96, dueMS) {
-				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.99"), combatmath.SchoolPhysical, 335401, dueMS)
-				applyBuffIDs(ar, cur, tgt, dueMS, 335402)
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) {
+					continue
+				}
+				if geometry.InStrip(tgt.PositionAt(dueMS), cStart, cast.dest, 600, 96) {
+					dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.99"), combatmath.SchoolPhysical, 335401, dueMS)
+					applyBuffIDs(ar, cur, tgt, dueMS, 335402)
+				}
 			}
 		})
 		emitSkillReadyScene(a, self, 335401, start, dest, 0)
@@ -308,8 +392,9 @@ func (t *MinionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if slot == 1 {
 		t.eCount--
 		if !t.eNextCharge.Active {
-			t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncECharge(self)
 		t.resource(a, self, -30, nowMS)
 		t.emitCD(a, self, 1)
 		stats := make(map[string]string, len(self.Stats)+4)
@@ -387,11 +472,8 @@ type minionTurretBehavior struct {
 	componentDropped bool
 }
 
-func (m *minionTurretBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&m.passiveReadyAt)
-}
-
 func (m *minionTurretBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&m.passiveReadyAt)
 	self.Cooldowns.Delete(0)
 	self.Cooldowns.Delete(1)
 	self.Cooldowns.Delete(2)
@@ -403,12 +485,37 @@ func (m *minionTurretBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, no
 }
 
 func (m *minionTurretBehavior) OnDeath(a *arena.Arena, self, killer *arena.TankActor, nowMS int64) {
+	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
 	if !m.componentDropped {
 		m.componentDropped = true
 		if owner, ok := a.Actor(m.ownerID); ok && owner.Generation == m.ownerGen {
 			m.host.dropComponent(a, owner, self.PositionAt(nowMS), m.ownerGen, nowMS)
 		}
 	}
+}
+
+func (m *minionTurretBehavior) DamageBonus(a *arena.Arena, self, target *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
+	if !opts.Basic || target == nil {
+		return nil
+	}
+	owner, okO := a.Actor(m.ownerID)
+	if !okO || owner.Generation != m.ownerGen {
+		return nil
+	}
+	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
+	mk := m.host.turretMarks[key]
+	stacks := 0
+	if mk != nil && mk.endMS > nowMS {
+		stacks = mk.stacks
+	}
+	factor := pycompat.DecimalFromInt(1)
+	if stacks > 0 {
+		factor = decAdd(a.DecCtx, factor, decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.025"))
+	}
+	if target.HasBuff(335312, nowMS) && target.BuffSource(335312) == owner.ID {
+		factor = decMulStr(a.DecCtx, factor, "1.25")
+	}
+	return factor
 }
 
 func (m *minionTurretBehavior) stepTick(a *arena.Arena, selfID, tick int, atMS int64) {
@@ -432,15 +539,27 @@ func (m *minionTurretBehavior) stepTick(a *arena.Arena, selfID, tick int, atMS i
 		if !cur.Blocked(ar, "attack", dueMS) && !cur.SkillSealed(ar, 0, dueMS) && dueMS >= m.passiveReadyAt.AtMS {
 			var best *arena.TankActor
 			bestD := math.Inf(1)
-			for _, tgt := range areaEnemyTargets(ar, cur, start, 480, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+					continue
+				}
 				tPos := tgt.PositionAt(dueMS)
+				d := geometry.Dist(start, tPos)
+				if d > 480 {
+					continue
+				}
+				targetTypes := tgt.BuffTypes(ar, dueMS)
+				_, invisible := targetTypes[26]
+				_, revealed := targetTypes[32]
+				if invisible && !revealed {
+					continue
+				}
 				if _, hasW := ar.Map.WallContact(start, tPos, 0, nil, false); hasW {
 					continue
 				}
 				if _, hasWater := geometry.RectContact(start, tPos, ar.WaterWallRects(dueMS), 0); hasWater {
 					continue
 				}
-				d := geometry.Dist(start, tPos)
 				if best == nil || d < bestD || (d == bestD && tgt.ID < best.ID) {
 					bestD = d
 					best = tgt
@@ -449,21 +568,6 @@ func (m *minionTurretBehavior) stepTick(a *arena.Arena, selfID, tick int, atMS i
 			if best != nil {
 				m.passiveReadyAt.Set(dueMS + 1000)
 				raw := decMulStr(ar.DecCtx, cur.CombatStat(ar, "iAttack", dueMS), "0.5")
-				if owner, okO := ar.Actor(m.ownerID); okO && owner.Generation == m.ownerGen {
-					key := arena.ActorGenKey{ID: best.ID, Generation: best.Generation}
-					mk := m.host.turretMarks[key]
-					stacks := 0
-					if mk != nil && mk.endMS > dueMS {
-						stacks = mk.stacks
-					}
-					if stacks > 0 {
-						factor := decAdd(ar.DecCtx, pycompat.DecimalFromInt(1), decMulStr(ar.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.025"))
-						raw = decMul(ar.DecCtx, raw, factor)
-					}
-					if best.HasBuff(335312, dueMS) && best.BuffSource(335312) == owner.ID {
-						raw = decMulStr(ar.DecCtx, raw, "1.25")
-					}
-				}
 				cur.Shoot(ar, best.PositionAt(dueMS), arena.ShootOptions{
 					SkillTemplate: 335211,
 					School:        combatmath.SchoolPhysical,

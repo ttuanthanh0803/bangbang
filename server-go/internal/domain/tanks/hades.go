@@ -66,6 +66,37 @@ func (t *HadesBehavior) skill(slot int, self *arena.TankActor, nowMS int64) int 
 	return map[int]int{1: 367601, 2: 367301, 10: 367501}[slot]
 }
 
+func (t *HadesBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *HadesBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *HadesBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	if _, ok := hadesSlots[slot]; !ok {
+		return nil
+	}
+	skillID := t.skill(slot, self, nowMS)
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *HadesBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range hadesSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *HadesBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	emitCooldownSlot(a, self, t.skill(slot, self, nowMS), slot, -1, self.CooldownEnd(slot), 0, changed)
 }
@@ -80,6 +111,7 @@ func (t *HadesBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr in
 func (t *HadesBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	t.melee = false
 	t.ready, t.vanish = nil, nil
+	t.syncCooldownSlots(self)
 	self.SetCooldown(1, 367201, t.eBanks[0])
 	for _, s := range []int{0, 1, 2, 10} {
 		t.emitCD(a, self, s, true, nowMS)
@@ -236,15 +268,15 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	var target *arena.TankActor
 	if slot == 2 {
-		target = findTargetActor(a, self, req.TargetID, 480, nowMS)
-		if target == nil || !a.TeamVisible(self, target, nowMS) {
+		target = findTargetActor(a, self, req.TargetID, -1, nowMS)
+		if target == nil || geometry.Dist(start, target.PositionAt(nowMS)) > 480 || !a.TeamVisible(self, target, nowMS) {
 			return false
 		}
 	}
 	skill := t.skill(slot, self, nowMS)
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 6000}[slot]
-	self.SetCooldown(slot, skill, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 && !t.melee {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: skill,
@@ -253,13 +285,17 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		t.emitCD(a, self, 0, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 0, false, nowMS)
+		}
 		return true
 	}
 	emitSkillScene(a, self, skill, start, dest, 0)
 	if slot == 10 {
 		t.switchForm(a, self, nowMS)
-		t.emitCD(a, self, 10, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 10, false, nowMS)
+		}
 		return true
 	}
 	ownerID := self.ID
@@ -320,7 +356,9 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			})
 		})
 		self.SyncSpeed(a, nowMS)
-		t.emitCD(a, self, 2, false, nowMS)
+		if a.ActiveCaster != self {
+			t.emitCD(a, self, 2, false, nowMS)
+		}
 		return true
 	}
 	enh := t.melee && self.HasBuff(367602, nowMS)
@@ -397,7 +435,9 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			t.emitCD(a, self, 0, true, nowMS)
 		}
 	}
-	t.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	return true
 }
 

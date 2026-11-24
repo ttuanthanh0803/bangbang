@@ -7,7 +7,6 @@ import (
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/gamedata"
-	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var (
@@ -51,8 +50,40 @@ func newGundamBehavior(cat *gamedata.Catalog) *GundamBehavior {
 	}
 }
 
-func (g *GundamBehavior) OnSpawn(a *arena.Arena, _ *arena.TankActor, _ int64) {
+func (g *GundamBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (g *GundamBehavior) IsReady() bool {
+	return g.readyID != 0
+}
+
+func (g *GundamBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := gundamSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (g *GundamBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range gundamSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
+func (g *GundamBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
 	a.RegisterDeadline(&g.comboUntil)
+	g.syncCooldownSlots(self)
 }
 
 func (g *GundamBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _ int64) bool {
@@ -80,7 +111,7 @@ func (g *GundamBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 	}
 	g.readyID = 0
 	breakCD := rowInt64(g.skills[302801], "iSkillBreakCoolTime", 5000)
-	self.SetCooldown(2, 302801, nowMS+skillCooldown(a, breakCD))
+	self.SetCooldown(2, 302801, nowMS+self.SkillCooldown(a, breakCD, 2))
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 302801))
 	emitCooldownSlot(a, self, 302801, 2, -1, self.CooldownEnd(2), 0, false)
 }
@@ -160,9 +191,9 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 
 	var cdMS int64
 	if req.Slot == 0 {
-		cdMS = skillCooldown(a, self.FireIntervalMS(a, nowMS))
+		cdMS = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
 	} else {
-		cdMS = skillCooldown(a, rowInt64(row, "iCoolTime", 8000))
+		cdMS = self.SkillCooldown(a, rowInt64(row, "iCoolTime", 8000), req.Slot)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 
@@ -178,7 +209,9 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Raw:             dmg,
 			Power:           power,
 		}, nowMS)
-		emitCooldownSlot(a, self, skillID, 0, -1, self.CooldownEnd(0), 0, false)
+		if a.ActiveCaster != self {
+			emitCooldownSlot(a, self, skillID, 0, -1, self.CooldownEnd(0), 0, false)
+		}
 
 	case 1:
 		count := rowInt(row, "iCount", 3)
@@ -209,7 +242,9 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Owner: uint32(self.ID), Target: uint32(homingTarget.ID), SkillID: uint32(skillID),
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y),
 		})
-		emitCooldownSlot(a, self, skillID, 1, -1, self.CooldownEnd(1), 0, false)
+		if a.ActiveCaster != self {
+			emitCooldownSlot(a, self, skillID, 1, -1, self.CooldownEnd(1), 0, false)
+		}
 
 	case 10:
 		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302911], "fAddVal", "1"))
@@ -236,7 +271,20 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		speed := float64(rowInt(eff, "fEffectVal", 960))
 		dur := self.SetMotion(a, bodyPt, end, speed, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
-		emitCooldownSlot(a, self, skillID, 10, -1, self.CooldownEnd(10), 0, false)
+		if self.Motion != nil {
+			endPt := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(endPt.X),
+				Y:         int16(endPt.Y),
+				Speed:     int16(speed),
+				Direction: 8,
+				Kind:      3,
+			})
+		}
+		if a.ActiveCaster != self {
+			emitCooldownSlot(a, self, skillID, 10, -1, self.CooldownEnd(10), 0, false)
+		}
 
 	case 2:
 		g.castSerial++
@@ -279,8 +327,9 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			Owner: uint32(self.ID), SkillID: uint32(skillID),
 			SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
 		})
-		emitCooldownSlot(a, self, skillID, 2, -1, self.CooldownEnd(2), 0, false)
+		if a.ActiveCaster != self {
+			emitCooldownSlot(a, self, skillID, 2, -1, self.CooldownEnd(2), 0, false)
+		}
 	}
-	_ = pycompat.DecimalFromInt(0)
 	return true
 }

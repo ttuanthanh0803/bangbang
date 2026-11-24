@@ -36,10 +36,10 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
 	env := mapEnv(map[string]string{
-		"BB_BIND":             "0.0.0.0",
-		"BB_HTTP_PORT":        "18080",
-		"BB_LOG_LEVEL":        "warning",
-		"BB_LAUNCH_ID":        "env-launch",
+		"BB_BIND":                 "0.0.0.0",
+		"BB_HTTP_PORT":            "18080",
+		"BB_LOG_LEVEL":            "warning",
+		"BB_LAUNCH_ID":            "env-launch",
 		"BB_PPROF_ADDR":           "127.0.0.1:6060",
 		"BB_SHUTDOWN_TIMEOUT":     "15s",
 		"BB_SKIP_GAMEDATA":        "true",
@@ -99,6 +99,8 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "bad asset r2 url", args: []string{"--asset-r2-url", "not-a-url"}},
 		{name: "bad asset fallback scheme", args: []string{"--asset-fallback-url", "file:///etc/passwd"}},
 		{name: "bad env cache fallback", env: map[string]string{"BB_ASSET_CACHE_FALLBACK": "maybe"}},
+		{name: "bad env prefer r2", env: map[string]string{"BB_ASSET_PREFER_R2": "maybe"}},
+		{name: "admin key file without enable-admin-buff", args: []string{"--admin-key-file", "/tmp/k"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,5 +116,30 @@ func TestLoopbackPprofAccepted(t *testing.T) {
 		if _, err := config.Load([]string{"--pprof-addr", addr}, nil); err != nil {
 			t.Fatalf("expected loopback pprof addr %q to be valid, got: %v", addr, err)
 		}
+	}
+}
+
+func TestPythonEnvNormalizationParity(t *testing.T) {
+	env := mapEnv(map[string]string{
+		"BB_ASSET_PREFER_R2":      "yes",
+		"BB_ASSET_CACHE_FALLBACK": "no",
+		"BB_ASSET_FALLBACK_URL":   "off",
+		"BB_ASSET_R2_URL":         "https://cdn.example.com///",
+	})
+	cfg, err := config.Load(nil, env)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.AssetPreferR2 {
+		t.Fatal("AssetPreferR2 = false, want true for 'yes'")
+	}
+	if cfg.AssetCacheFallback {
+		t.Fatal("AssetCacheFallback = true, want false for 'no'")
+	}
+	if cfg.AssetFallbackURL != "" {
+		t.Fatalf("AssetFallbackURL = %q, want empty for 'off'", cfg.AssetFallbackURL)
+	}
+	if cfg.AssetR2URL != "https://cdn.example.com" {
+		t.Fatalf("AssetR2URL = %q, want trailing slash trimmed", cfg.AssetR2URL)
 	}
 }

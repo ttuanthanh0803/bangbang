@@ -198,6 +198,31 @@ func (q *Queries) GetPvEProgress(ctx context.Context, profileID int64) (PveProgr
 	return i, err
 }
 
+const getPvEProgressForUpdate = `-- name: GetPvEProgressForUpdate :one
+SELECT profile_id, clears, best_grade, second_pet_earned, second_pet_pending, pending_v3, maps_json, hard_maps_json, last_run, updated_at
+FROM pve_progress
+WHERE profile_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetPvEProgressForUpdate(ctx context.Context, profileID int64) (PveProgress, error) {
+	row := q.db.QueryRow(ctx, getPvEProgressForUpdate, profileID)
+	var i PveProgress
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Clears,
+		&i.BestGrade,
+		&i.SecondPetEarned,
+		&i.SecondPetPending,
+		&i.PendingV3,
+		&i.MapsJson,
+		&i.HardMapsJson,
+		&i.LastRun,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getPvEStamina = `-- name: GetPvEStamina :one
 SELECT profile_id, thew, thew_buy, thew_vip, tickets, updated_at
 FROM pve_stamina
@@ -206,6 +231,27 @@ WHERE profile_id = $1
 
 func (q *Queries) GetPvEStamina(ctx context.Context, profileID int64) (PveStamina, error) {
 	row := q.db.QueryRow(ctx, getPvEStamina, profileID)
+	var i PveStamina
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Thew,
+		&i.ThewBuy,
+		&i.ThewVip,
+		&i.Tickets,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getPvEStaminaForUpdate = `-- name: GetPvEStaminaForUpdate :one
+SELECT profile_id, thew, thew_buy, thew_vip, tickets, updated_at
+FROM pve_stamina
+WHERE profile_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetPvEStaminaForUpdate(ctx context.Context, profileID int64) (PveStamina, error) {
+	row := q.db.QueryRow(ctx, getPvEStaminaForUpdate, profileID)
 	var i PveStamina
 	err := row.Scan(
 		&i.ProfileID,

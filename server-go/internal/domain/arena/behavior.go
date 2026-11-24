@@ -31,7 +31,9 @@ type DamageOptions struct {
 	AllowFriendly      bool
 	CanCrit            bool
 	Critical           bool
+	CriticalHandled    bool
 	CriticalDisplay    bool
+	DisableCrystalVamp bool
 	AttackerAP         *apd.Decimal
 	ArmorConstant      *apd.Decimal
 	ReductionPct       *apd.Decimal
@@ -46,10 +48,12 @@ type DamageOptions struct {
 	HasSourceGen       bool
 	CreditOverrideID   uint32
 	Lifesteal          *apd.Decimal
+	HPSwapLoss         *apd.Decimal
 	Execute            bool
 	SkipPassive        bool
 	FuryFlag           uint8
 	Tag                string
+	ResolvedDamage     *apd.Decimal
 }
 
 // ActorGenKey identifies an actor lifetime generation for per-life hit deduplication.
@@ -115,6 +119,7 @@ type FlightProjectile struct {
 	DashID           uint32
 	Hits             []int
 	HitsGen          []ActorGenKey
+	SharedHits       map[ActorGenKey]struct{}
 	CriticalDisplay  bool
 	Context          any
 	Tag              string
@@ -165,8 +170,10 @@ type ShootOptions struct {
 	Proc            bool
 	InverseArmor    bool
 	CriticalDisplay bool
+	SharedHits      map[ActorGenKey]struct{}
 	Context         any
 	Tag             string
+	SkipMapAmmo     bool
 }
 
 // TankBehavior is the strategy interface implemented per tank ID (with BaseBehavior defaults).
@@ -229,9 +236,24 @@ type ProjectileAbsorber interface {
 	AbsorbProjectile(a *Arena, self *TankActor, proj *FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool
 }
 
+// ResourceProvider marks actors whose behavior manages a custom MP/energy resource pool.
+type ResourceProvider interface {
+	AddResource(a *Arena, self *TankActor, delta int, nowMS int64)
+}
+
 // BorrowableBehavior allows Kakashi's borrowed E executor to run a donor's E in isolation from independent donor passives.
 type BorrowableBehavior interface {
 	SetBorrowedMode(borrowed bool)
+}
+
+// DamageRedirector allows a behavior (e.g. CaoCao hostage) to redirect part of incoming post-mitigation damage.
+type DamageRedirector interface {
+	RedirectDamage(a *Arena, self *TankActor, amount *apd.Decimal, school combatmath.School, nowMS int64) *apd.Decimal
+}
+
+// DefenseStripper allows a behavior (e.g. Songoku) to strip additional buffs when defenses are suppressed.
+type DefenseStripper interface {
+	StripDefenses(a *Arena, self *TankActor, nowMS int64)
 }
 
 // StasisHoldProvider marks summon behaviors (e.g., NoelBox) that freeze held target cooldowns each tick.
@@ -257,6 +279,27 @@ type TargetStatLoanProvider interface {
 // MapActorRect marks static map actors/destructible obstacles using an axis-aligned collision rect.
 type MapActorRect interface {
 	CollisionRect() (geometry.Rect, bool)
+}
+
+// DeadlineShifter allows behaviors with dynamic Deadline fields (e.g. active casts/channels)
+// to shift those timestamps cleanly during Arena.ShiftAll on pause/resume.
+type DeadlineShifter interface {
+	ShiftDeadlines(deltaMS int64)
+}
+
+// CleanseTargetObserver is implemented by behaviors tracking cleansable marks or links on other actors (e.g. Naruto e_hits, Dracula link).
+type CleanseTargetObserver interface {
+	OnTargetCleanse(a *Arena, self *TankActor, target *TankActor, nowMS int64)
+}
+
+// EmergencyReactor is implemented by behaviors that react immediately when damage is resolved in the arena (e.g. Baymax 10000073).
+type EmergencyReactor interface {
+	EmergencyCheck(a *Arena, self *TankActor, nowMS int64)
+}
+
+// SkillSealer allows a behavior to seal skill slots dynamically.
+type SkillSealer interface {
+	SkillSealed(a *Arena, self *TankActor, slot int, nowMS int64) bool
 }
 
 // BaseBehavior provides default no-op implementations for all TankBehavior hooks.
@@ -353,7 +396,8 @@ func (*BaseBehavior) OnDamageDealt(*Arena, *TankActor, *TankActor, HitOutcome, D
 func (*BaseBehavior) OnBasicDamage(*Arena, *TankActor, *TankActor, HitOutcome, int64) {}
 
 // OnSkillDamage is a no-op default hook.
-func (*BaseBehavior) OnSkillDamage(*Arena, *TankActor, *TankActor, HitOutcome, DamageOptions, int64) {}
+func (*BaseBehavior) OnSkillDamage(*Arena, *TankActor, *TankActor, HitOutcome, DamageOptions, int64) {
+}
 
 // OnControl is a no-op default hook.
 func (*BaseBehavior) OnControl(*Arena, *TankActor, *TankActor, *BuffInstance, int64) {}

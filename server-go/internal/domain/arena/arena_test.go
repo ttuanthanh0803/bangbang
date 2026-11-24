@@ -19,13 +19,21 @@ import (
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
+var (
+	testCatalogOnce sync.Once
+	testCatalog     *gamedata.Catalog
+	testCatalogErr  error
+)
+
 func loadTestCatalog(t *testing.T) *gamedata.Catalog {
 	t.Helper()
-	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
-	if err != nil {
-		t.Fatalf("gamedata.Load: %v", err)
+	testCatalogOnce.Do(func() {
+		testCatalog, testCatalogErr = gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	})
+	if testCatalogErr != nil {
+		t.Fatalf("gamedata.Load: %v", testCatalogErr)
 	}
-	return cat
+	return testCatalog
 }
 
 func loadMap101(t *testing.T, cat *gamedata.Catalog) *geometry.BattleMap {
@@ -505,5 +513,114 @@ func TestTwentyConcurrentArenasRaceAndPanicIsolation(t *testing.T) {
 	}
 	if healthyFinished.Load() != numArenas-1 {
 		t.Fatalf("expected %d healthy arenas to finish, got %d", numArenas-1, healthyFinished.Load())
+	}
+}
+
+func TestArenaDeadlineClampingAndTieDrawLogic(t *testing.T) {
+	cat := loadTestCatalog(t)
+	bm := loadMap101(t, cat)
+	fc := clock.NewFake(time.UnixMilli(10_000))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID:       "clamp-1",
+		SceneID:       1,
+		MapID:         101,
+		Map:           bm,
+		Catalog:       cat,
+		Clock:         fc,
+		MaxDurationMS: 1_000, // ends at 11_000ms
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	stats, _ := cat.TankStats(10000001, 1, 0)
+	p1 := arena.NewTankActor(arena.TankActorConfig{ID: 1, TankID: 10000001, Camp: 1, Position: geometry.IntPoint{X: 444, Y: 612}, Stats: stats})
+	p2 := arena.NewTankActor(arena.TankActorConfig{ID: 2, TankID: 10000001, Camp: 2, Position: geometry.IntPoint{X: 540, Y: 612}, Stats: stats})
+	ar.AddActor(p1, 10_000)
+	ar.AddActor(p2, 10_000)
+
+	eventPastDeadlineRan := false
+	ar.Queue(11_050, func(*arena.Arena, int64) {
+		eventPastDeadlineRan = true
+	})
+
+	// Advance clock beyond max duration to 11_200ms.
+	ar.Step(11_200)
+
+	if !ar.Finished() {
+		t.Fatalf("expected arena to be finished at deadline")
+	}
+	if eventPastDeadlineRan {
+		t.Fatalf("event scheduled past matchEndDeadline must not execute")
+	}
+	res, ok := ar.Result()
+	if !ok {
+		t.Fatalf("expected result")
+	}
+	if res.WinnerCamp != 0 {
+		t.Fatalf("expected 0-0 kills to result in tie (winnerCamp=0), got %d", res.WinnerCamp)
+	}
+	if res.DurationMS != 1_000 {
+		t.Fatalf("expected DurationMS capped at 1000ms, got %d", res.DurationMS)
+	}
+}
+
+func TestArenaFinishFreezesActorsAndClearsPending(t *testing.T) {
+	cat := loadTestCatalog(t)
+	bm := loadMap101(t, cat)
+	fc := clock.NewFake(time.UnixMilli(0))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID:       "freeze-1",
+		SceneID:       1,
+		MapID:         101,
+		Map:           bm,
+		Catalog:       cat,
+		Clock:         fc,
+		MaxDurationMS: 5_000,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	stats, _ := cat.TankStats(10000001, 1, 0)
+	actor := arena.NewTankActor(arena.TankActorConfig{ID: 1, TankID: 10000001, Camp: 1, Position: geometry.IntPoint{X: 444, Y: 612}, Stats: stats})
+	ar.AddActor(actor, 0)
+
+	// Set motion from 444 to 468 over 200ms (speed 120).
+	actor.SetMotion(ar, geometry.Point{X: 444, Y: 612}, geometry.Point{X: 468, Y: 612}, 120, 3, 0, 0)
+	fc.Set(time.UnixMilli(100))
+	ar.Step(100)
+	posAt100 := actor.PositionAt(100)
+
+	// End match at 100ms.
+	ar.ForceFinish(1, false)
+
+	if !ar.Finished() {
+		t.Fatalf("expected arena to be finished")
+	}
+	if actor.Motion != nil {
+		t.Fatalf("expected actor.Motion to be nil after finishMatch")
+	}
+	// At 500ms, PositionAt must remain frozen at posAt100.
+	posLater := actor.PositionAt(500)
+	if posLater.X != posAt100.X || posLater.Y != posAt100.Y {
+		t.Fatalf("expected actor position to remain frozen at finish time, got %+v vs %+v", posLater, posAt100)
+	}
+	// SubmitInput must reject when finished.
+	if ar.SubmitInput(arena.InputCommand{ActorID: 1, MsgID: protocol.MsgCBattleMove}) {
+		t.Fatalf("expected SubmitInput to return false when arena is finished")
+	}
+}
+
+func TestDeadlineRegistryDeduplication(t *testing.T) {
+	reg := arena.NewDeadlineRegistry()
+	var d arena.Deadline
+	d.Set(1000)
+
+	// Register same pointer 3 times.
+	reg.Register(&d, &d, &d)
+
+	// Shift by 500ms -> should only shift once to 1500ms.
+	reg.ShiftAll(500)
+	if d.AtMS != 1500 {
+		t.Fatalf("expected deadline shifted exactly once to 1500ms, got %d", d.AtMS)
 	}
 }

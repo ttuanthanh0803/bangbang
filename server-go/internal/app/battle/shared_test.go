@@ -1,7 +1,9 @@
 package battle_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"testing"
@@ -9,8 +11,13 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/battle"
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
+	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/ranked"
 	"github.com/bangbang/server-go/internal/protocol"
+	"github.com/bangbang/server-go/internal/pycompat"
 	"github.com/bangbang/server-go/internal/store/postgres/pgtest"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
@@ -281,5 +288,97 @@ func TestSharedMatch4v4BotAIRace(t *testing.T) {
 	mu.Unlock()
 	if gotFrames == 0 {
 		t.Fatal("expected emitted frames from concurrent 4v4 Bot AI match")
+	}
+}
+
+func TestBattleEntryGoldenBinaryPackets(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalog(t)
+	bm, err := geometry.LoadBattleMap(cat, 101)
+	if err != nil {
+		t.Fatalf("LoadBattleMap(101): %v", err)
+	}
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "entry-golden",
+		SceneID: 1,
+		MapID:   101,
+		Map:     bm,
+		Catalog: cat,
+		Clock:   clk,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	s1, err := cat.TankStats(10000001, 5, 0)
+	if err != nil {
+		t.Fatalf("TankStats 1: %v", err)
+	}
+	s2, err := cat.TankStats(10000019, 6, 0)
+	if err != nil {
+		t.Fatalf("TankStats 2: %v", err)
+	}
+	a1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, AcctID: 1001, Name: "Hero", TankID: 10000001, TankLevel: 5,
+		Camp: 1, Human: true, Position: geometry.IntPoint{X: 444, Y: 612}, Stats: s1,
+	})
+	a1.HP = pycompat.DecimalFromInt(2911)
+	a1.MaxHP = pycompat.DecimalFromInt(2911)
+	a1.MP = 150
+	a1.MaxMP = 150
+
+	a2 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 2, AcctID: 1002, Name: "Gundam", TankID: 10000019, TankLevel: 6,
+		Camp: 2, Human: false, Position: geometry.IntPoint{X: 780, Y: 804}, Stats: s2,
+	})
+	a2.HP = pycompat.DecimalFromInt(3100)
+	a2.MaxHP = pycompat.DecimalFromInt(3100)
+	a2.MP = 100
+	a2.MaxMP = 100
+	a2.Shields = append(a2.Shields, combatmath.Shield{
+		ShieldID:  "s1",
+		Remaining: pycompat.DecimalFromInt(50),
+		School:    combatmath.ShieldAll,
+		ExpiresMS: clk.NowMillis() + 5000,
+	})
+
+	ar.AddActor(a1, clk.NowMillis())
+	ar.AddActor(a2, clk.NowMillis())
+
+	// Golden bytes from Python server/domain/battle/battle_entry.py::_tank_info
+	wantT1, _ := hex.DecodeString("01000000e9030000bc0164025f0b00005f0b0000000104004865726f0000ffff000000000105960000009600000000000000")
+	wantT2, _ := hex.DecodeString("02000000ea0300000c0324031c0c00001c0c00000002060047756e64616d0100993a0000fdffff1b0102000000ffff000000000106640000006400000032000000")
+	gotT1 := modes.EncodeTankInfo(a1, clk.NowMillis())
+	gotT2 := modes.EncodeTankInfo(a2, clk.NowMillis())
+	if !bytes.Equal(gotT1, wantT1) {
+		t.Fatalf("EncodeTankInfo(a1) mismatch:\ngot : %x\nwant: %x", gotT1, wantT1)
+	}
+	if !bytes.Equal(gotT2, wantT2) {
+		t.Fatalf("EncodeTankInfo(a2, lv6+shield) mismatch:\ngot : %x\nwant: %x", gotT2, wantT2)
+	}
+
+	pkts := modes.BuildEntrySnapshot(ar, nil, a1, clk.NowMillis(), "entry-golden", false, nil)
+	want1586, _ := hex.DecodeString("00f1536500")
+	want1551, _ := hex.DecodeString("010002000000ea0300000c0324031c0c00001c0c00000002060047756e64616d0100993a0000fdffff1b0102000000ffff000000000106640000006400000032000000")
+	var got1586, got1551, got1550 []byte
+	for _, p := range pkts {
+		switch p.MsgID {
+		case protocol.MsgSBattleEnter:
+			got1586 = p.Payload
+		case protocol.MsgSBattleOtherList:
+			got1551 = p.Payload
+		case protocol.MsgSBattleSelfData:
+			got1550 = p.Payload
+		}
+	}
+	if !bytes.Equal(got1586, want1586) {
+		t.Fatalf("S1586 mismatch: got=%x want=%x", got1586, want1586)
+	}
+	if !bytes.Equal(got1551, want1551) {
+		t.Fatalf("S1551 mismatch: got=%x want=%x", got1551, want1551)
+	}
+	want1550, _ := hex.DecodeString("01000000e9030000bc0164025f0b00005f0b0000000104004865726f0000ffff0000000001059600000096000000000000008403aa0005005c8a050000ff00000000000000000000000000000000c18a050001ff00000000000000000000000000000000258b050002ff000000000000000000000000000000005d8a050003ff00000000000000000000000000000000898b05000aff000000000000000000000000000000000000000000")
+	if !bytes.Equal(got1550, want1550) {
+		t.Fatalf("S1550 mismatch:\ngot : %x\nwant: %x", got1550, want1550)
 	}
 }

@@ -21,14 +21,15 @@ import (
 
 // Options wires all HTTP dependencies for the Go server.
 type Options struct {
-	Pool            *pgxpool.Pool
-	Catalog         *gamedata.Catalog
-	AuthSvc         *auth.Service
-	WSHandler       *wsbridge.Handler
-	Clock           clock.Clock
-	Logger          *slog.Logger
+	Pool               *pgxpool.Pool
+	Catalog            *gamedata.Catalog
+	AuthSvc            *auth.Service
+	WSHandler          *wsbridge.Handler
+	Clock              clock.Clock
+	Logger             *slog.Logger
 	WWWDir             string
 	AssetR2URL         string
+	AssetPreferR2      bool
 	AssetFallbackURL   string
 	AssetCacheFallback bool
 	AssetHTTPClient    *http.Client
@@ -37,6 +38,7 @@ type Options struct {
 	TCPPort            uint16
 	SecureCookies      bool
 	EnableAdminBuff    bool
+	AdminKey           string
 	StartedAt          func() int64
 }
 
@@ -55,6 +57,7 @@ func NewMux(opts Options) http.Handler {
 	assets := newAssetServer(assetConfig{
 		WWWDir:        opts.WWWDir,
 		R2URL:         opts.AssetR2URL,
+		PreferR2:      opts.AssetPreferR2,
 		FallbackURL:   opts.AssetFallbackURL,
 		CacheFallback: opts.AssetCacheFallback,
 		HTTPClient:    opts.AssetHTTPClient,
@@ -104,6 +107,31 @@ func NewMux(opts Options) http.Handler {
 	if opts.WSHandler != nil {
 		mux.Handle("/html5/ws", opts.WSHandler)
 	}
+	adminEnabled := opts.EnableAdminBuff && opts.Pool != nil && opts.AdminKey != ""
+	socialAdmin := NewSocialAdminHandler(opts.Pool, opts.Catalog, clk, opts.AdminKey, adminEnabled)
+	if adminEnabled {
+		mux.Handle("POST /admin/buff", socialAdmin)
+		mux.Handle("GET /admin/accounts", socialAdmin)
+		mux.Handle("POST /admin/accounts/disable", socialAdmin)
+		mux.Handle("POST /admin/accounts/enable", socialAdmin)
+		mux.Handle("POST /admin/accounts/reset-password", socialAdmin)
+		mux.Handle("POST /admin/mail/send", socialAdmin)
+	}
+	mux.Handle("GET /api/admin/session", socialAdmin)
+	mux.Handle("POST /api/admin/session", socialAdmin)
+	mux.Handle("POST /api/admin/unlock", socialAdmin)
+	mux.Handle("POST /api/admin/logout", socialAdmin)
+	mux.Handle("GET /api/admin/logging", socialAdmin)
+	mux.Handle("POST /api/admin/logging", socialAdmin)
+	mux.Handle("GET /api/admin/accounts", socialAdmin)
+	mux.Handle("GET /api/admin/accounts/receipt", socialAdmin)
+	mux.Handle("POST /api/admin/accounts/preview", socialAdmin)
+	mux.Handle("POST /api/admin/accounts/execute", socialAdmin)
+	mux.Handle("POST /api/admin/accounts/cancel", socialAdmin)
+	mux.Handle("GET /api/admin/recipients", socialAdmin)
+	mux.Handle("GET /api/admin/catalog", socialAdmin)
+	mux.Handle("POST /api/admin/mail/preview", socialAdmin)
+	mux.Handle("POST /api/admin/mail/send", socialAdmin)
 
 	mux.HandleFunc("POST /api/admin/buff-91", func(w http.ResponseWriter, r *http.Request) {
 		if !opts.EnableAdminBuff {
@@ -160,7 +188,9 @@ func NewMux(opts Options) http.Handler {
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
 		}
 
 		if r.Method == http.MethodGet || r.Method == http.MethodPost {

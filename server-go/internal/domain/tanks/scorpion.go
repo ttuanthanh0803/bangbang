@@ -50,7 +50,42 @@ func newScorpionBehavior(_ *gamedata.Catalog) *ScorpionBehavior {
 	}
 }
 
+func (s *ScorpionBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (s *ScorpionBehavior) syncSpaceCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, sk := range scorpionSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: slot, SkillID: sk}
+			self.Cooldowns.Set(slot, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(2)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = s.spaceCount
+	if s.spaceNextCharge.Active {
+		cs.NextCharge.Set(s.spaceNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (s *ScorpionBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := scorpionSlots[slot]
 	if slot == 0 && self.HasBuff(343201, nowMS) {
 		skill = 343211
@@ -95,6 +130,7 @@ func (s *ScorpionBehavior) emitBasicSlot(a *arena.Arena, self *arena.TankActor, 
 
 func (s *ScorpionBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&s.spaceNextCharge)
+	s.syncSpaceCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 343101, 343102)
 	s.emitBasicSlot(a, self, nowMS)
 }
@@ -107,7 +143,7 @@ func (s *ScorpionBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buf
 
 func (s *ScorpionBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if s.spaceNextCharge.Due(nowMS) {
-		cd := skillCooldown(a, 15000)
+		cd := self.SkillCooldown(a, 15000, -1)
 		for s.spaceCount < 2 && s.spaceNextCharge.Due(nowMS) {
 			s.spaceCount++
 			s.spaceNextCharge.Set(s.spaceNextCharge.AtMS + cd)
@@ -115,6 +151,7 @@ func (s *ScorpionBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 		if s.spaceCount >= 2 {
 			s.spaceNextCharge.Clear()
 		}
+		s.syncSpaceCharge(self)
 		s.emitCD(a, self, 2, false, nowMS)
 	}
 }
@@ -141,7 +178,7 @@ func (s *ScorpionBehavior) markValid(target *arena.TankActor, mark *scorpionMark
 }
 
 func (s *ScorpionBehavior) applyPoison(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201}, nowMS)) {
+	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID}, nowMS)) {
 		return
 	}
 	old := s.marks[target.ID]
@@ -257,7 +294,7 @@ func (s *ScorpionBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			break
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation})
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -346,7 +383,7 @@ func (s *ScorpionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 5000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		tmpl := 343100
@@ -376,9 +413,10 @@ func (s *ScorpionBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		s.stepSpray(a, self, cast, 0, nowMS)
 	case 2:
 		if s.spaceCount == 2 {
-			s.spaceNextCharge.Set(nowMS + skillCooldown(a, 15000))
+			s.spaceNextCharge.Set(nowMS + self.SkillCooldown(a, 15000, -1))
 		}
 		s.spaceCount--
+		s.syncSpaceCharge(self)
 		var targets []*arena.TankActor
 		type expEntry struct {
 			target *arena.TankActor

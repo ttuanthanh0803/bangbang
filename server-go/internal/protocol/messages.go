@@ -10,33 +10,35 @@ const (
 
 // Client-to-server Sixcube message IDs used in M1/M3/M4/M8 transport.
 const (
-	MsgCLogin             uint16 = 51
-	MsgCVersionCheck      uint16 = 52
-	MsgCBind              uint16 = 54
-	MsgCEnterWorld        uint16 = 56
-	MsgCChatHeartbeat     uint16 = 60
-	MsgCPing              uint16 = 61
-	MsgCClientReady       uint16 = 72
-	MsgCSaveSettingFlags  uint16 = 79
-	MsgCSaveCharOptions   uint16 = 88
-	MsgCFinalSync         uint16 = 165
-	MsgCHallDisplay       uint16 = 607
-	MsgCHallListLegacy    uint16 = 610
+	MsgCLogin            uint16 = 51
+	MsgCVersionCheck     uint16 = 52
+	MsgCBind             uint16 = 54
+	MsgCEnterWorld       uint16 = 56
+	MsgCChatHeartbeat    uint16 = 60
+	MsgCPing             uint16 = 61
+	MsgCClientReady      uint16 = 72
+	MsgCRenameCharacter  uint16 = 75
+	MsgCSaveSettingFlags uint16 = 79
+	MsgCSaveCharOptions  uint16 = 88
+	MsgCFinalSync        uint16 = 165
+	MsgCHallDisplay      uint16 = 607
+	MsgCHallListLegacy   uint16 = 610
 
 	// Rooms, prebattle, matchmaking, and battle lifecycle client-to-server IDs.
-	MsgCPrimaryTank      uint16 = 200
-	MsgCPrebattleSelect  uint16 = 215
-	MsgCBattleLeave      uint16 = 509
-	MsgCBattleForfeit    uint16 = 512
-	MsgCBattleSceneReady uint16 = 552
-	MsgCRoomCreate       uint16 = 600
-	MsgCRoomJoin         uint16 = 601
-	MsgCRoomOp           uint16 = 602
-	MsgCRoomLoadProgress uint16 = 605
-	MsgCPrebattleCancel  uint16 = 611
+	MsgCPrimaryTank        uint16 = 200
+	MsgCPrebattleSelect    uint16 = 215
+	MsgCBattleLeave        uint16 = 509
+	MsgCBattleForfeit      uint16 = 512
+	MsgCBattleSceneReady   uint16 = 552
+	MsgCRoomCreate         uint16 = 600
+	MsgCRoomJoin           uint16 = 601
+	MsgCRoomOp             uint16 = 602
+	MsgCRoomMap            uint16 = 603
+	MsgCRoomLoadProgress   uint16 = 605
+	MsgCPrebattleCancel    uint16 = 611
 	MsgCBattleExitAfterEnd uint16 = 613
-	MsgCPrebattleLock    uint16 = 614
-	MsgCRoomsV1Request   uint16 = 60006
+	MsgCPrebattleLock      uint16 = 614
+	MsgCRoomsV1Request     uint16 = 60006
 
 	// Economy, shop, and inventory client-to-server IDs.
 	MsgCSaleItem      uint16 = 151
@@ -105,69 +107,70 @@ const (
 
 // Server-to-client Sixcube message IDs used in lobby and session transport.
 const (
-	MsgSAuthOK           uint16 = 901
-	MsgSAuthError        uint16 = 902
-	MsgSVersionOK        uint16 = 903
-	MsgSServerList       uint16 = 906
-	MsgSRankAttrUpdate   uint16 = 85
-	MsgSPingReply        uint16 = 1003
-	MsgSEnterToken       uint16 = 1005
-	MsgSCharPickApproved uint16 = 1008
-	MsgSCharacterData    uint16 = 1016
-	MsgSAvatarUpdate     uint16 = 1023
-	MsgSSettingFlags     uint16 = 1036
-	MsgSCurrencyUpdate   uint16 = 1039
-	MsgSCrystalLimit     uint16 = 1045
-	MsgSCharOptions      uint16 = 1047
-	MsgSBoosterActive    uint16 = 1056
-	MsgSInventoryList    uint16 = 1100
-	MsgSInventoryDelete  uint16 = 1103
-	MsgSSettleAward      uint16 = 1104
-	MsgSBoosterResult    uint16 = 1106
-	MsgSGarageList       uint16 = 1150
-	MsgSTankUpdate       uint16 = 1151
-	MsgSTankUpgradeFail  uint16 = 1153
-	MsgSTankHaloResult   uint16 = 1160
-	MsgSLegacyProgress      uint16 = 1303
-	MsgSMailUnreadCount     uint16 = 1230
-	MsgSGuildSkillSlots     uint16 = 1350
-	MsgSGuildSkillLearned   uint16 = 1351
-	MsgSCrystalBoardDetails uint16 = 1454
-	MsgSCrystalBoardNames   uint16 = 1455
-	MsgSCrystalSaveResult   uint16 = 1456
-	MsgSCrystalRenameResult uint16 = 1457
-	MsgSCrystalSellResult   uint16 = 1459
-	MsgSTip                 uint16 = 1501
-	MsgSGuildBuddyList      uint16 = 1508
-	MsgSCrystalExtraLimit   uint16 = 1524
-	MsgSReturnLobby         uint16 = 1017
-	MsgSEnterRoomOK         uint16 = 1700
-	MsgSRoomOp              uint16 = 1701
-	MsgSRoomMap             uint16 = 1704
-	MsgSStartGame           uint16 = 1705
-	MsgSLeaveBattle         uint16 = 1707
-	MsgSLoadedRate          uint16 = 1709
-	MsgSRoomCharChange      uint16 = 1711
-	MsgSPrebattlePair       uint16 = 1721
-	MsgSHallDisplayList     uint16 = 1724
-	MsgSPrebattleSelected   uint16 = 1727
-	MsgSPrebattleLocked     uint16 = 1728
-	MsgSGuildInfo           uint16 = 1800
-	MsgSGuildMemberLeft     uint16 = 1801
-	MsgSGuildMemberKicked   uint16 = 1802
-	MsgSGuildInviteNotify   uint16 = 1804
-	MsgSGuildApplyList      uint16 = 1816
+	MsgSAuthOK                uint16 = 901
+	MsgSAuthError             uint16 = 902
+	MsgSVersionOK             uint16 = 903
+	MsgSServerList            uint16 = 906
+	MsgSRankAttrUpdate        uint16 = 85
+	MsgSPingReply             uint16 = 1003
+	MsgSEnterToken            uint16 = 1005
+	MsgSCharPickApproved      uint16 = 1008
+	MsgSCharacterData         uint16 = 1016
+	MsgSAvatarUpdate          uint16 = 1023
+	MsgSSettingFlags          uint16 = 1036
+	MsgSCurrencyUpdate        uint16 = 1039
+	MsgSCrystalLimit          uint16 = 1045
+	MsgSCharOptions           uint16 = 1047
+	MsgSBoosterActive         uint16 = 1056
+	MsgSInventoryList         uint16 = 1100
+	MsgSInventoryDelete       uint16 = 1103
+	MsgSSettleAward           uint16 = 1104
+	MsgSBoosterResult         uint16 = 1106
+	MsgSGarageList            uint16 = 1150
+	MsgSTankUpdate            uint16 = 1151
+	MsgSTankUpgradeFail       uint16 = 1153
+	MsgSTankHaloResult        uint16 = 1160
+	MsgSLegacyProgress        uint16 = 1303
+	MsgSMailUnreadCount       uint16 = 1230
+	MsgSGuildSkillSlots       uint16 = 1350
+	MsgSGuildSkillLearned     uint16 = 1351
+	MsgSCrystalBoardDetails   uint16 = 1454
+	MsgSCrystalBoardNames     uint16 = 1455
+	MsgSCrystalSaveResult     uint16 = 1456
+	MsgSCrystalRenameResult   uint16 = 1457
+	MsgSCrystalSellResult     uint16 = 1459
+	MsgSTip                   uint16 = 1501
+	MsgSGuildBuddyList        uint16 = 1508
+	MsgSCrystalExtraLimit     uint16 = 1524
+	MsgSReturnLobby           uint16 = 1017
+	MsgSEnterRoomOK           uint16 = 1700
+	MsgSRoomOp                uint16 = 1701
+	MsgSRoomMap               uint16 = 1704
+	MsgSStartGame             uint16 = 1705
+	MsgSLeaveBattle           uint16 = 1707
+	MsgSLoadedRate            uint16 = 1709
+	MsgSRoomCharChange        uint16 = 1711
+	MsgSPrebattlePair         uint16 = 1721
+	MsgSHallDisplayList       uint16 = 1724
+	MsgSPrebattleSelected     uint16 = 1727
+	MsgSPrebattleLocked       uint16 = 1728
+	MsgSGuildInfo             uint16 = 1800
+	MsgSGuildMemberLeft       uint16 = 1801
+	MsgSGuildMemberKicked     uint16 = 1802
+	MsgSGuildInviteNotify     uint16 = 1804
+	MsgSGuildApplyList        uint16 = 1816
 	MsgSGuildTeamInviteNotify uint16 = 1830
-	MsgSGuildTeamMembers    uint16 = 1831
-	MsgSGuildResearchList   uint16 = 1832
-	MsgSChatConnected       uint16 = 3500
-	MsgSMailV1Reply         uint16 = 60001
-	MsgSRoomsV1Reply        uint16 = 60007
-	MsgSShopV1Reply         uint16 = 60009
+	MsgSGuildTeamMembers      uint16 = 1831
+	MsgSGuildResearchList     uint16 = 1832
+	MsgSChatConnected         uint16 = 3500
+	MsgSMailV1Reply           uint16 = 60001
+	MsgSRoomsV1Reply          uint16 = 60007
+	MsgSShopV1Reply           uint16 = 60009
 
 	// Battle server-to-client message IDs.
 	MsgSBattleSelfData    uint16 = 1550
 	MsgSBattleOtherList   uint16 = 1551
+	MsgSBattleOtherEnter  uint16 = 1552
 	MsgSBattleRespawn     uint16 = 1553
 	MsgSBattleStopMove    uint16 = 1554
 	MsgSBattleSpawnObj    uint16 = 1556
@@ -194,13 +197,13 @@ const (
 var m8Messages = map[uint16]struct{}{
 	60000: {}, 60002: {}, 60004: {}, 60006: {}, 60008: {},
 	350: {}, 556: {}, 557: {},
-	68: {}, 69: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 88: {},
+	68: {}, 69: {}, 70: {}, 71: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 88: {},
 	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 166: {},
 	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 250: {}, 304: {}, 558: {},
 	320: {}, 321: {}, 322: {},
 	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {}, 560: {},
 	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},
-	660: {}, 661: {}, 662: {}, 663: {}, 664: {}, 665: {}, 666: {}, 667: {}, 668: {}, 669: {}, 670: {}, 672: {},
+	660: {}, 661: {}, 662: {}, 663: {}, 664: {}, 665: {}, 666: {}, 667: {}, 668: {}, 669: {}, 670: {}, 671: {}, 672: {}, 673: {}, 674: {}, 675: {}, 676: {},
 	778: {},
 }
 
@@ -212,7 +215,7 @@ var roleBaseAllowed = map[string]map[uint16]struct{}{
 	RoleGATE: {
 		52: {}, 54: {}, 56: {}, 61: {}, 72: {}, 165: {},
 		215: {}, 501: {}, 503: {}, 509: {}, 510: {}, 512: {}, 514: {}, 552: {},
-		600: {}, 601: {}, 602: {}, 605: {}, 607: {}, 610: {}, 611: {}, 613: {}, 614: {},
+		600: {}, 601: {}, 602: {}, 603: {}, 605: {}, 607: {}, 610: {}, 611: {}, 613: {}, 614: {},
 	},
 	RoleCHAT: {
 		54: {},

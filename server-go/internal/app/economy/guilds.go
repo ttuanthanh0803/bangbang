@@ -120,11 +120,11 @@ func IsGuildPurchase(payload []byte) bool {
 func checkGuildName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len([]byte(raw)) > 12 || !utf8.ValidString(raw) {
-		return "", guildMsgError("Tên không được trống, tối đa 12 byte UTF-8 và không chứa ký tự điều khiển")
+		return "", guildMsgError("Tên không được trống, tối đa 12 byte UTF-8 và không chứa ký tự điều khiển.")
 	}
 	for _, r := range raw {
 		if r < 32 {
-			return "", guildMsgError("Tên không được trống, tối đa 12 byte UTF-8 và không chứa ký tự điều khiển")
+			return "", guildMsgError("Tên không được trống, tối đa 12 byte UTF-8 và không chứa ký tự điều khiển.")
 		}
 	}
 	return trimmed, nil
@@ -400,6 +400,27 @@ func BuildGuildSnapshot(
 	return packets, nil
 }
 
+// GetActiveGuildBuild loads the active guild skill group, level, and equipped passive buff IDs for profileID.
+func GetActiveGuildBuild(ctx context.Context, q *sqlcdb.Queries, profileID int64) (int, int, []uint32, error) {
+	st, err := loadGuildAccount(ctx, q, profileID, "")
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	group, level := 0, 0
+	if s1, ok := st.Slots["1"]; ok {
+		group = int(s1[0])
+		level = int(s1[1])
+	}
+	var buffs []uint32
+	for k, v := range st.Slots {
+		if k != "1" && v[0] > 0 {
+			buffID := uint32(500000 + int(v[0])*100 + int(v[1]))
+			buffs = append(buffs, buffID)
+		}
+	}
+	return group, level, buffs, nil
+}
+
 // ApplyGuildOp executes any guild opcode atomically in Postgres and returns caller + broadcast frames.
 func ApplyGuildOp(
 	ctx context.Context,
@@ -443,7 +464,7 @@ func ApplyGuildOp(
 		if msgID == protocol.MsgCGuildQuerySnapshot || msgID == protocol.MsgCGuildView {
 			if _, mErr := q.GetGuildMemberByProfile(ctx, profileID); errors.Is(mErr, pgx.ErrNoRows) {
 				r := protocol.NewReader(payload)
-				if r.Remaining() != 0 {
+				if !protocol.AllZeroBytes(r.RemainingBytes()) {
 					return guildMsgError("Yêu cầu Guild không hợp lệ.")
 				}
 				snap, sErr := BuildGuildSnapshot(ctx, q, profileID, day, onlineProfiles)
@@ -547,7 +568,7 @@ func spendGuildCardTx(ctx context.Context, q *sqlcdb.Queries, profileID int64, t
 			)}, nil
 		}
 	}
-	return nil, guildMsgError("Bạn chưa có thẻ cần thiết. Hãy mua thẻ trước")
+	return nil, guildMsgError("Bạn chưa có thẻ cần thiết. Hãy mua thẻ trước.")
 }
 
 func joinGuildTx(
@@ -637,11 +658,13 @@ func mutateGuildTx(
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		tName, err := r.ReadPString()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if _, err := q.GetGuildMemberByProfile(ctx, profile.ProfileID); err == nil {
 			return 0, nil, nil, guildMsgError("Bạn đã ở trong một Guild.")
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil, nil, err
 		}
 		cgName, err := checkGuildName(gName)
 		if err != nil {
@@ -700,10 +723,12 @@ func mutateGuildTx(
 		}
 		if _, err := q.GetGuildMemberByProfile(ctx, profile.ProfileID); err == nil {
 			return 0, nil, nil, guildMsgError("Guild không tồn tại hoặc bạn đã có Guild.")
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil, nil, err
 		}
 		if msgID == protocol.MsgCGuildJoinByInvite {
 			tid32, err := r.ReadU32()
-			if err != nil || r.Remaining() != 0 {
+			if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 				return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 			}
 			_, invErr := q.GetGuildRequest(ctx, sqlcdb.GetGuildRequestParams{
@@ -728,7 +753,7 @@ func mutateGuildTx(
 		if err != nil {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
-		if _, err := r.ReadU8(); err != nil || r.Remaining() != 0 {
+		if _, err := r.ReadU8(); err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if (g.Settings & 2) != 0 {
@@ -813,7 +838,7 @@ func mutateGuildTx(
 			}
 			vals[i] = int(v)
 		}
-		if r.Remaining() != 0 {
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if err := applyGuildSkillsTx(ctx, q, tables, *profile, &mine, g, msgID, vals, day); err != nil {
@@ -822,7 +847,7 @@ func mutateGuildTx(
 
 	case protocol.MsgCGuildResearchSkill:
 		group, err := r.ReadU32()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if err := requireOfficer(false); err != nil {
@@ -853,7 +878,7 @@ func mutateGuildTx(
 
 	case protocol.MsgCGuildCreateTeam:
 		tName, err := r.ReadPString()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if err := requireOfficer(false); err != nil {
@@ -902,7 +927,7 @@ func mutateGuildTx(
 			if err := requireOfficer(true); err != nil {
 				return 0, nil, nil, err
 			}
-			if r.Remaining() != 0 {
+			if !protocol.AllZeroBytes(r.RemainingBytes()) {
 				return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 			}
 			pkts, err := spendGuildCardTx(ctx, q, profile.ProfileID, GuildCardRenameID)
@@ -916,7 +941,7 @@ func mutateGuildTx(
 			return g.ID, pkts, events, nil
 		}
 		tid32, err := r.ReadU32()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		t, err := q.GetGuildTeamByID(ctx, int64(tid32))
@@ -934,7 +959,7 @@ func mutateGuildTx(
 		return g.ID, pkts, events, nil
 
 	case protocol.MsgCGuildUpgrade:
-		if r.Remaining() != 0 {
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if err := requireOfficer(false); err != nil {
@@ -962,7 +987,7 @@ func mutateGuildTx(
 			return 0, nil, nil, err
 		}
 		text, err := r.ReadPString()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if len([]byte(text)) > 1000 {
@@ -994,7 +1019,7 @@ func mutateGuildTx(
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		val, err := r.ReadI32()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		switch {
@@ -1032,7 +1057,7 @@ func mutateGuildTx(
 			}
 			target = tm
 		}
-		if r.Remaining() != 0 {
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		allMembers, err := q.ListGuildMembersByGuild(ctx, g.ID)
@@ -1145,7 +1170,7 @@ func mutateGuildTx(
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		tid32, err := r.ReadU32()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		tp, err := q.GetProfileByNameOrUUID(ctx, tName)
@@ -1218,7 +1243,7 @@ func mutateGuildTx(
 				return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 			}
 		}
-		if r.Remaining() != 0 {
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if msgID == protocol.MsgCGuildRejectApply && name == "" {
@@ -1226,6 +1251,9 @@ func mutateGuildTx(
 				return 0, nil, nil, err
 			}
 			break
+		}
+		if name == "" {
+			return 0, nil, nil, guildMsgError("Đơn xin vào Guild không còn tồn tại.")
 		}
 		tp, err := q.GetProfileByNameOrUUID(ctx, name)
 		if err != nil {
@@ -1257,7 +1285,7 @@ func mutateGuildTx(
 			return 0, nil, nil, err
 		}
 		tid32, err := r.ReadU32()
-		if err != nil || r.Remaining() != 0 {
+		if err != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		t, err := q.GetGuildTeamByID(ctx, int64(tid32))
@@ -1287,7 +1315,7 @@ func mutateGuildTx(
 		firstName, err2 := r.ReadPString()
 		destID, err3 := r.ReadU32()
 		secondName, err4 := r.ReadPString()
-		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || r.Remaining() != 0 {
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		fp, err := q.GetProfileByNameOrUUID(ctx, firstName)
@@ -1329,14 +1357,14 @@ func mutateGuildTx(
 		if msgID == protocol.MsgCGuildInviteTeam {
 			t, e1 := r.ReadU32()
 			n, e2 := r.ReadPString()
-			if e1 != nil || e2 != nil || r.Remaining() != 0 {
+			if e1 != nil || e2 != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 				return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 			}
 			tid32, targetName = t, n
 		} else {
 			n, e1 := r.ReadPString()
 			t, e2 := r.ReadU32()
-			if e1 != nil || e2 != nil || r.Remaining() != 0 {
+			if e1 != nil || e2 != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 				return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 			}
 			targetName, tid32 = n, t
@@ -1381,7 +1409,7 @@ func mutateGuildTx(
 	case protocol.MsgCGuildAcceptTeamInvite:
 		tid32, err1 := r.ReadU32()
 		text, err2 := r.ReadPString()
-		if err1 != nil || err2 != nil || r.Remaining() != 0 {
+		if err1 != nil || err2 != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 		if text != profile.CharUuid {
@@ -1425,7 +1453,7 @@ func mutateGuildTx(
 				return 0, nil, nil, err
 			}
 		}
-		if r.Remaining() != 0 {
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
 		}
 
@@ -1652,7 +1680,7 @@ func purchaseGuildItemTx(
 	if silverDonation {
 		countLimit = GuildDonationSilverDailyCoins / 100
 	}
-	if n > 6 || count < 1 || count > countLimit || r.Remaining() != int(n)*8 {
+	if n > 6 || count < 1 || count > countLimit || r.Remaining() < int(n)*8 || !protocol.AllZeroBytes(r.RemainingBytes()[int(n)*8:]) {
 		return 0, nil, nil, guildMsgError("Số lượng mua không hợp lệ.")
 	}
 	paid := make(map[uint32]int32, n)
@@ -1777,15 +1805,27 @@ func purchaseGuildItemTx(
 			capPts = GuildDonationSilverDailyPoints
 		}
 		amount := int64(count) * 10
+		if *cur < 0 || *cur > math.MaxInt32 {
+			return 0, nil, nil, guildMsgError("Bộ đếm đóng góp chưa hợp lệ. Chưa trừ tiền.")
+		}
 		if *cur+amount > capPts {
 			return 0, nil, nil, guildMsgError("Vượt giới hạn đóng góp hôm nay.")
 		}
-		if mine.Merit+amount > math.MaxInt32 ||
-			mine.AllMerit+amount > math.MaxInt32 ||
-			g.Coin+int64(count)*3 > math.MaxInt32 ||
-			t.Coin+int64(count)*7 > math.MaxInt32 ||
-			t.Merit+amount > math.MaxInt32 {
-			return 0, nil, nil, guildMsgError("Cống hiến hoặc quỹ sẽ vượt giới hạn 2.147.483.647 của giao thức. Chưa trừ tiền.")
+		cumulativeChecks := []struct {
+			cur   int64
+			add   int64
+			label string
+		}{
+			{mine.Merit, amount, "Cống hiến hiện tại"},
+			{mine.AllMerit, amount, "Tổng cống hiến"},
+			{g.Coin, int64(count) * 3, "Quỹ Guild"},
+			{t.Coin, int64(count) * 7, "Quỹ Team"},
+			{t.Merit, amount, "Cống hiến Team"},
+		}
+		for _, c := range cumulativeChecks {
+			if c.cur < 0 || c.cur > math.MaxInt32-c.add {
+				return 0, nil, nil, guildMsgError(c.label + " sẽ vượt giới hạn 2.147.483.647 của giao thức. Chưa trừ tiền.")
+			}
 		}
 		*cur += amount
 		mine.Merit += amount

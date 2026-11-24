@@ -4,10 +4,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+
+	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 // =============================================================================
@@ -232,7 +236,7 @@ func IsPvEMapUnlocked(p PvEProgress, requestedMapID int) bool {
 	return p.MapProgress(prev, 0).Clears > 0
 }
 
-// CityRecordBytes encodes a single 16-byte PvE city record matching pve_progress.city_record.
+// CityRecordBytes encodes a single 18-byte PvE city record matching pve_progress.city_record.
 func CityRecordBytes(clears, bestGrade, mapID int, unlocked bool, hardClears, hardGrade int) []byte {
 	flags := uint32(7)
 	if unlocked {
@@ -304,9 +308,9 @@ type PvEComponentPoints struct {
 
 // PvEMetricsResult contains the deterministic M29 PvE evaluation output.
 type PvEMetricsResult struct {
-	Points          int                  `json:"points"`
-	EligibleSSS     bool                 `json:"eligible_sss"`
-	Grades          [5]int               `json:"grades"`
+	Points          int                `json:"points"`
+	EligibleSSS     bool               `json:"eligible_sss"`
+	Grades          [5]int             `json:"grades"`
 	ComponentPoints PvEComponentPoints `json:"component_points"`
 }
 
@@ -468,16 +472,18 @@ type PvESpawnEntry struct {
 
 // PvEState tracks live PvE chapter progression, player lives, scheduled waves, and damage ledger.
 type PvEState struct {
-	MapID       int
-	Chapter     int
-	Stage       string
-	Triggered   bool
-	Lives       int
-	Finished    bool
-	Winner      int
-	Damage      int64
-	DamageTotal int64
-	Spawns      []PvESpawnEntry
+	MapID           int
+	Chapter         int
+	Stage           string
+	Triggered       bool
+	Lives           int
+	Finished        bool
+	Winner          int
+	Damage          int64
+	DamageTotal     int64
+	Spawns          []PvESpawnEntry
+	OpenDoors       map[int]bool
+	BarriersRemoved map[int]bool
 
 	Begin      arena.Deadline
 	End        arena.Deadline
@@ -492,10 +498,12 @@ func InstallPvE(mapID int, nowMS int64) *PvEState {
 		ch = 1
 	}
 	st := &PvEState{
-		MapID:   mapID,
-		Chapter: ch,
-		Stage:   "ambush",
-		Lives:   3,
+		MapID:           mapID,
+		Chapter:         ch,
+		Stage:           "ambush",
+		Lives:           3,
+		OpenDoors:       make(map[int]bool),
+		BarriersRemoved: make(map[int]bool),
 	}
 	st.Begin.Set(ready)
 	st.End.Set(ready + 900000)
@@ -595,15 +603,15 @@ func (b *PvENpcBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 // ChapterBossTemplates returns the primary boss NPC templates for each PvE chapter (1-9).
 func ChapterBossTemplates() map[int][]int {
 	return map[int][]int{
-		1: {1120, 1121},
-		2: {1201, 1202, 1203},
-		3: {1301, 1302},
-		4: {1401, 1402},
-		5: {1501, 1502},
-		6: {1601, 1602, 1603},
-		7: {1701, 1702},
-		8: {1801, 1802},
-		9: {1901, 1902},
+		1: {226, 233, 1120},
+		2: {413, 422, 614, 625, 633},
+		3: {322, 346, 347, 359, 1430, 1437},
+		4: {1331, 1332, 2610, 2641},
+		5: {515, 566},
+		6: {710, 715, 3110108, 3110211, 3110312},
+		7: {3120106, 3120209, 3120309, 3130209, 3130313},
+		8: {3140111, 3140209, 3140314, 3150109, 3150208, 3150314},
+		9: {3160111, 3160211},
 	}
 }
 
@@ -613,4 +621,478 @@ func SortedPvEMapIDs() []int {
 	copy(out, PvEMaps)
 	sort.Ints(out)
 	return out
+}
+
+// PvEStarsBreakdown breaks down the 3 PvE star criteria.
+type PvEStarsBreakdown struct {
+	Stars         int
+	TimeCondition bool
+	HarmCondition bool
+	DeadCondition bool
+}
+
+// ComputePvEStars computes 0..3 stars for a PvE run matching Python pve_scoring.py.
+func ComputePvEStars(won bool, elapsedSec, targetSec int, damage, totalHP int64, deaths int) PvEStarsBreakdown {
+	if !won {
+		return PvEStarsBreakdown{}
+	}
+	timeCond := targetSec <= 0 || int64(elapsedSec)*100 <= int64(targetSec)*150
+	harmCond := totalHP <= 0 || damage*100 >= totalHP*85
+	deadCond := deaths <= 0
+	stars := 0
+	if timeCond {
+		stars++
+	}
+	if harmCond {
+		stars++
+	}
+	if deadCond {
+		stars++
+	}
+	return PvEStarsBreakdown{
+		Stars:         stars,
+		TimeCondition: timeCond,
+		HarmCondition: harmCond,
+		DeadCondition: deadCond,
+	}
+}
+
+// CheckAmbushTrigger triggers the Map 201 ambush wave when a player enters [840..1296, 1464..1632].
+func (p *PvEState) CheckAmbushTrigger(x, y int, nowMS int64) bool {
+	if p.Triggered || p.Finished || p.MapID != 201 {
+		return false
+	}
+	if x >= 840 && x <= 840+456 && y >= 1464 && y <= 1464+168 {
+		p.Triggered = true
+		p.ScheduleWave(27, 1109, false, 0, nowMS)
+		return true
+	}
+	return false
+}
+
+// IsBarrierOpen reports whether barrier/door instance id has been opened.
+func (p *PvEState) IsBarrierOpen(id int) bool {
+	if p.BarriersRemoved != nil && p.BarriersRemoved[id] {
+		return true
+	}
+	return p.OpenDoors != nil && p.OpenDoors[id]
+}
+
+// OnPvENpcDeath handles ambush/boss death transitions and returns opened barrier IDs and match win flag.
+func (p *PvEState) OnPvENpcDeath(template, point int, nowMS int64) ([]int, bool) {
+	if p.Finished {
+		return nil, false
+	}
+	if p.MapID == 201 && template == 1109 && point == 27 && p.Stage == "ambush" {
+		barriers := []int{22, 23, 24}
+		if p.BarriersRemoved == nil {
+			p.BarriersRemoved = make(map[int]bool)
+		}
+		for _, id := range barriers {
+			p.BarriersRemoved[id] = true
+		}
+		p.Stage = "boss"
+		p.ScheduleWave(10, 1102, false, 1000, nowMS)
+		p.ScheduleWave(12, 1102, false, 1000, nowMS)
+		p.ScheduleWave(10, 1115, false, 2000, nowMS)
+		p.ScheduleWave(12, 1115, false, 2000, nowMS)
+		p.ScheduleWave(6, 1120, true, 5000, nowMS)
+		return barriers, false
+	}
+	for _, tpl := range ChapterBossTemplates()[p.Chapter] {
+		if tpl == template {
+			p.Finished = true
+			p.Winner = 1
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// OnPvEPlayerDeathWithPacket decrements lives and builds the S1560 respawn/lives packet.
+func (p *PvEState) OnPvEPlayerDeathWithPacket(acctID uint32) ([]byte, bool) {
+	lost := p.OnPvEPlayerDeath()
+	buf := make([]byte, 9)
+	binary.LittleEndian.PutUint32(buf[0:4], acctID)
+	buf[4] = 5
+	binary.LittleEndian.PutUint32(buf[5:9], uint32(int32(p.Lives)))
+	return buf, lost
+}
+
+// PvEAwardEntry represents an item reward entry for PvE settlement.
+type PvEAwardEntry struct {
+	TemplateID int
+	Count      int
+}
+
+// PvERewardItems returns the item drops for a PvE match.
+func PvERewardItems(won, isV3, secondPet bool) []PvEAwardEntry {
+	if !won {
+		return nil
+	}
+	if !isV3 {
+		return []PvEAwardEntry{
+			{TemplateID: 3700002, Count: 2},
+			{TemplateID: 3800001, Count: 1},
+		}
+	}
+	items := []PvEAwardEntry{
+		{TemplateID: 3700002, Count: 2},
+		{TemplateID: 3800001, Count: 1},
+		{TemplateID: 3800002, Count: 1},
+		{TemplateID: 4400001, Count: 1},
+		{TemplateID: 4400002, Count: 1},
+		{TemplateID: 3900002, Count: 1},
+		{TemplateID: 4000001, Count: 1},
+	}
+	if secondPet {
+		items = append(items, PvEAwardEntry{TemplateID: PvERewardSecondPetID, Count: 1})
+	}
+	return items
+}
+
+// EncodePvERewardPacket builds S1104 (MsgSSettleAward).
+func EncodePvERewardPacket(won, isV3, secondPet bool) (uint16, []byte) {
+	items := PvERewardItems(won, isV3, secondPet)
+	buf := make([]byte, 28+len(items)*8+13)
+	binary.LittleEndian.PutUint32(buf[0:4], 1)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[26:28], uint16(len(items)))
+	off := 28
+	for _, it := range items {
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(it.TemplateID))
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], uint32(it.Count))
+		off += 8
+	}
+	buf[off+8] = 1
+	return 1104, buf
+}
+
+// EncodePvESettlementPacket builds S1708 (MsgSBattleSettlement) for PvE.
+func EncodePvESettlementPacket(
+	sceneID, mapID, elapsed uint32,
+	winner, campCount uint8,
+	acctID, tankID uint32,
+	tankLevel uint8,
+	stats [21]int32,
+	won bool,
+	grades [5]int,
+	matchUUID string,
+) (uint16, []byte) {
+	return EncodePvESettlementPacketWithLives(
+		sceneID, mapID, elapsed, winner, campCount, 0, acctID, tankID, tankLevel, stats, won, grades, matchUUID,
+	)
+}
+
+// EncodePvESettlementPacketWithLives builds S1708 (MsgSBattleSettlement) for PvE including remaining lives.
+func EncodePvESettlementPacketWithLives(
+	sceneID, mapID, elapsed uint32,
+	winner, campCount uint8,
+	lives int16,
+	acctID, tankID uint32,
+	tankLevel uint8,
+	stats [21]int32,
+	won bool,
+	grades [5]int,
+	matchUUID string,
+) (uint16, []byte) {
+	buf := make([]byte, 21+126+41+len(matchUUID))
+	binary.LittleEndian.PutUint32(buf[0:4], sceneID)
+	binary.LittleEndian.PutUint32(buf[4:8], mapID)
+	binary.LittleEndian.PutUint32(buf[8:12], elapsed)
+	buf[12] = 4
+	buf[13] = winner
+	buf[14] = 1
+	binary.LittleEndian.PutUint16(buf[15:17], uint16(lives))
+	binary.LittleEndian.PutUint16(buf[19:21], 1)
+
+	row := buf[21 : 21+126]
+	binary.LittleEndian.PutUint32(row[0:4], acctID)
+	binary.LittleEndian.PutUint32(row[4:8], tankID)
+	binary.LittleEndian.PutUint16(row[8:10], 21)
+	for i := 0; i < 21; i++ {
+		binary.LittleEndian.PutUint32(row[10+i*4:14+i*4], uint32(stats[i]))
+	}
+	if won {
+		row[107] = 1
+	}
+	row[110] = tankLevel
+	row[111] = campCount
+	row[112] = 1
+	for i := 0; i < 5; i++ {
+		row[121+i] = uint8(grades[i])
+	}
+
+	tail := buf[21+126:]
+	binary.LittleEndian.PutUint32(tail[2:6], math.Float32bits(1.0))
+	binary.LittleEndian.PutUint32(tail[6:10], math.Float32bits(1.0))
+	binary.LittleEndian.PutUint16(tail[39:41], uint16(len(matchUUID)))
+	copy(tail[41:], matchUUID)
+	return 1708, buf
+}
+
+// EncodePvEExitEndPacket builds S1707 (MsgSBattleExitEnd).
+func EncodePvEExitEndPacket(sceneID, acctID uint32) (uint16, []byte) {
+	buf := make([]byte, 20)
+	binary.LittleEndian.PutUint32(buf[4:8], sceneID)
+	binary.LittleEndian.PutUint32(buf[8:12], acctID)
+	binary.LittleEndian.PutUint32(buf[12:16], 1)
+	return 1707, buf
+}
+
+// CityUpdatePacket builds S1304 (MsgSCityUpdate).
+func CityUpdatePacket(p PvEProgress) (uint16, []byte) {
+	_, body := CityBodyPacket(p)
+	return 1304, body
+}
+
+// PvESettlementReward summarizes calculated currencies, exp, and item drops for a PvE match.
+type PvESettlementReward struct {
+	Won       bool
+	Stars     int
+	Gold      int
+	Silver    int
+	Exp       int
+	SecondPet bool
+	Items     []PvEAwardEntry
+}
+
+// CalculatePvESettlement calculates currency, exp, and item drops for a PvE run.
+func CalculatePvESettlement(mapID int, won bool, stars int, isV3 bool, alreadyHasSecondPet bool) PvESettlementReward {
+	if !won {
+		return PvESettlementReward{}
+	}
+	ch := ChapterForMap(mapID)
+	if ch == 0 {
+		ch = 1
+	}
+	secondPet := isV3 && mapID == 201 && !alreadyHasSecondPet
+	return PvESettlementReward{
+		Won:       true,
+		Stars:     stars,
+		Gold:      ch * 10 * max(1, stars),
+		Silver:    ch * 100 * max(1, stars),
+		Exp:       ch * 50 * max(1, stars),
+		SecondPet: secondPet,
+		Items:     PvERewardItems(true, isV3, secondPet),
+	}
+}
+
+// PvEController binds a PvEState and its chapter runtime controller (Ch 1-5 or Ch 6-9)
+// to a live arena.Arena with grading_hp_v1, tick, death, map-object, respawn, and match-end hooks.
+type PvEController struct {
+	State  *PvEState
+	Ch1To5 *Chapter1To5Controller
+	Ch6To9 *Chapter6To9Controller
+	Player *arena.TankActor
+}
+
+func toCh69Scripts(in []PvEScript) []PvEScriptCmd {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]PvEScriptCmd, len(in))
+	for i, s := range in {
+		out[i] = PvEScriptCmd{
+			Kind: s.Kind,
+			Arg:  s.Arg,
+		}
+	}
+	return out
+}
+
+// AttachPvEArena wires full PvE chapter mechanics (Chapters 1-9), grading_hp_v1 ledger,
+// and Arena lifecycle hooks onto a live arena.Arena.
+func AttachPvEArena(
+	a *arena.Arena,
+	state *PvEState,
+	requestedMapID int,
+	player *arena.TankActor,
+	balanceCfg *PvEBalanceConfig,
+	nowMS int64,
+) (*PvEController, error) {
+	if a == nil || state == nil {
+		return nil, errors.New("arena and PvEState are required")
+	}
+	reqID := requestedMapID
+	if reqID <= 0 {
+		reqID = state.MapID
+	}
+	canonical, diff, err := ResolvePvERequest(reqID)
+	if err != nil {
+		canonical = state.MapID
+		diff = 0
+	}
+	var profile *PvEBalanceProfile
+	if a.Catalog != nil {
+		if p, pErr := ProfileForRoom(a.Catalog, canonical, diff, reqID, balanceCfg); pErr == nil {
+			profile = p
+		}
+	}
+	state.RegisterDeadlines(a.Deadlines)
+	ctrl := &PvEController{
+		State:  state,
+		Player: player,
+	}
+	if state.Chapter <= 5 {
+		ch15 := NewChapter1To5Controller(a, state, profile)
+		ch15.RegisterDeadlines(a.Deadlines)
+		ctrl.Ch1To5 = ch15
+	} else {
+		md := LoadPvEMapData(a.Catalog, canonical)
+		rules := make([]PvESpawnRule, len(md.PvESpawns))
+		for i, sp := range md.PvESpawns {
+			rules[i] = PvESpawnRule{
+				Index:     i,
+				MapID:     canonical,
+				Point:     sp.Point,
+				Wave:      sp.Wave,
+				Delay:     sp.Delay,
+				Interval:  sp.Interval,
+				Repeat:    sp.Repeat,
+				Camp:      sp.Camp,
+				Logic:     sp.Logic,
+				Position:  geometry.IntPoint{X: sp.Position[0], Y: sp.Position[1]},
+				Templates: sp.Templates,
+			}
+		}
+		zones := make([]PvEZoneDef, len(md.PvEZones))
+		for i, z := range md.PvEZones {
+			zones[i] = PvEZoneDef{
+				Fields:  z.Fields,
+				Scripts: toCh69Scripts(z.Scripts),
+			}
+		}
+		waves := make([]PvEWaveDef, len(md.PvEWaves))
+		for i, w := range md.PvEWaves {
+			waves[i] = PvEWaveDef{
+				Wave:    w.Fields,
+				Scripts: toCh69Scripts(w.Scripts),
+			}
+		}
+		var npcObjs []PvENPCObjectDef
+		for _, n := range md.NPCs {
+			if len(n.PvEScripts) > 0 {
+				npcObjs = append(npcObjs, PvENPCObjectDef{
+					Instance: n.Instance,
+					Scripts:  toCh69Scripts(n.PvEScripts),
+				})
+			}
+		}
+		localProf := DefaultPvELocalProfile(canonical)
+		ch69 := NewChapter6To9Controller(canonical, localProf, rules, zones, waves, npcObjs, Chapter6To9Callbacks{
+			SpawnNPC: func(ar *arena.Arena, rec PvESpawnRule, tpl int, pos geometry.IntPoint, camp int, loop bool, remaining int, unscored bool, tNow int64) *arena.TankActor {
+				if ar == nil {
+					return nil
+				}
+				beh, stats, _ := NewFullPvENpcBehavior(ar, nil, tpl, rec.Point, rec.Index, remaining, rec.Logic, camp, loop, unscored)
+				if stats == nil {
+					stats, _ = PvENpcStats(ar.DecCtx, ar.Catalog, profile, canonical, tpl)
+				}
+				npc := arena.NewTankActor(arena.TankActorConfig{
+					ID:       int(ar.NewObjectID(2)),
+					Name:     fmt.Sprintf("NPC-%d", tpl),
+					TankID:   tpl,
+					Camp:     camp,
+					IsNPC:    true,
+					Position: pos,
+					Stats:    stats,
+					Behavior: beh,
+				})
+				if !unscored && npc.MaxHP != nil {
+					if hpInt, err := npc.MaxHP.Int64(); err == nil {
+						state.DamageTotal += hpInt
+					}
+				}
+				ar.AddActor(npc, tNow)
+				return npc
+			},
+			OnWin: func(_ *arena.Arena, _ *apd.Decimal, _ int64) {
+				state.Finished = true
+				state.Winner = 1
+			},
+		})
+		ch69.Initialize(a, func(tpl int) *apd.Decimal {
+			hp, _ := PvEHPFor(a.DecCtx, a.Catalog, profile, canonical, tpl)
+			return hp
+		})
+		ch69.RegisterDeadlines(a.Deadlines)
+		ctrl.Ch6To9 = ch69
+	}
+
+	a.SetHPHook(func(ar *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, _ *arena.TankActor, _ int64) {
+		if target == nil || !target.IsNPC || beforeHP == nil || target.HP == nil {
+			return
+		}
+		if beforeHP.Cmp(target.HP) > 0 {
+			var diff apd.Decimal
+			_ = ar.DecCtx.Sub(&diff, beforeHP, target.HP)
+			if v, err := diff.Int64(); err == nil && v > 0 {
+				state.Damage += v
+			}
+		}
+	})
+	a.SetTickHook(func(ar *arena.Arena, tNow int64) {
+		_ = TickPvE(state, tNow)
+		if ctrl.Ch1To5 != nil {
+			ctrl.Ch1To5.Tick(ar, tNow)
+		}
+		if ctrl.Ch6To9 != nil {
+			ctrl.Ch6To9.Tick(ar, tNow)
+		}
+	})
+	a.SetDeathHook(func(ar *arena.Arena, victim, _ *arena.TankActor, tNow int64) {
+		if victim == nil {
+			return
+		}
+		if player != nil && victim.ID == player.ID {
+			pkt, lost := state.OnPvEPlayerDeathWithPacket(uint32(player.AcctID))
+			ar.EmitPacket(arena.Packet{MsgID: 1560, Payload: pkt})
+			if ctrl.Ch1To5 != nil {
+				ctrl.Ch1To5.OnPlayerDeath(ar, victim, tNow)
+			}
+			if lost {
+				state.Finished = true
+				state.Winner = 2
+			}
+			return
+		}
+		if victim.IsNPC {
+			if ctrl.Ch1To5 != nil {
+				ctrl.Ch1To5.OnNPCDeath(ar, victim, tNow)
+			} else if ctrl.Ch6To9 != nil {
+				ctrl.Ch6To9.OnNPCDeath(ar, victim, tNow)
+			} else {
+				_, _ = state.OnPvENpcDeath(victim.TankID, 0, tNow)
+			}
+		}
+	})
+	a.SetMapObjectDeathHook(func(ar *arena.Arena, obj, _ *arena.TankActor, tNow int64) {
+		if obj == nil {
+			return
+		}
+		if ctrl.Ch1To5 != nil {
+			ctrl.Ch1To5.OnObjectDestroyed(ar, obj, tNow)
+		} else if ctrl.Ch6To9 != nil {
+			ctrl.Ch6To9.OnObjectDestroyed(ar, obj.ID, tNow)
+		}
+	})
+	a.SetRespawnHook(func(ar *arena.Arena, actor *arena.TankActor, _ int64) {
+		if player != nil && actor != nil && actor.ID == player.ID && ctrl.Ch1To5 != nil {
+			actor.Position = ctrl.Ch1To5.RespawnPosition(ar)
+		}
+	})
+	a.SetMatchEndHook(func(_ *arena.Arena, tNow int64) (int, bool) {
+		if state.Finished {
+			return state.Winner, true
+		}
+		if state.End.Active && state.End.Due(tNow) {
+			state.Finished = true
+			state.Winner = 2
+			return 2, true
+		}
+		return 0, false
+	})
+	_ = pycompat.Round(0)
+	return ctrl, nil
 }

@@ -29,7 +29,23 @@ func NewSongokuBehavior() arena.TankBehavior {
 	return &SongokuBehavior{}
 }
 
+func (t *SongokuBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *SongokuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	sk, ok := songokuSlots[slot]
+	if !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
 func (t *SongokuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if a.ActiveCaster == self {
+		return
+	}
 	emitCooldownSlot(a, self, songokuSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
@@ -77,6 +93,16 @@ func (t *SongokuBehavior) power(a *arena.Arena, self *arena.TankActor, nowMS int
 
 func (t *SongokuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	self.Cooldowns.Delete(10)
+	if self.Cooldowns != nil {
+		for s, sk := range songokuSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	t.nearby = 0
 	t.teleport = nil
 	applyBuffIDs(a, self, self, nowMS, 316141)
@@ -142,11 +168,14 @@ func (t *SongokuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		if !okT || !t1.Alive || t1.IsUntargetable(a, nowMS) || geometry.Dist(start, t1.PositionAt(nowMS)) > 432 {
 			return false
 		}
+		if t1.Camp != self.Camp && !a.TeamVisible(self, t1, nowMS) {
+			return false
+		}
 		target = t1
 	}
 	pwr := t.power(a, self, nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 20000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 316100,
@@ -188,7 +217,10 @@ func (t *SongokuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		return true
 	}
 	cnt := t.countNearby(a, self, nowMS)
-	for _, tgt := range areaEnemyTargets(a, self, start, 144, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 144 {
+			continue
+		}
 		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, pwr, "2"), combatmath.SchoolEnergy, 316301, nowMS)
 		if a.Finished() {
 			break

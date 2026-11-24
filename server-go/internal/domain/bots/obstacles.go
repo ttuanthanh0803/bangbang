@@ -41,10 +41,17 @@ func NoteBlockage(
 		if !ok || !target.Alive || target.Generation != s.Generation || target.Camp == actor.Camp {
 			continue
 		}
+		mo, isMapObj := target.Behavior.(*arena.MapObjectBehavior)
+		if !isMapObj || !mo.OrdinaryObstacle {
+			continue
+		}
 		if geometry.Dist(pos, s.Pos) >= 480 {
 			continue
 		}
-		r := s.TurretRect
+		r := mo.MapRect
+		if !mo.HasMapRect {
+			r = s.TurretRect
+		}
 		if r == (geometry.Rect{}) {
 			r = geometry.Rect{
 				Left:   s.Pos.X - 36,
@@ -58,6 +65,7 @@ func NoteBlockage(
 	if len(observed) == 0 {
 		return
 	}
+	water := a.WaterWallRects(nowMS)
 
 	type stepCand struct {
 		dist float64
@@ -76,7 +84,7 @@ func NoteBlockage(
 			steps = append(steps, stepCand{dist: dist, idx: idx, dest: dest})
 		}
 	}
-	sort.Slice(steps, func(i, j int) bool {
+	sort.SliceStable(steps, func(i, j int) bool {
 		if steps[i].dist != steps[j].dist {
 			return steps[i].dist < steps[j].dist
 		}
@@ -85,12 +93,18 @@ func NoteBlockage(
 
 	for _, st := range steps {
 		var blocked []obsPair
+		var blockedRects []geometry.Rect
 		for _, pair := range observed {
 			if _, hit := geometry.RectContact(st.dest, st.dest, []geometry.Rect{pair.rect}, 35.999); hit {
 				blocked = append(blocked, pair)
+				blockedRects = append(blockedRects, pair.rect)
 			}
 		}
 		if len(blocked) == 0 {
+			continue
+		}
+		probe := probeMapWithout(a.Map, blockedRects)
+		if !walkEndMatches(probe, pos, st.dest, water) {
 			continue
 		}
 		var best *ContactSample
@@ -143,4 +157,26 @@ func SelectedBlocker(
 	}
 	brain.RouteBlocker = nil
 	return nil
+}
+
+func probeMapWithout(bm *geometry.BattleMap, extra []geometry.Rect) *geometry.BattleMap {
+	if bm == nil || bm.Data == nil {
+		return bm
+	}
+	curCounts := make(map[geometry.Rect]int, len(bm.MovementWalls))
+	for _, r := range bm.MovementWalls {
+		curCounts[r]++
+	}
+	var removed []geometry.Rect
+	for _, r := range bm.Data.MovementWalls {
+		if curCounts[r] > 0 {
+			curCounts[r]--
+		} else {
+			removed = append(removed, r)
+		}
+	}
+	removed = append(removed, extra...)
+	probe := geometry.NewBattleMap(bm.Data)
+	probe.RemoveObjects(removed)
+	return probe
 }

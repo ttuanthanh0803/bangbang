@@ -87,10 +87,11 @@ func (h *Hub) startSelectionLocked(room *roomRecord, actorID int64) error {
 
 	for _, s := range humans {
 		s.ready = false
+		h.restorePeerPrimaryLocked(s.accountID)
 		if peer := h.peers[s.accountID]; peer != nil {
-			if peer.profile.MatchTankUUID == "" {
-				peer.profile.MatchTankUUID = peer.profile.SelectedTankUUID
-			}
+			peer.profile.MatchTankUUID = peer.profile.SelectedTankUUID
+			peer.public = peer.profile.Public()
+			s.public = peer.public
 			s.profile = peer.profile.Clone()
 		}
 	}
@@ -176,6 +177,72 @@ func (h *Hub) SelectTank(
 	return h.roomDataLocked(room), *chosen, nil
 }
 
+// RefreshSelectingTank refreshes a peer's match-selected tank stats/cosmetics in PhaseSelecting
+// after an in-selection upgrade/strengthen/skin/halo change without overwriting MatchTankUUID.
+func (h *Hub) RefreshSelectingTank(
+	profileID int64,
+	generation string,
+	garage []protocol.GarageTank,
+	externalForTank func(tankID int, level int) int,
+) (RoomData, protocol.GarageTank, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	peer, err := h.requirePeerLocked(profileID, generation, true)
+	if err != nil {
+		return RoomData{}, protocol.GarageTank{}, false, err
+	}
+	room, err := h.requireRoomForLocked(profileID)
+	if err != nil {
+		return RoomData{}, protocol.GarageTank{}, false, err
+	}
+	now := h.clk.Now()
+	if room.phase != PhaseSelecting || room.locked[profileID] || !now.Before(room.selectionDeadline) {
+		return RoomData{}, protocol.GarageTank{}, false, nil
+	}
+	targetUUID := peer.profile.MatchTankUUID
+	if targetUUID == "" {
+		targetUUID = peer.profile.SelectedTankUUID
+	}
+	var chosen *protocol.GarageTank
+	for i := range garage {
+		if garage[i].UUID == targetUUID && garage[i].ContType == 0 {
+			chosen = &garage[i]
+			break
+		}
+	}
+	if chosen == nil {
+		return RoomData{}, protocol.GarageTank{}, false, nil
+	}
+	extID := int(chosen.ExternalID)
+	if extID == 0 && externalForTank != nil {
+		extID = externalForTank(int(chosen.TankID), int(chosen.Level))
+	}
+	peer.profile.TankID = int(chosen.TankID)
+	peer.profile.TankLevel = int(chosen.Level)
+	peer.profile.TankStrength = int(chosen.StthLevel)
+	peer.profile.ExternalID = extID
+	peer.profile.HaloID = int(chosen.HaloID)
+	peer.profile.SkinFrameType = int(chosen.SkinFrameType)
+	peer.public = peer.profile.Public()
+
+	for _, s := range humanSeats(room) {
+		if s.accountID == profileID {
+			s.public = peer.public
+			s.profile = peer.profile.Clone()
+			break
+		}
+	}
+	h.changedLocked(room, "selection_changed", profileID, false)
+	h.broadcastRoomLocked(room, PeerEvent{
+		Kind:      "selection_changed",
+		RoomID:    room.roomID,
+		AccountID: profileID,
+		Locked:    false,
+	})
+	return h.roomDataLocked(room), *chosen, true, nil
+}
+
 // LockSelection marks a player locked in prebattle; when all human seats are locked,
 // the room transitions into PhaseLoading and returns startedLoading=true.
 func (h *Hub) LockSelection(profileID int64, generation string, roomID uint32) (RoomData, bool, error) {
@@ -189,7 +256,7 @@ func (h *Hub) LockSelection(profileID int64, generation string, roomID uint32) (
 	if err != nil {
 		return RoomData{}, false, err
 	}
-	if roomID != 0 && roomID != room.roomID {
+	if roomID != room.roomID {
 		return RoomData{}, false, newRoomError("invalid_scene", "Mã phòng chọn xe không khớp.")
 	}
 	if room.phase != PhaseSelecting {
@@ -288,7 +355,7 @@ func assignRuntimeIDs(room *roomRecord) map[int64]int {
 			occupied = append(occupied, s)
 		}
 	}
-	sort.Slice(occupied, func(i, j int) bool {
+	sort.SliceStable(occupied, func(i, j int) bool {
 		iNotOwner := occupied[i].accountID != room.ownerID
 		jNotOwner := occupied[j].accountID != room.ownerID
 		if iNotOwner != jNotOwner {

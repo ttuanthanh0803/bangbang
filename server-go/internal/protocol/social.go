@@ -295,10 +295,10 @@ func DecodeMailV1Payload(body []byte) ([]byte, error) {
 		return nil, errors.New("gói thư không hợp lệ")
 	}
 	declared := int(binary.LittleEndian.Uint16(body[:2]))
-	if declared != len(body)-2 {
+	if declared <= 0 || declared > MailV1MaxRequestBytes || len(body) < declared+2 || !AllZeroBytes(body[declared+2:]) {
 		return nil, errors.New("chiều dài gói thư không khớp")
 	}
-	return body[2:], nil
+	return body[2 : declared+2], nil
 }
 
 // EncodeMailV1Reply serializes a JSON reply envelope as S60001 (<H length prefix + JSON).

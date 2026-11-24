@@ -42,6 +42,13 @@ type spiderDash struct {
 	hits     map[arena.ActorGenKey]bool
 }
 
+type spiderPull struct {
+	targetID  int
+	targetGen int
+	previous  arena.Deadline
+	end       arena.Deadline
+}
+
 // SpiderBehavior implements tank 10000008 (Spider Man).
 type SpiderBehavior struct {
 	arena.BaseBehavior
@@ -63,11 +70,46 @@ func NewSpiderBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *SpiderBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
 func (t *SpiderBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.rNextCharge)
 }
 
+func (t *SpiderBehavior) syncRCharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range spiderSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Available = t.rCount
+	if t.rNextCharge.Active {
+		cs.NextCharge.Set(t.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (t *SpiderBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if a.ActiveCaster == self {
+		return
+	}
 	sk := spiderSlots[slot]
 	if slot == 0 && self.HasBuff(303113, nowMS) {
 		sk = 303131
@@ -79,6 +121,26 @@ func (t *SpiderBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int,
 		next = t.rNextCharge.AtMS
 	}
 	emitCooldownSlot(a, self, sk, slot, cnt, self.CooldownEnd(slot), next, changed)
+}
+
+// CooldownPacket returns the active cooldown packet for slot, overriding slot 0
+// with 303131 when buff 303113 is active and slot 10 with charge count/timer.
+func (t *SpiderBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := spiderSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && self.HasBuff(303113, nowMS) {
+		sk = 303131
+	}
+	cnt := int8(-1)
+	var next int64
+	if slot == 10 {
+		cnt = int8(t.rCount)
+		next = t.rNextCharge.AtMS
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), cnt, uint64(self.CooldownEnd(slot)), uint64(next), uint32(self.ID))
+	return &pkt
 }
 
 func (t *SpiderBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
@@ -100,6 +162,8 @@ func (t *SpiderBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *SpiderBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.rNextCharge)
+	t.syncRCharge(self)
 	self.MP = rowInt(self.Stats, "iMp", 100)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	applyBuffIDs(a, self, self, nowMS, 303101, 303102)
@@ -129,11 +193,12 @@ func (t *SpiderBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		for t.rCount < 3 && nowMS >= t.rNextCharge.AtMS {
 			t.rCount++
 			if t.rCount < 3 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + skillCooldown(a, 6000))
+				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
 				t.rNextCharge.Clear()
 			}
 		}
+		t.syncRCharge(self)
 		t.emitCD(a, self, 10, false, nowMS)
 	}
 }
@@ -144,11 +209,21 @@ func (t *SpiderBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 		removeBuffIDs(a, self, nowMS, 303202, 303203)
 	}
 	if !self.Alive {
-		for _, w := range t.webs {
-			a.RemoveObject(w.id, false)
+		wKeys := make([]uint32, 0, len(t.webs))
+		for k := range t.webs {
+			wKeys = append(wKeys, k)
 		}
-		for _, f := range t.fields {
-			a.RemoveObject(f.id, false)
+		sort.SliceStable(wKeys, func(i, j int) bool { return wKeys[i] < wKeys[j] })
+		for _, k := range wKeys {
+			a.RemoveObject(t.webs[k].id, false)
+		}
+		fKeys := make([]uint32, 0, len(t.fields))
+		for k := range t.fields {
+			fKeys = append(fKeys, k)
+		}
+		sort.SliceStable(fKeys, func(i, j int) bool { return fKeys[i] < fKeys[j] })
+		for _, k := range fKeys {
+			a.RemoveObject(t.fields[k].id, false)
 		}
 		t.webs = make(map[uint32]*spiderWeb)
 		t.fields = make(map[uint32]*spiderField)
@@ -187,7 +262,10 @@ func (t *SpiderBehavior) stepWebTick(a *arena.Arena, ownerID int, tok uint32, at
 			ar.RemoveObject(w.id, false)
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, w.pos, 72, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(w.pos, tgt.PositionAt(dueMS)) > 72 {
+				continue
+			}
 			t.webContact(ar, cur, tgt, w, dueMS)
 		}
 		t.stepWebTick(ar, ownerID, tok, min64(dueMS+100, w.end.AtMS))
@@ -271,19 +349,23 @@ func (t *SpiderBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 			for _, tmpl := range []int{303132, 303133, 303134, 303135} {
 				applyBuffDur(a, self, target, tmpl, dur, nowMS)
 			}
-			t.stepPullWeb(a, self.ID, target.ID, target.Generation, nowMS, nowMS+dur, nowMS+min64(20, dur))
+			pull := &spiderPull{targetID: target.ID, targetGen: target.Generation}
+			pull.previous.Set(nowMS)
+			pull.end.Set(nowMS + dur)
+			a.RegisterDeadline(&pull.previous, &pull.end)
+			t.stepPullWeb(a, self.ID, pull, nowMS+min64(20, dur))
 		}
 	}
 }
 
-func (t *SpiderBehavior) stepPullWeb(a *arena.Arena, ownerID, targetID, targetGen int, prevMS, endMS, atMS int64) {
+func (t *SpiderBehavior) stepPullWeb(a *arena.Arena, ownerID int, pull *spiderPull, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		tgt, okT := ar.Actor(targetID)
-		if !ok || !okT || !tgt.Alive || tgt.Generation != targetGen {
+		tgt, okT := ar.Actor(pull.targetID)
+		if !ok || !okT || !tgt.Alive || tgt.Generation != pull.targetGen {
 			return
 		}
-		start := tgt.PositionAt(prevMS)
+		start := tgt.PositionAt(pull.previous.AtMS)
 		end := tgt.PositionAt(dueMS)
 		for _, w := range t.webs {
 			if _, okC := geometry.CircleContact(start, end, w.pos, w.pos, 72); okC {
@@ -291,8 +373,9 @@ func (t *SpiderBehavior) stepPullWeb(a *arena.Arena, ownerID, targetID, targetGe
 				return
 			}
 		}
-		if dueMS < endMS {
-			t.stepPullWeb(ar, ownerID, targetID, targetGen, dueMS, endMS, min64(dueMS+20, endMS))
+		pull.previous.Set(dueMS)
+		if dueMS < pull.end.AtMS {
+			t.stepPullWeb(ar, ownerID, pull, min64(dueMS+20, pull.end.AtMS))
 		}
 	})
 }
@@ -319,7 +402,7 @@ func (t *SpiderBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -372,7 +455,7 @@ func (t *SpiderBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 1500}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
 		applyBuffIDs(a, self, self, nowMS, 303111)
 	}
@@ -407,8 +490,9 @@ func (t *SpiderBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 10:
 		t.rCount--
 		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncRCharge(self)
 		applyBuffIDs(a, self, self, nowMS, 303112, 303113)
 		t.emitCD(a, self, 0, true, nowMS)
 		t.emitCD(a, self, 0, false, nowMS)
@@ -468,7 +552,10 @@ func (t *SpiderBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 					if !ok2 || !okF2 {
 						return
 					}
-					for _, tgt := range areaEnemyTargets(a2, c2, f2.pos, 300, dMS) {
+					for _, tgt := range a2.ActorsInOrder() {
+						if !tgt.Alive || tgt.Camp == c2.Camp || geometry.Dist(f2.pos, tgt.PositionAt(dMS)) > 300 {
+							continue
+						}
 						t.dealEnergy(a2, c2, tgt, decMulStr(a2.DecCtx, f2.power, "0.6"), true, dMS)
 					}
 					if geometry.Dist(f2.pos, c2.PositionAt(dMS)) <= 300 {
@@ -502,7 +589,10 @@ func (t *SpiderBehavior) stepDash(a *arena.Arena, ownerID int, dash *spiderDash,
 		}
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp {
+				continue
+			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 			if dash.hits[key] {
 				continue
@@ -520,7 +610,7 @@ func (t *SpiderBehavior) stepDash(a *arena.Arena, ownerID int, dash *spiderDash,
 		for k := range t.webs {
 			wKeys = append(wKeys, k)
 		}
-		sort.Slice(wKeys, func(i, j int) bool { return wKeys[i] < wKeys[j] })
+		sort.SliceStable(wKeys, func(i, j int) bool { return wKeys[i] < wKeys[j] })
 		for _, wTok := range wKeys {
 			w := t.webs[wTok]
 			if _, okC := geometry.CircleContact(start, end, w.pos, w.pos, 144); okC {
@@ -547,7 +637,10 @@ func (t *SpiderBehavior) stepFieldPresence(a *arena.Arena, ownerID int, tok uint
 		if !ok || !okF || dueMS >= fld.end.AtMS {
 			return
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, fld.pos, 300, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(fld.pos, tgt.PositionAt(dueMS)) > 300 {
+				continue
+			}
 			applyBuffIDs(ar, cur, tgt, dueMS, 303303, 303305)
 		}
 		t.stepFieldPresence(ar, ownerID, tok, dueMS+500)
@@ -569,6 +662,7 @@ func (t *SpiderBehavior) fieldClock(a *arena.Arena, self *arena.TankActor, tok u
 		if t.rNextCharge.Active {
 			t.rNextCharge.Set(t.rNextCharge.AtMS - extra)
 		}
+		t.syncRCharge(self)
 		t.Update(a, self, nowMS)
 		if (nowMS-fld.begin.AtMS)%500 == 0 {
 			t.emitCD(a, self, 1, false, nowMS)

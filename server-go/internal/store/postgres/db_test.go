@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
 	"github.com/bangbang/server-go/internal/store/postgres/pgtest"
@@ -155,5 +156,53 @@ func TestUsersSessionsAndLedgerCRUDAndTx(t *testing.T) {
 	deleted, err := q.DeleteSessionByCookie(ctx, "cookie-1")
 	if err != nil || deleted != 1 {
 		t.Fatalf("DeleteSessionByCookie = (%d, %v), want (1, nil)", deleted, err)
+	}
+}
+
+func TestWithTxOptionsAndRetry(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+
+	// IsRetryableTxError checks SQLSTATE 40001 and 40P01.
+	if !pgstore.IsRetryableTxError(&pgconn.PgError{Code: "40001"}) {
+		t.Fatal("expected 40001 to be retryable")
+	}
+	if !pgstore.IsRetryableTxError(&pgconn.PgError{Code: "40P01"}) {
+		t.Fatal("expected 40P01 to be retryable")
+	}
+	if pgstore.IsRetryableTxError(&pgconn.PgError{Code: "23505"}) {
+		t.Fatal("expected 23505 not to be retryable")
+	}
+
+	// ReadOnly transaction rejects writes.
+	err := pgstore.WithTxOptions(ctx, pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(ctx context.Context, txq *sqlcdb.Queries) error {
+		_, err := txq.CreateUser(ctx, sqlcdb.CreateUserParams{
+			Username:     "readonly_user",
+			PasswordHash: "hash",
+		})
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected error writing inside ReadOnly tx")
+	}
+
+	// WithTxRetry retries transient deadlock/serialization errors and succeeds.
+	attempts := 0
+	err = pgstore.WithTxRetry(ctx, pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, 3, func(ctx context.Context, txq *sqlcdb.Queries) error {
+		attempts++
+		if attempts == 1 {
+			return &pgconn.PgError{Code: "40P01"}
+		}
+		_, err := txq.CreateUser(ctx, sqlcdb.CreateUserParams{
+			Username:     "retry_user",
+			PasswordHash: "hash",
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WithTxRetry failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
 	}
 }

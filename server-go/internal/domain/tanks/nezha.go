@@ -17,17 +17,17 @@ var (
 )
 
 type nezhaCast struct {
-	slot       int
-	skill      int
-	dest       geometry.Point
-	power      *apd.Decimal
-	objID      uint32
-	hits       map[arena.ActorGenKey]bool
-	caught     bool
-	landed     bool
-	count      int
-	maxHP *apd.Decimal
-	end   arena.Deadline
+	slot   int
+	skill  int
+	dest   geometry.Point
+	power  *apd.Decimal
+	objID  uint32
+	hits   map[arena.ActorGenKey]bool
+	caught bool
+	landed bool
+	count  int
+	maxHP  *apd.Decimal
+	end    arena.Deadline
 }
 
 type nezhaFollow struct {
@@ -37,6 +37,8 @@ type nezhaFollow struct {
 // NezhaBehavior implements tank 10000082 (Nezha).
 type NezhaBehavior struct {
 	arena.BaseBehavior
+	arena          *arena.Arena
+	self           *arena.TankActor
 	ready          *nezhaCast
 	form           *nezhaCast
 	eFollow        *nezhaFollow
@@ -48,8 +50,30 @@ func NewNezhaBehavior() arena.TankBehavior {
 	return &NezhaBehavior{}
 }
 
+func (t *NezhaBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *NezhaBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
 func (t *NezhaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
+	t.arena = a
+	t.self = self
 	a.RegisterDeadline(&t.passiveReadyAt)
+}
+
+func (t *NezhaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if _, ok := nezhaSlots[slot]; !ok {
+		return nil
+	}
+	endMS := self.CooldownEnd(slot)
+	if (slot == 1 && t.eFollow != nil) || (slot == 2 && t.form != nil) {
+		endMS = 0
+	}
+	pkt := arena.EncodeCooldown(uint32(t.skill(slot)), uint8(slot), -1, uint64(max64(0, endMS)), 0, uint32(self.ID))
+	return &pkt
 }
 
 func (t *NezhaBehavior) skill(slot int) int {
@@ -63,6 +87,9 @@ func (t *NezhaBehavior) skill(slot int) int {
 }
 
 func (t *NezhaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	endMS := self.CooldownEnd(slot)
 	if (slot == 1 && t.eFollow != nil) || (slot == 2 && t.form != nil) {
 		endMS = 0
@@ -71,8 +98,21 @@ func (t *NezhaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, 
 }
 
 func (t *NezhaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.arena = a
+	t.self = self
+	a.RegisterDeadline(&t.passiveReadyAt)
 	t.ready, t.form, t.eFollow = nil, nil, nil
 	t.passiveReadyAt.Clear()
+	if self.Cooldowns != nil {
+		for s, sk := range nezhaSlots {
+			cs, ok := self.Cooldowns.Get(s)
+			if !ok {
+				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
+			} else if cs.SkillID == 0 {
+				cs.SkillID = sk
+			}
+		}
+	}
 	applyBuffIDs(a, self, self, nowMS, 356101, 356102, 356103)
 	for _, s := range []int{0, 1, 10} {
 		t.emitCD(a, self, s, true)
@@ -93,13 +133,10 @@ func (t *NezhaBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr in
 }
 
 func (t *NezhaBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decimal {
-	if statKey == "iAttack" && t.form != nil && t.form.landed && t.form.count > 0 {
+	if statKey == "iAttack" && t.form != nil && t.form.landed && t.self != nil && t.self.HasBuff(356325, nowMS) && t.arena != nil {
 		// 0.15 * form.power * form.count
 		c := pycompat.DecimalFromInt(int64(t.form.count))
-		var p, res apd.Decimal
-		_, _ = apd.BaseContext.WithPrecision(28).Mul(&p, t.form.power, pycompat.MustDecimal("0.15"))
-		_, _ = apd.BaseContext.WithPrecision(28).Mul(&res, &p, c)
-		return &res
+		return decMul(t.arena.DecCtx, decMulStr(t.arena.DecCtx, t.form.power, "0.15"), c)
 	}
 	return nil
 }
@@ -173,6 +210,13 @@ func (t *NezhaBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec a
 	return ok && src.Camp != self.Camp
 }
 
+// ScaleFormMaxHP implements arena.BattleLevelFormScaler.
+func (t *NezhaBehavior) ScaleFormMaxHP(dc *pycompat.DecimalContext, factor *apd.Decimal) {
+	if t.form != nil && t.form.maxHP != nil && factor != nil {
+		t.form.maxHP = decMul(dc, t.form.maxHP, factor)
+	}
+}
+
 func (t *NezhaBehavior) syncMaxHP(a *arena.Arena, self *arena.TankActor) {
 	c, _ := a.DecCtx.CeilInt64(self.MaxHP)
 	a.EmitPacket(arena.EncodeAttrSync(self.AcctID, 3, int32(c)))
@@ -185,7 +229,7 @@ func (t *NezhaBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS int
 		return
 	}
 	self.MaxHP = form.maxHP
-	self.SetCooldown(2, 356301, nowMS+skillCooldown(a, 30000))
+	self.SetCooldown(2, 356301, nowMS+self.SkillCooldown(a, 30000, 2))
 	a.RemoveObject(form.objID, false)
 	t.syncMaxHP(a, self)
 	if self.HP.Cmp(self.MaxHP) > 0 {
@@ -255,8 +299,13 @@ func (t *NezhaBehavior) root(a *arena.Arena, self, target *arena.TankActor, visi
 			return
 		}
 		pos := tgt.PositionAt(dueMS)
-		for _, other := range areaEnemyTargets(ar, cur, pos, 144, dueMS) {
-			t.root(ar, cur, other, visited, dueMS)
+		for _, other := range ar.ActorsInOrder() {
+			if !other.Alive || other.Camp == cur.Camp || other.IsUntargetable(ar, dueMS) {
+				continue
+			}
+			if geometry.Dist(pos, other.PositionAt(dueMS)) <= 144 {
+				t.root(ar, cur, other, visited, dueMS)
+			}
 		}
 	})
 }
@@ -316,7 +365,7 @@ func (t *NezhaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 			cast, _ := proj.Context.(*nezhaCast)
 			if caught && cast != nil && !cast.caught {
 				cast.caught = true
-				self.SetCooldown(1, t.skill(1), nowMS+skillCooldown(a, 1500))
+				self.SetCooldown(1, t.skill(1), nowMS+self.SkillCooldown(a, 1500, 1))
 				applyBuffIDs(a, self, self, nowMS, 356501)
 				t.emitCD(a, self, 1, false)
 			}
@@ -347,7 +396,10 @@ func (t *NezhaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
 	var best *arena.TankActor
 	bestF := math.Inf(1)
-	for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+	for _, tgt := range a.ActorsInOrder() {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+			continue
+		}
 		if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
 			if best == nil || f < bestF || (f == bestF && tgt.ID < best.ID) {
 				bestF = f
@@ -356,7 +408,7 @@ func (t *NezhaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -441,7 +493,7 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		return true
 	}
 	if slot == 1 {
-		self.SetCooldown(1, skill, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(1, skill, nowMS+self.SkillCooldown(a, 8000, 1))
 		fl := &nezhaFollow{}
 		fl.end.Set(nowMS + 3000)
 		a.RegisterDeadline(&fl.end)
@@ -483,7 +535,7 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		return true
 	}
 	if slot == 10 {
-		self.SetCooldown(10, skill, nowMS+skillCooldown(a, 8000))
+		self.SetCooldown(10, skill, nowMS+self.SkillCooldown(a, 8000, 10))
 		applyBuffIDs(a, self, self, nowMS, 356111, 356112)
 		visited := make(map[arena.ActorGenKey]bool)
 		angles := []float64{0}
@@ -508,7 +560,7 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	cast := &nezhaCast{slot: 2, skill: 356301, dest: pos, objID: id, power: power}
 	a.RegisterDeadline(&cast.end)
 	t.ready = cast
-	self.SetCooldown(2, 356301, nowMS+skillCooldown(a, 30000))
+	self.SetCooldown(2, 356301, nowMS+self.SkillCooldown(a, 30000, 2))
 	emitSkillReadyScene(a, self, 356301, start, pos, 0)
 	applyBuffIDs(a, self, self, nowMS, 356111, 356112)
 	a.Queue(nowMS+100, func(ar *arena.Arena, dueMS int64) {
@@ -534,7 +586,15 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			}
 			a2.RemoveObject(cast.objID, true)
 			removeBuffIDs(a2, c2, lMS, 356302)
-			tgts := areaEnemyTargets(a2, c2, cast.dest, 216, lMS)
+			var tgts []*arena.TankActor
+			for _, tgt := range a2.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == c2.Camp || tgt.IsUntargetable(a2, lMS) {
+					continue
+				}
+				if geometry.Dist(cast.dest, tgt.PositionAt(lMS)) <= 216 {
+					tgts = append(tgts, tgt)
+				}
+			}
 			cnt := 0
 			for _, tgt := range tgts {
 				if !tgt.IsNPC {

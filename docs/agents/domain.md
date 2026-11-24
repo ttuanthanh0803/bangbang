@@ -1,15 +1,14 @@
 # Domain Docs & Production Rules
 
-> **Active Project Direction (Flash-First):** Chúng ta tập trung toàn bộ vào **phát triển trên Flash client** (Sixcube TCP `:49119`, Policy `:41843`, HTTP CAPI `/*.php` trong `server/` và `server-go/`). **Không phát triển thêm trên HTML5 nữa** (không thêm UI/action mới cho `www/html5/` hoặc `html5_bridge.py`).
->
-> _Contradicts ADR-0003 (HTML5-only WebSocket) & ADR-0008 (No Flash TCP/Policy), but explicitly overridden by user direction because the project now targets the native Flash client._
+> **Active Project Direction (Flash-First, ADR-0009):** Chúng ta tập trung toàn bộ vào **phát triển trên Flash client** (Sixcube TCP `:49119`, Policy `:41843`, HTTP CAPI `/*.php` và static Flash assets trên `:19083` trong `server/` và `server-go/`). **Không sử dụng và không phát triển thêm trên HTML5 client nữa** (`www/html5/`, `html5_bridge.py`, `wsbridge` ở trạng thái legacy/đóng băng theo ADR-0009, thay thế ADR-0003).
 
 How engineering agents should consume `BangBang_Offline`'s domain docs and enforce production standards across the Python Oracle (`server/`) and Go server (`server-go/`).
 
 ## Before exploring, read these
 
 - **`GLOSSARY.md`** at the repo root: defines canonical game/server terms so code, issues, and tests stay consistent.
-- **`docs/adr/`**: architectural decision records (`0001`–`0008`) governing Go migration, PostgreSQL, HTML5-only WS, in-memory arenas, tiered parity, XML/static-bundle gamedata, single-process topology, and security exceptions.
+- **`docs/adr/`**: architectural decision records (`0001`–`0009`) governing Go migration, PostgreSQL, Flash-first transport (ADR-0009, superseding ADR-0003), in-memory arenas, tiered parity, XML/static-bundle gamedata, single-process topology, and security exceptions.
+- **`docs/agents/parity-review.md`**: Python→Go parity agent, commands, tracker, and known gaps.
 - **`.scratch/go-migration/spec.md`**: master architecture spec and M0–M7 milestones.
 
 ## File structure
@@ -20,7 +19,7 @@ Single-context repo layout:
 /
 ├── GLOSSARY.md
 ├── docs/
-│   ├── adr/                       ← 0001..0008 architectural decisions
+│   ├── adr/                       ← 0001..0009 architectural decisions
 │   └── agents/                    ← Domain rules, issue-tracker, triage-labels
 ├── .scratch/go-migration/         ← Migration spec & M0–M7 milestone tickets
 ├── tools/golden_capture/          ← Python Oracle harness & baseline benchmark
@@ -28,7 +27,7 @@ Single-context repo layout:
 ├── server-go/                     ← Target Go server (Hexagonal-lite + Actor Arenas)
 │   └── testdata/golden/           ← Combat Observable State traces & protocol fixtures
 ├── data/                          ← SQLite DB (Python Oracle only), xmlpack/*.xml, gamedata/
-└── www/                           ← HTML5 client & admin buff web UI
+└── www/                           ← Flash client assets (TankLib.dat, SWFs) & admin buff web UI (legacy www/html5/ frozen)
 ```
 
 ## Use the glossary's vocabulary
@@ -48,7 +47,7 @@ If a change contradicts an existing ADR, surface it explicitly instead of silent
 ### 1. Architecture & Boundaries (`Hexagonal-lite` + Explicit DI)
 - **Must do:** Enforce inward dependencies only: `transport -> session -> app -> domain`. Keep `internal/domain/` 100% pure Go.
 - **Must do:** Inject dependencies (`context.Context`, `clock.Clock`, `*slog.Logger`, `*gamedata.Catalog`, `sqlc` queries) explicitly in `internal/bootstrap/`. Pass `profileID` via `SessionContext` or function parameters.
-- **Do not:** Import `net/http`, `database/sql`, `pgx`, or WebSocket packages inside `internal/domain/`.
+- **Do not:** Import `net/http`, `database/sql`, `pgx`, or `net` socket packages inside `internal/domain/`.
 - **Do not:** Use package-level mutable globals, `init()` side effects, `ContextVar`-style thread-local state, or a YAGNI abstract `Repository` layer wrapping `sqlc` (ADR-0002).
 
 ### 2. Concurrency, Actors & Backpressure (2,000-CCU Standard)
@@ -71,11 +70,11 @@ If a change contradicts an existing ADR, surface it explicitly instead of silent
 - **Must do:** Test DB queries and migrations against real PostgreSQL (`testcontainers`), and load all static `Gamedata` into immutable RAM at boot from `data/xmlpack/*.xml` + `data/gamedata/` verified by `manifest.sha256`.
 - **Do not:** Use an ORM, concatenate raw SQL strings, write `worlds.state` JSON blobs, create `reserved_runs` refund tables, or depend on SQLite inside `server-go/` (ADR-0002, ADR-0006).
 
-### 5. Security & Public-Server Hygiene (ADR-0003, ADR-0008)
-- **Must do:** Serve HTML5 HTTP/HTTPS + WebSocket `/html5/ws` only, enforcing `Origin`, `SessionLease`, `ALLOWED_MESSAGES`, and strict M3/M4/M8 payload validators.
+### 5. Security & Public-Server Hygiene (ADR-0008, ADR-0009)
+- **Must do:** Serve native Flash transport — Sixcube TCP (`:49119`), Flash Socket Policy (`:41843`), and HTTP CAPI (`/*.php` + static Flash assets on `:19083`) — enforcing bind/session checks, per-IP connection limits, and strict binary frame validation.
 - **Must do:** Separate `POST /api/register` from `POST /api/login` using `argon2id`, per-IP/account rate limits, per-IP connection caps, and `HttpOnly`/`SameSite`/`Secure` cookies.
 - **Must do:** Restrict `/admin/buff/` and opt-in `/debug/pprof` to `127.0.0.1` + key file, restrict `/api/bots/*` to practice/custom rooms, and sanitize static file paths against traversal.
-- **Do not:** Implement Flash TCP `:49119` / Policy `:843`, auto-create accounts on `/api/login`, keep test account `'1'`, enable the `netzone.id.vn` proxy by default, or log passwords, tokens, cookies, or admin keys.
+- **Do not:** Add new features, UI, or protocol work to the deprecated HTML5 client (`www/html5/`, `html5_bridge.py`, `wsbridge`); auto-create accounts on `/api/login`; keep test account `'1'`; enable the `netzone.id.vn` proxy by default; or log passwords, tokens, cookies, or admin keys.
 
 ### 6. Oracle Integrity, Error Handling & Verification Gates
 - **Must do:** Keep `server/` and `data/bangbang.sqlite3` untouched (tools/tests always operate on temporary DB copies).
@@ -87,7 +86,7 @@ If a change contradicts an existing ADR, surface it explicitly instead of silent
 
 ## Implementing Missing Flash Features (Python Sixcube / CAPI)
 
-HTML5 actions (`server/domain/actions/economy_actions.py`, `server/app/economy/normal_shop.py`, etc.) run over JSON/WebSocket via `html5_bridge.py`, whereas the Flash client sends native binary **Sixcube TCP** packets (`C->S`) and `.php` HTTP CAPI requests. To implement a missing Flash feature:
+Legacy HTML5 handlers (`html5_bridge.py`, `www/html5/`) are frozen for reference only (ADR-0009); active Flash features use native binary **Sixcube TCP** packets (`C->S`) and `.php` HTTP CAPI requests. To implement a missing Flash feature:
 
 1. **Identify the client trigger (`mid` or HTTP endpoint):**
    - For HTTP CAPI, check server logs / browser DevTools Network for missing `/*.php` routes or XML attributes (`server/app/lobby/capi.py`, `server/app/economy/cosmetic_shop.py`).

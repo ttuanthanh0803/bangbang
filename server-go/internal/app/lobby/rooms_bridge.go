@@ -1,17 +1,20 @@
 package lobby
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/bangbang/server-go/internal/app/battle"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/bots"
@@ -62,7 +65,26 @@ func (s *Service) SweepRooms(ctx context.Context) {
 	if s.roomHub == nil {
 		return
 	}
-	s.roomHub.Sweep()
+	actions := s.roomHub.Sweep()
+	for _, act := range actions {
+		if act.Kind == "peer_grace_expired" {
+			activeBattle := false
+			if s.battleMgr != nil {
+				_, activeBattle = s.battleMgr.ActiveMatchForProfile(act.AccountID)
+			}
+			if activeBattle {
+				if rd, ok := s.roomHub.RoomFor(act.AccountID); ok && !hasConnectedMember(rd) {
+					// All humans are offline in an active shared battle; let SweepDisconnects
+					// wait for every human's grace to expire and abandon without awarding a win.
+					continue
+				}
+				if s.battleMgr != nil {
+					_, _ = s.battleMgr.LeaveMatch(act.AccountID, true)
+				}
+			}
+			s.roomHub.DetachIfDisconnected(act.AccountID, "disconnected")
+		}
+	}
 	s.tryMatchRankGroups(ctx)
 	s.flushRoomEvents(0)
 }
@@ -136,6 +158,13 @@ func (s *Service) allPeerSessions() []struct {
 			}{profileID: pid, cs: cs, gen: s.peerGens[pid]})
 		}
 	}
+	slices.SortFunc(out, func(a, b struct {
+		profileID int64
+		cs        *session.ClientSession
+		gen       string
+	}) int {
+		return cmp.Compare(a.profileID, b.profileID)
+	})
 	return out
 }
 
@@ -159,10 +188,22 @@ func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap Lo
 	}
 	elo := ranked.InitialRating
 	eloSection := 1
+	boosterAtk := 0
+	var guildBuffs []uint32
+	var commandSkill uint32
 	if s.pool != nil {
 		if brief, err := battle.GetRankBrief(ctx, s.pool, profileID, s.clk.Now().Unix()); err == nil {
 			elo = brief.Rating
 			eloSection = brief.Section.ID
+		}
+		if s.catalog != nil {
+			if score, err := economy.GetActiveBoosterScore(ctx, sqlcdb.New(s.pool), s.catalog, profileID); err == nil {
+				boosterAtk = score
+			}
+		}
+		if grp, lvl, buffs, err := economy.GetActiveGuildBuild(ctx, sqlcdb.New(s.pool), profileID); err == nil {
+			guildBuffs = buffs
+			commandSkill = uint32((grp << 4) | lvl)
 		}
 	}
 	return rooms.PeerProfile{
@@ -177,6 +218,8 @@ func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap Lo
 		ELO:              elo,
 		ELOSection:       eloSection,
 		PreELOSection:    eloSection,
+		BoosterAttack:    boosterAtk,
+		MilitaryStar:     int(snap.MilitaryStar),
 		TankID:           int(p.TankID),
 		TankLevel:        int(p.TankLevel),
 		TankStrength:     int(p.TankStrength),
@@ -185,6 +228,8 @@ func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap Lo
 		SkinFrameType:    int(p.SkinFrameType),
 		SelectedTankUUID: p.SelectedTankUuid,
 		MatchTankUUID:    p.SelectedTankUuid,
+		GuildBuffs:       guildBuffs,
+		CommandSkill:     commandSkill,
 		Status:           "lobby",
 	}
 }
@@ -208,6 +253,9 @@ func (s *Service) lookupTankExternal(tankID, level int) int {
 }
 
 func (s *Service) handleHallDisplay(cs *session.ClientSession) error {
+	if s.roomHub == nil {
+		return cs.Send(protocol.EncodeHallDisplayList(nil, nil, 0, 1))
+	}
 	waiting := s.roomHub.ListRooms()
 	items := make([][]byte, 0, len(waiting))
 	for _, r := range waiting {
@@ -233,6 +281,72 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 	}
 
 	switch f.MsgID {
+	case protocol.MsgCPrimaryTank:
+		r := protocol.NewReader(f.Payload)
+		tankUUID, err := r.ReadPString()
+		if err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu chọn xe không hợp lệ."))
+		}
+		if !allZeroBytes(f.Payload[r.Offset():]) {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu chọn xe không hợp lệ."))
+		}
+		rd, ok := s.roomHub.RoomFor(profileID)
+		if !ok || rd.View.Phase != rooms.PhaseWaiting {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Hãy chọn xe trong màn chọn trước trận."))
+		}
+		garageRows, err := sqlcdb.New(s.pool).ListGarageTanksByProfile(ctx, profileID)
+		if err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không tải được kho xe."))
+		}
+		var prevTank *sqlcdb.GarageTank
+		var chosenTank *sqlcdb.GarageTank
+		for i := range garageRows {
+			if garageRows[i].Uuid == tankUUID && garageRows[i].ContType == 0 {
+				chosenTank = &garageRows[i]
+			}
+			if garageRows[i].ExtFlag&2 != 0 && garageRows[i].Uuid != tankUUID {
+				prevTank = &garageRows[i]
+			}
+		}
+		if chosenTank == nil || !s.supportedTanks[int(chosenTank.TankID)] {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Hãy chọn xe đang sở hữu trong kho."))
+		}
+		ext := int(chosenTank.ExternalID)
+		if ext == 0 {
+			ext = s.lookupTankExternal(int(chosenTank.TankID), int(chosenTank.Level))
+		}
+		q := sqlcdb.New(s.pool)
+		if err := q.UpdateProfileSelectedTank(ctx, sqlcdb.UpdateProfileSelectedTankParams{
+			ProfileID:        profileID,
+			SelectedTankUuid: chosenTank.Uuid,
+			TankID:           chosenTank.TankID,
+			TankLevel:        chosenTank.Level,
+			TankStrength:     chosenTank.StthLevel,
+			TankExt:          int32(ext),
+			HaloID:           chosenTank.HaloID,
+			SkinFrameType:    chosenTank.SkinFrameType,
+		}); err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không cập nhật được xe."))
+		}
+		snap, err := s.loadSnapshot(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		prof := s.buildPeerProfile(ctx, profileID, snap)
+		if _, err := s.roomHub.UpdateWaitingPlayer(profileID, gen, prof); err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
+		}
+		if prevTank != nil {
+			pt := toProtocolGarage([]sqlcdb.GarageTank{*prevTank})[0]
+			pt.ExtFlag &^= 2
+			_ = cs.Send(protocol.EncodeTankUpdate(pt, 8))
+		}
+		ct := toProtocolGarage([]sqlcdb.GarageTank{*chosenTank})[0]
+		ct.ExtFlag |= 2
+		_ = cs.Send(protocol.EncodeTankUpdate(ct, 8))
+		s.flushRoomEvents(0)
+		return nil
+
 	case protocol.MsgCRoomsV1Request:
 		req, err := rooms.DecodeRoomsV1Request(f.Payload)
 		if err != nil {
@@ -248,6 +362,8 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		} else if req.Action == "add_bot" && req.Level != nil && req.Camp != nil {
 			b := rooms.BuildSingleBotSpec(*req.Level, *req.Camp, int(s.clk.NowMillis()%91), s.catalog)
 			addBot = &b
+		} else if req.Action == "rank_queue" {
+			s.refreshPeerProfile(ctx, profileID, gen)
 		}
 		reply, cmdErr := s.roomHub.Command(profileID, gen, req, createCfg, createBots, addBot)
 		if cmdErr != nil {
@@ -267,6 +383,24 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCRoomCreate:
+		if s.roomHub != nil {
+			if s.roomHub.IsInQueue(profileID) {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Hủy tìm rank trước khi vào phòng khác."))
+			}
+			if _, inRoom := s.roomHub.RoomFor(profileID); inRoom {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Hãy rời phòng hiện tại trước khi tạo phòng mới."))
+			}
+		}
+		if len(f.Payload) < 6 {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu tạo phòng không hợp lệ."))
+		}
+		if f.Payload[0] == 4 || binary.LittleEndian.Uint32(f.Payload[2:6]) >= 200 {
+			reqMapID := int(binary.LittleEndian.Uint32(f.Payload[2:6]))
+			if f.Payload[0] != 4 && reqMapID == 0 {
+				reqMapID = 201
+			}
+			return s.enterSoloPvE(ctx, cs, profileID, reqMapID, f.MsgID, false)
+		}
 		roomName := ""
 		if len(f.Payload) >= 12 {
 			r := protocol.NewReader(f.Payload[10:])
@@ -282,7 +416,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCRoomJoin:
-		if len(f.Payload) != 18 {
+		if len(f.Payload) < 18 || !allZeroBytes(f.Payload[18:]) {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu vào phòng không hợp lệ."))
 		}
 		codeNum := binary.LittleEndian.Uint32(f.Payload[:4])
@@ -299,6 +433,11 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 				if _, err := s.roomHub.Join(profileID, gen, candidate.Code, nil); err == nil {
 					joined = true
 					break
+				} else {
+					var re *rooms.RoomError
+					if errors.As(err, &re) && re.Code != "room_full" && re.Code != "room_missing" && re.Code != "room_started" {
+						return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
+					}
 				}
 			}
 			if !joined {
@@ -312,20 +451,48 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		return nil
 
 	case protocol.MsgCRoomOp:
-		if len(f.Payload) != 5 {
+		if len(f.Payload) < 1 {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Thao tác phòng không hợp lệ."))
 		}
 		op := f.Payload[0]
-		target := int64(binary.LittleEndian.Uint32(f.Payload[1:5]))
-		if target != 0 && target != profileID {
+		target := profileID
+		if len(f.Payload) >= 5 {
+			target = int64(binary.LittleEndian.Uint32(f.Payload[1:5]))
+		}
+		if op != 20 && target != 0 && uint32(target) != 0xFFFFFFFF && target != profileID {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Thao tác không thuộc nhân vật hiện tại."))
 		}
 		switch op {
 		case 1: // Leave room
-			s.roomHub.Detach(profileID, gen, "left")
-			_ = cs.Send(protocol.EncodeRoomOp(1, uint32(profileID), uint32(profileID)))
-			_ = cs.Send(protocol.EncodeReturnLobby())
-			s.flushRoomEvents(0)
+			rd, inRoom := s.roomHub.RoomFor(profileID)
+			if !inRoom {
+				_ = cs.Send(protocol.EncodeRoomOp(1, uint32(profileID), uint32(profileID)))
+				return nil
+			}
+			activeBattle := false
+			if s.battleMgr != nil {
+				_, activeBattle = s.battleMgr.ActiveMatchForProfile(profileID)
+			}
+			wasBattle := rd.View.Phase == rooms.PhaseBattle || rd.View.Phase == rooms.PhaseLoading || activeBattle
+			sceneID := rd.SceneID
+			if sceneID == 0 {
+				sceneID = rd.View.RoomID
+			}
+			if wasBattle {
+				if s.battleMgr != nil {
+					_, _ = s.battleMgr.LeaveMatch(profileID, true)
+				}
+				s.roomHub.Detach(profileID, gen, "left")
+				_ = cs.Send(protocol.EncodeLeaveBattle(sceneID, uint32(profileID)))
+				_ = cs.Send(protocol.EncodeReturnLobby())
+				s.flushRoomEventsWithOpts(0, profileID)
+			} else {
+				// S1707 ensures Flash clears BattleModel.getInstance().isInBattle = false,
+				// so selfExitRoomHandle() will not early return and will cleanly close the room window.
+				_ = cs.Send(protocol.EncodeLeaveBattle(sceneID, uint32(profileID)))
+				s.roomHub.Detach(profileID, gen, "left")
+				s.flushRoomEvents(0)
+			}
 		case 2, 3: // Ready / Unready
 			ready := op == 2
 			req := rooms.RoomsV1Request{
@@ -370,6 +537,39 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), reply.Error.Message))
 			}
 			s.flushRoomEvents(0)
+		case 20: // Kick player or bot
+			if len(f.Payload) < 5 {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Thao tác phòng không hợp lệ."))
+			}
+			rd, ok := s.roomHub.RoomFor(profileID)
+			if !ok {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Bạn chưa ở trong phòng."))
+			}
+			rev := rd.View.Revision
+			var targetSlot *int
+			for _, seat := range rd.View.Seats {
+				if seat.AccountID == target {
+					s := seat.Slot
+					targetSlot = &s
+					break
+				}
+			}
+			req := rooms.RoomsV1Request{
+				V:                 rooms.RoomsV1Version,
+				RequestID:         fmt.Sprintf("c602-kick-%d-%d", profileID, s.clk.NowMillis()),
+				Action:            "kick",
+				Slot:              targetSlot,
+				ExpectedAccountID: &target,
+				Revision:          &rev,
+			}
+			reply, cErr := s.roomHub.Command(profileID, gen, req, nil, nil, nil)
+			if cErr != nil {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), cErr.Error()))
+			}
+			if !reply.OK && reply.Error != nil {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), reply.Error.Message))
+			}
+			s.flushRoomEvents(0)
 		case 24: // Begin prebattle selection
 			if _, bErr := s.roomHub.BeginSelection(profileID, gen); bErr != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), bErr.Error()))
@@ -382,6 +582,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 
 	case protocol.MsgCHallListLegacy:
 		if len(f.Payload) >= 1 && f.Payload[0] == 9 && allZeroBytes(f.Payload[1:]) {
+			s.refreshPeerProfile(ctx, profileID, gen)
 			if err := s.roomHub.EnqueueRank(profileID, gen); err != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
 			}
@@ -452,21 +653,106 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		s.flushRoomEvents(0)
 		return nil
 
-	case protocol.MsgCPrebattleCancel, protocol.MsgCBattleLeave, protocol.MsgCBattleForfeit, protocol.MsgCBattleExitAfterEnd:
-		var oldScene uint32
-		if rd, ok := s.roomHub.RoomFor(profileID); ok {
-			oldScene = rd.SceneID
+	case protocol.MsgCRoomMap:
+		rd, ok := s.roomHub.RoomFor(profileID)
+		if !ok {
+			return nil
 		}
-		if s.battleMgr != nil && f.MsgID != protocol.MsgCPrebattleCancel {
-			forfeit := f.MsgID == protocol.MsgCBattleLeave || f.MsgID == protocol.MsgCBattleForfeit
-			_, _ = s.battleMgr.LeaveMatch(profileID, forfeit)
+		return cs.Send(protocol.EncodeRoomMap(uint32(rd.View.MapID)))
+
+	case protocol.MsgCPrebattleCancel:
+		rd, ok := s.roomHub.RoomFor(profileID)
+		if !ok || rd.View.Phase != rooms.PhaseSelecting {
+			return nil
 		}
 		s.roomHub.Detach(profileID, gen, "left")
-		if oldScene != 0 {
-			_ = cs.Send(protocol.EncodeLeaveBattle(oldScene, uint32(profileID)))
-		}
-		_ = cs.Send(protocol.EncodeReturnLobby())
 		s.flushRoomEvents(0)
+		return nil
+
+	case protocol.MsgCBattleLeave, protocol.MsgCBattleForfeit, protocol.MsgCBattleExitAfterEnd:
+		activeBattle := false
+		if s.battleMgr != nil {
+			_, activeBattle = s.battleMgr.ActiveMatchForProfile(profileID)
+		}
+		rd, ok := s.roomHub.RoomFor(profileID)
+		if !ok {
+			if activeBattle && s.battleMgr != nil {
+				if soloScene, hasSolo := s.battleMgr.SoloSceneForProfile(profileID); hasSolo {
+					if f.MsgID == protocol.MsgCBattleExitAfterEnd && !s.battleMgr.IsMatchFinishedForProfile(profileID) {
+						return nil
+					}
+					if f.MsgID != protocol.MsgCBattleExitAfterEnd {
+						if len(f.Payload) < 4 || binary.LittleEndian.Uint32(f.Payload[:4]) != soloScene {
+							return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Mã trận cần rời không khớp."))
+						}
+					}
+					_, _ = s.battleMgr.LeaveMatch(profileID, f.MsgID == protocol.MsgCBattleForfeit)
+					_ = cs.Send(protocol.EncodeLeaveBattle(soloScene, uint32(profileID)))
+					return cs.Send(protocol.EncodeReturnLobby())
+				}
+			}
+			if !activeBattle && (f.MsgID == protocol.MsgCBattleExitAfterEnd || len(f.Payload) >= 4) {
+				return cs.Send(protocol.EncodeReturnLobby())
+			}
+			return nil
+		}
+
+		sceneID := rd.SceneID
+		if sceneID == 0 {
+			sceneID = rd.View.RoomID
+		}
+
+		if f.MsgID == protocol.MsgCBattleExitAfterEnd {
+			// C613 post-battle exit
+			if activeBattle && !s.battleMgr.IsMatchFinishedForProfile(profileID) {
+				return nil
+			}
+			exitType := uint8(2) // BE_T_BACK default
+			if len(f.Payload) >= 1 && f.Payload[0] != 0 {
+				exitType = f.Payload[0]
+			}
+			if exitType == 3 {
+				// BE_T_EXIT_HALL: player explicitly clicked "Về sảnh" to leave the room
+				if s.battleMgr != nil && activeBattle {
+					_, _ = s.battleMgr.LeaveMatch(profileID, false)
+				}
+				s.roomHub.Detach(profileID, gen, "left")
+				_ = cs.Send(protocol.EncodeLeaveBattle(sceneID, uint32(profileID)))
+				_ = cs.Send(protocol.EncodeReturnLobby())
+				s.flushRoomEventsWithOpts(0, profileID)
+				return nil
+			}
+			// BE_T_BACK (2) or rematch: player clicked "Quay lại" to return to waiting room
+			if s.battleMgr != nil && activeBattle {
+				_, _ = s.battleMgr.LeaveMatch(profileID, false)
+			}
+			_ = cs.Send(protocol.EncodeLeaveBattle(sceneID, uint32(profileID)))
+			if rd.View.Phase == rooms.PhaseWaiting {
+				s.sendEnterRoomOK(cs, rd)
+			}
+			s.flushRoomEvents(0)
+			return nil
+		}
+
+		// MsgCBattleLeave (509) or MsgCBattleForfeit (512)
+		inBattlePhase := rd.View.Phase == rooms.PhaseBattle || rd.View.Phase == rooms.PhaseLoading || activeBattle
+		if inBattlePhase {
+			if len(f.Payload) < 4 || binary.LittleEndian.Uint32(f.Payload[:4]) != rd.SceneID {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Mã trận cần rời không khớp."))
+			}
+			if s.battleMgr != nil {
+				_, _ = s.battleMgr.LeaveMatch(profileID, activeBattle)
+			}
+			s.roomHub.Detach(profileID, gen, "left")
+			_ = cs.Send(protocol.EncodeLeaveBattle(sceneID, uint32(profileID)))
+			_ = cs.Send(protocol.EncodeReturnLobby())
+			s.flushRoomEventsWithOpts(0, profileID)
+			return nil
+		}
+		if rd.View.Phase == rooms.PhaseSelecting {
+			s.roomHub.Detach(profileID, gen, "left")
+			s.flushRoomEvents(0)
+		}
 		return nil
 
 	case protocol.MsgCRoomLoadProgress:
@@ -478,6 +764,11 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		progress := binary.LittleEndian.Uint32(f.Payload[12:16])
 		if acctID != profileID {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Tiến trình tải không thuộc trận hiện tại."))
+		}
+		if _, inRoom := s.roomHub.RoomFor(profileID); !inRoom && s.battleMgr != nil {
+			if soloScene, ok := s.battleMgr.SoloSceneForProfile(profileID); ok && soloScene == sceneID {
+				return cs.Send(protocol.EncodeLoadedRate(uint32(profileID), 15, progress))
+			}
 		}
 		rd, pErr := s.roomHub.ReportLoadProgress(profileID, sceneID, progress)
 		if pErr != nil {
@@ -497,6 +788,14 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu vào trận không hợp lệ."))
 		}
 		sceneID := binary.LittleEndian.Uint32(f.Payload[:4])
+		if _, inRoom := s.roomHub.RoomFor(profileID); !inRoom && s.battleMgr != nil {
+			if snapFrames, ok := s.battleMgr.SoloInitialSnapshotFor(profileID, sceneID); ok {
+				frames := make([][]byte, 0, 1+len(snapFrames))
+				frames = append(frames, protocol.EncodeLoadedRate(uint32(profileID), 15, 100))
+				frames = append(frames, snapFrames...)
+				return s.sendFrames(cs, frames)
+			}
+		}
 		_, opened, rErr := s.roomHub.MarkSceneReady(profileID, sceneID)
 		if rErr != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), rErr.Error()))
@@ -544,6 +843,19 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 			if ownerPID == 0 && len(res.HumanIDs) > 0 {
 				ownerPID = res.HumanIDs[0]
 			}
+			var gBuild *arena.GuildBuild
+			if b.CommandSkill > 0 || len(b.GuildBuffs) > 0 {
+				slots := make(map[string]arena.GuildSkillItem)
+				if b.CommandSkill > 0 {
+					grp := int(b.CommandSkill >> 4)
+					lvl := int(b.CommandSkill & 0x0F)
+					slots["1"] = arena.GuildSkillItem{Group: grp, Level: lvl}
+				}
+				for idx, buffID := range b.GuildBuffs {
+					slots[strconv.Itoa(idx+2)] = arena.GuildSkillItem{Skill: int(buffID)}
+				}
+				gBuild = &arena.GuildBuild{Slots: slots}
+			}
 			botSpecs = append(botSpecs, battle.SharedBotSpec{
 				OwnerProfileID: ownerPID,
 				AcctID:         uint32(b.AccountID),
@@ -553,6 +865,8 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 				TankID:         b.TankID,
 				TankLevel:      b.TankLevel,
 				TankStrength:   b.TankStrength,
+				TankExt:        b.TankExternal,
+				Guild:          gBuild,
 			})
 		}
 		botAICamps := map[int]string{}
@@ -562,13 +876,17 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 		if pol, ok := res.Room.View.BotAICamps["2"]; ok {
 			botAICamps[2] = pol
 		}
+		modeKey := res.Room.Config.ModeKey
+		if modeKey == "" {
+			modeKey = "pk_robo"
+		}
 		sh, err := s.battleMgr.StartSharedMatch(context.Background(), battle.SharedBattleRequest{
 			MatchUUID:   res.MatchUUID,
 			RoomID:      res.RoomID,
 			SceneID:     res.SceneID,
 			MapID:       res.Room.View.MapID,
 			RoomType:    uint8(res.Room.View.RoomType),
-			Mode:        "pk_robo",
+			Mode:        modeKey,
 			Ranked:      res.Ranked,
 			Humans:      humans,
 			Bots:        botSpecs,
@@ -579,7 +897,19 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 			s.logger.Error("start shared match on barrier open failed", slog.Any("room_id", roomID), slog.Any("err", err))
 		} else {
 			sharedHandle = sh
+			for _, m := range res.Room.Members {
+				if !m.Connected {
+					s.battleMgr.DisconnectPlayer(m.ProfileID)
+				}
+			}
 		}
+	}
+
+	s.connMu.Lock()
+	hook := s.onBarrierOpenHook
+	s.connMu.Unlock()
+	if hook != nil {
+		hook(roomID, res)
 	}
 
 	scenePkt := arena.EncodeSceneUpdate(arena.SceneUpdate{})
@@ -594,13 +924,6 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 		}
 		batch = append(batch, sceneFrame...)
 		s.sendRawToPeer(pid, batch)
-	}
-
-	s.connMu.Lock()
-	hook := s.onBarrierOpenHook
-	s.connMu.Unlock()
-	if hook != nil {
-		hook(roomID, res)
 	}
 }
 
@@ -619,10 +942,30 @@ func (s *Service) handleSharedMatchFinish(roomID uint32, res arena.MatchResult, 
 	if s.roomHub == nil {
 		return
 	}
+	var memberIDs []int64
+	sceneID := uint32(0)
+	if rd, ok := s.roomHub.RoomData(roomID); ok {
+		sceneID = rd.SceneID
+		for _, m := range rd.Members {
+			if m.Connected {
+				memberIDs = append(memberIDs, m.ProfileID)
+			}
+		}
+	}
+	if sceneID == 0 {
+		sceneID = roomID
+	}
 	if res.Abandoned {
 		s.roomHub.CloseRoom(roomID, "abandoned")
 	} else {
 		_, _ = s.roomHub.EndBattle(roomID)
+	}
+	for _, pid := range memberIDs {
+		if _, gen := s.peerSessionAndGen(pid); gen != "" {
+			s.refreshPeerProfile(context.Background(), pid, gen)
+		}
+		// S1707 clears battle state (BattleModel.getInstance().isInBattle = false) on Flash client
+		s.sendRawToPeer(pid, protocol.EncodeLeaveBattle(sceneID, uint32(pid)))
 	}
 	s.flushRoomEvents(0)
 }
@@ -690,6 +1033,10 @@ func (s *Service) buildCustomRoomConfig(ctx context.Context, ownerProfileID int6
 }
 
 func (s *Service) flushRoomEvents(skipDirectJSONFor int64) {
+	s.flushRoomEventsWithOpts(skipDirectJSONFor, 0)
+}
+
+func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftFor int64) {
 	peers := s.allPeerSessions()
 	for _, p := range peers {
 		events, err := s.roomHub.DrainEvents(p.profileID, p.gen, rooms.MaxPeerEvents)
@@ -700,16 +1047,57 @@ func (s *Service) flushRoomEvents(skipDirectJSONFor int64) {
 		sentEnterRoom := false
 		sentSelectionPair := false
 		sentStartGame := false
+		sentReturnLobby := false
 
 		for _, ev := range events {
 			switch ev.Kind {
-			case "presence_changed", "invitation_changed", "queue_changed":
+			case "presence_changed", "invitation_changed", "queue_changed", "peer_disconnected", "battle_ended", "selection_changed":
 				sendV1Snapshot = true
+			case "resync_required":
+				sendV1Snapshot = true
+				if rd, ok := s.roomHub.RoomFor(p.profileID); ok {
+					switch rd.View.Phase {
+					case rooms.PhaseWaiting:
+						if !sentEnterRoom {
+							s.sendEnterRoomOK(p.cs, rd)
+							sentEnterRoom = true
+						}
+					case rooms.PhaseSelecting:
+						if !sentSelectionPair {
+							s.sendPrebattlePair(p.cs, rd)
+							sentSelectionPair = true
+						}
+					case rooms.PhaseLoading, rooms.PhaseBattle:
+						if !sentStartGame {
+							s.sendStartGame(p.cs, rd)
+							sentStartGame = true
+						}
+					}
+				}
 			case "room_changed":
 				sendV1Snapshot = true
 				if rd, ok := s.roomHub.RoomFor(p.profileID); ok && rd.View.Phase == rooms.PhaseWaiting && !sentEnterRoom {
 					s.sendEnterRoomOK(p.cs, rd)
 					sentEnterRoom = true
+				}
+			case "peer_reconnected":
+				sendV1Snapshot = true
+				if ev.AccountID == p.profileID {
+					if rd, ok := s.roomHub.RoomFor(p.profileID); ok {
+						if rd.View.Phase == rooms.PhaseSelecting && !sentSelectionPair {
+							s.sendPrebattlePair(p.cs, rd)
+							sentSelectionPair = true
+						} else if rd.View.Phase == rooms.PhaseLoading && !sentStartGame {
+							s.sendStartGame(p.cs, rd)
+							sentStartGame = true
+						}
+					}
+				}
+			case "selection_cancelled":
+				sendV1Snapshot = true
+				if !sentReturnLobby {
+					_ = p.cs.Send(protocol.EncodeReturnLobby())
+					sentReturnLobby = true
 				}
 			case "selection_started":
 				sendV1Snapshot = true
@@ -725,7 +1113,19 @@ func (s *Service) flushRoomEvents(skipDirectJSONFor int64) {
 				}
 			case "room_left":
 				sendV1Snapshot = true
-				_ = p.cs.Send(protocol.EncodeReturnLobby())
+				if p.profileID == skipRoomLeftFor {
+					continue
+				}
+				op := uint8(1)
+				if ev.Reason == "kicked" {
+					op = 20
+				}
+				actor := ev.AccountID
+				if actor == 0 {
+					actor = p.profileID
+				}
+				_ = p.cs.Send(protocol.EncodeLeaveBattle(ev.RoomID, uint32(p.profileID)))
+				_ = p.cs.Send(protocol.EncodeRoomOp(op, uint32(actor), uint32(p.profileID)))
 			}
 		}
 
@@ -780,7 +1180,10 @@ func (s *Service) sendPrebattlePair(cs *session.ClientSession, rd rooms.RoomData
 	for _, b := range rd.Bots {
 		lockedU32 = append(lockedU32, uint32(b.AccountID))
 	}
-	remSec := uint32((rd.SelectionRemainingMS + 999) / 1000)
+	var remSec uint32
+	if rd.SelectionRemainingMS > 0 {
+		remSec = uint32((rd.SelectionRemainingMS + 999) / 1000)
+	}
 	frame := protocol.EncodePrebattlePair(rd.View.RoomID, uint32(rd.View.MapID), uint8(rd.View.RoomType), cbs, lockedU32, remSec)
 	_ = cs.Send(frame)
 }
@@ -873,13 +1276,9 @@ func (s *Service) buildBriefSlices(rd rooms.RoomData) (charBriefs, roomCharBrief
 		})
 	}
 	// Sort strictly by deterministic 1-based ObjectID (zero map-iteration jitter).
-	for i := 0; i < len(rows); i++ {
-		for j := i + 1; j < len(rows); j++ {
-			if rows[j].objID < rows[i].objID {
-				rows[i], rows[j] = rows[j], rows[i]
-			}
-		}
-	}
+	slices.SortStableFunc(rows, func(a, b row) int {
+		return cmp.Compare(a.objID, b.objID)
+	})
 	charBriefs = make([][]byte, len(rows))
 	roomCharBriefs = make([][]byte, len(rows))
 	for i, r := range rows {
@@ -933,6 +1332,84 @@ func toProtocolGarage(rows []sqlcdb.GarageTank) []protocol.GarageTank {
 		})
 	}
 	return out
+}
+
+func (s *Service) isSelectionLockedOrExpired(profileID int64) bool {
+	if s.roomHub == nil {
+		return false
+	}
+	rd, ok := s.roomHub.RoomFor(profileID)
+	if !ok {
+		return false
+	}
+	if rd.View.Phase == rooms.PhaseLoading || rd.View.Phase == rooms.PhaseBattle {
+		return true
+	}
+	if rd.View.Phase != rooms.PhaseSelecting {
+		return false
+	}
+	if rd.SelectionRemainingMS <= 0 {
+		return true
+	}
+	for _, id := range rd.LockedIDs {
+		if id == profileID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) refreshPeerProfile(ctx context.Context, profileID int64, gen string) {
+	if s.roomHub == nil || s.pool == nil || gen == "" {
+		return
+	}
+	snap, err := s.loadSnapshot(ctx, profileID)
+	if err != nil {
+		return
+	}
+	prof := s.buildPeerProfile(ctx, profileID, snap)
+	_ = s.roomHub.UpdatePeer(profileID, gen, prof)
+}
+
+func hasConnectedMember(rd rooms.RoomData) bool {
+	for _, m := range rd.Members {
+		if m.Connected {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) notifyRoomProfileChanged(ctx context.Context, cs *session.ClientSession, profileID int64, sendRoomCharChange bool) {
+	if s.roomHub == nil {
+		return
+	}
+	_, gen := s.peerSessionAndGen(profileID)
+	if gen == "" {
+		return
+	}
+	snap, err := s.loadSnapshot(ctx, profileID)
+	if err != nil {
+		return
+	}
+	prof := s.buildPeerProfile(ctx, profileID, snap)
+	_ = s.roomHub.UpdatePeer(profileID, gen, prof)
+	if rd, ok := s.roomHub.RoomFor(profileID); ok {
+		if rd.View.Phase == rooms.PhaseSelecting && !s.isSelectionLockedOrExpired(profileID) {
+			if rd2, chosen, updated, rErr := s.roomHub.RefreshSelectingTank(profileID, gen, toProtocolGarage(snap.Tanks), s.lookupTankExternal); rErr == nil && updated {
+				s.broadcastSelectionMember(rd2, profileID, chosen, false)
+			}
+		} else if sendRoomCharChange && cs != nil {
+			for _, m := range rd.Members {
+				if m.ProfileID == profileID {
+					pb, ob := serializeMemberBriefs(m)
+					_ = cs.Send(protocol.EncodeRoomCharChange(pb, ob))
+					break
+				}
+			}
+		}
+	}
+	s.flushRoomEvents(0)
 }
 
 func allZeroBytes(b []byte) bool {

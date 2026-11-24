@@ -32,16 +32,21 @@ func newThorBehavior(_ *gamedata.Catalog) *ThorBehavior {
 	return &ThorBehavior{eCount: 2}
 }
 
-func (t *ThorBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	cnt := int8(-1)
-	var nextCharge int64
-	if slot == 1 {
-		cnt = int8(t.eCount)
-		if t.eNextCharge.Active {
-			nextCharge = t.eNextCharge.AtMS
-		}
+func (t *ThorBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *ThorBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *ThorBehavior) syncECharge(self *arena.TankActor) {
+	if cs, ok := self.Cooldowns.Get(1); ok && cs != nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2, Available: t.eCount}
+		cs.NextCharge = t.eNextCharge
 	}
-	emitCooldownSlot(a, self, thorSlots[slot], slot, cnt, self.CooldownEnd(slot), nextCharge, false)
+}
+
+func (t *ThorBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if pkt := t.CooldownPacket(a, self, slot, 0); pkt != nil {
+		a.EmitPacket(*pkt)
+	}
 }
 
 func (t *ThorBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
@@ -63,12 +68,13 @@ func (t *ThorBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slo
 
 func (t *ThorBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.eNextCharge)
+	t.syncECharge(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 313101, SourceID: self.ID}, nowMS)
 }
 
 func (t *ThorBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if t.eNextCharge.Due(nowMS) {
-		cd := skillCooldown(a, 6000)
+		cd := self.SkillCooldown(a, 6000, -1)
 		for t.eCount < 2 && t.eNextCharge.Due(nowMS) {
 			t.eCount++
 			t.eNextCharge.Set(t.eNextCharge.AtMS + cd)
@@ -76,6 +82,7 @@ func (t *ThorBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 		if t.eCount >= 2 {
 			t.eNextCharge.Clear()
 		}
+		t.syncECharge(self)
 		t.emitCD(a, self, 1)
 	}
 }
@@ -89,7 +96,7 @@ func (t *ThorBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string
 		return
 	}
 	t.ready = nil
-	self.SetCooldown(2, 313301, nowMS+skillCooldown(a, 10000))
+	self.SetCooldown(2, 313301, nowMS+self.SkillCooldown(a, 10000, 2))
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 313301))
 	t.emitCD(a, self, 2)
 }
@@ -133,7 +140,10 @@ func (t *ThorBehavior) spawnField(a *arena.Arena, self *arena.TankActor, pos geo
 			if !ok {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, pos, 192, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 192 {
+					continue
+				}
 				t.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.85"), true, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 313312)
 			}
@@ -190,7 +200,7 @@ func (t *ThorBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			}
 		}
 	}
-	if bestTgt != nil && a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || (bestTgt != nil && self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS)) {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
@@ -204,8 +214,10 @@ func (t *ThorBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		if !chain {
-			for _, ac := range areaEnemyTargets(a, self, pos, 192, nowMS) {
-				t.hitTarget(a, self, ac, proj.Raw, false, nowMS)
+			for _, ac := range a.ActorsInOrder() {
+				if ac.Alive && ac.Camp != self.Camp && geometry.Dist(pos, ac.PositionAt(nowMS)) <= 192 {
+					t.hitTarget(a, self, ac, proj.Raw, false, nowMS)
+				}
 			}
 			if self.Alive && self.Generation == proj.SourceGeneration {
 				t.spawnField(a, self, pos, proj.Power, nowMS)
@@ -260,7 +272,10 @@ func (t *ThorBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
 	slot := req.Slot
 	skillID, ok := thorSlots[slot]
-	if !ok || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) || self.CooldownEnd(slot) > nowMS {
+	if !ok {
+		return false
+	}
+	if self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) || self.CooldownEnd(slot) > nowMS {
 		return false
 	}
 	start := ptFromInt(req.Start)
@@ -273,8 +288,8 @@ func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		if t.eCount == 0 {
 			return false
 		}
-		target = findTargetActor(a, self, req.TargetID, 600, nowMS)
-		if target == nil {
+		target = findTargetActor(a, self, req.TargetID, 0, nowMS)
+		if target == nil || geometry.Dist(start, target.PositionAt(nowMS)) > 600 {
 			return false
 		}
 	}
@@ -283,7 +298,7 @@ func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 3000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -296,8 +311,9 @@ func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	case 1:
 		t.eCount--
 		if !t.eNextCharge.Active {
-			t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncECharge(self)
 		self.Shoot(a, target.PositionAt(nowMS), arena.ShootOptions{
 			SkillTemplate: 313201,
 			School:        combatmath.SchoolEnergy,
@@ -337,13 +353,15 @@ func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			if !ok || !cur.Alive || cur.Generation != gen {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, dest, 120, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(dest, tgt.PositionAt(dueMS)) > 120 {
+					continue
+				}
 				t.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.29"), false, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 313412)
 			}
 		})
 	}
-	t.emitCD(a, self, slot)
 	return true
 }
 

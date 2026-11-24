@@ -3,6 +3,7 @@ package tanks
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -61,6 +62,40 @@ func NewNarutoBehavior() arena.TankBehavior {
 	}
 }
 
+func (t *NarutoBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (t *NarutoBehavior) IsReady() bool {
+	return t.ready != nil
+}
+
+func (t *NarutoBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	sk, ok := narutoSlots[slot]
+	if !ok {
+		return nil
+	}
+	if slot == 0 && t.shots > 0 && self.HasBuff(318201, nowMS) {
+		sk = 318211
+	}
+	pkt := arena.EncodeCooldown(uint32(sk), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
+	return &pkt
+}
+
+func (t *NarutoBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range narutoSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (t *NarutoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
 	sk := narutoSlots[slot]
 	if slot == 0 && t.shots > 0 && self.HasBuff(318201, nowMS) {
@@ -95,6 +130,7 @@ func (t *NarutoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	t.hitting = nil
 	t.assists = make(map[arena.ActorGenKey]int64)
 	t.eHits = make(map[string]*narutoHitMark)
+	t.syncCooldownSlots(self)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
 	t.emitCD(a, self, 0, true, nowMS)
 	applyBuffIDs(a, self, self, nowMS, 318101, 318102, 318103)
@@ -168,8 +204,9 @@ func (t *NarutoBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action s
 func (t *NarutoBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if t.ready != nil {
 		t.ready = nil
-		startSlotCooldown(a, self, 318301, 2, 5000, nowMS)
+		self.SetCooldown(2, 318301, nowMS+self.SkillCooldown(a, 5000, 2))
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 318301))
+		t.emitCD(a, self, 2, false, nowMS)
 	}
 	if t.dash != nil {
 		t.dash = nil
@@ -259,6 +296,19 @@ func (t *NarutoBehavior) basicHit(a *arena.Arena, self, target *arena.TankActor,
 	}
 }
 
+// OnTargetCleanse clears Naruto's eHits marks against target matching Python tank_actions.cleanse.
+func (t *NarutoBehavior) OnTargetCleanse(_ *arena.Arena, self *arena.TankActor, target *arena.TankActor, _ int64) {
+	if target == nil {
+		return
+	}
+	suffix := fmt.Sprintf(":%d:%d", target.ID, target.Generation)
+	for k := range t.eHits {
+		if strings.HasSuffix(k, suffix) {
+			delete(t.eHits, k)
+		}
+	}
+}
+
 func (t *NarutoBehavior) vortex(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, pos geometry.Point, nowMS int64) {
 	for _, tgt := range areaEnemyTargets(a, self, pos, 144, nowMS) {
 		t.deal(a, self, tgt, decMulStr(a.DecCtx, proj.Power, "3.5"), proj.SourceGeneration, false, false, nil, combatmath.SchoolPhysical, nowMS)
@@ -300,9 +350,14 @@ func (t *NarutoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	default:
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
@@ -316,7 +371,7 @@ func (t *NarutoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 			}
 		}
 	}
-	if best != nil && a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+	if best != nil && self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
@@ -362,7 +417,7 @@ func (t *NarutoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	power := self.CombatStat(a, "iAttack", nowMS)
 	t.resource(a, self, -cost, nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 5000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	ownerID := self.ID
 	switch slot {
 	case 0:
@@ -400,7 +455,11 @@ func (t *NarutoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		applyBuffIDs(a, self, self, nowMS, 318201, 318202)
 		t.emitCD(a, self, 0, true, nowMS)
 	case 2:
+		wasMoving := self.Motion != nil
 		body := self.PrepareDisplacement(a, nowMS, false, false)
+		if !wasMoving || self.Motion != nil {
+			body = req.Start
+		}
 		self.Position = body
 		self.Motion = nil
 		ready := &narutoReady{start: start, dest: dest, power: power, generation: self.Generation}
@@ -425,7 +484,12 @@ func (t *NarutoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 10:
 		d := geometry.Dist(start, dest)
 		dir := geometry.Point{X: (dest.X - start.X) / d, Y: (dest.Y - start.Y) / d}
-		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		wasMoving := self.Motion != nil
+		bodyInt := self.PrepareDisplacement(a, nowMS, false, false)
+		body := start
+		if wasMoving && self.Motion == nil {
+			body = ptFromInt(bodyInt)
+		}
 		dur := self.SetMotion(a, body, aimedPoint(start, dest, 480, false), 960, 0, 3, nowMS)
 		finalDest := dest
 		if self.Motion != nil {
@@ -441,7 +505,9 @@ func (t *NarutoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		emitSkillScene(a, self, 318401, start, finalDest, 0)
 		emitMoveScene(a, self, intPoint(finalDest), 960, 3)
 	}
-	t.emitCD(a, self, slot, false, nowMS)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }
@@ -456,7 +522,10 @@ func (t *NarutoBehavior) stepDash(a *arena.Arena, ownerID int, dash *narutoDash,
 		end := cur.PositionAt(dueMS)
 		var best *arena.TankActor
 		bestF := math.Inf(1)
-		for _, tgt := range areaEnemyTargets(ar, cur, start, -1, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp {
+				continue
+			}
 			if f, okC := arena.ActorContact(start, end, tgt, dash.previous.AtMS, dueMS, geometry.TankContactRadius); okC {
 				if best == nil || f < bestF || (f == bestF && tgt.ID < best.ID) {
 					bestF = f

@@ -44,6 +44,51 @@ func newDiaoChanBehavior(_ *gamedata.Catalog) *DiaoChanBehavior {
 	return &DiaoChanBehavior{spaceCount: 3}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (d *DiaoChanBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether DiaoChan is in 100ms cast ready or E dash.
+func (d *DiaoChanBehavior) IsReady() bool { return d.ready != nil || d.dash != nil }
+
+func (d *DiaoChanBehavior) syncSpaceSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(2)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 2, SkillID: diaoChanSlots[2]}
+		self.Cooldowns.Set(2, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = diaoChanSlots[2]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3}
+	}
+	cs.Charges.Maximum = 3
+	cs.Charges.Available = d.spaceCount
+	if d.spaceNextCharge.Active {
+		cs.NextCharge.Set(d.spaceNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (d *DiaoChanBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range diaoChanSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	d.syncSpaceSlot(self)
+}
+
 func (d *DiaoChanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	cnt := int8(-1)
 	var nextCharge int64
@@ -75,6 +120,7 @@ func (d *DiaoChanBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor,
 
 func (d *DiaoChanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&d.spaceNextCharge)
+	d.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 348101, 348102)
 }
 
@@ -112,10 +158,11 @@ func (d *DiaoChanBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 	for d.spaceNextCharge.Active && d.spaceNextCharge.AtMS <= nowMS {
 		d.spaceCount = min(3, d.spaceCount+1)
 		if d.spaceCount < 3 {
-			d.spaceNextCharge.Set(d.spaceNextCharge.AtMS + skillCooldown(a, 8000))
+			d.spaceNextCharge.Set(d.spaceNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		} else {
 			d.spaceNextCharge.Clear()
 		}
+		d.syncSpaceSlot(self)
 		d.emitCD(a, self, 2)
 	}
 }
@@ -141,7 +188,10 @@ func (d *DiaoChanBehavior) applyMark(a *arena.Arena, self, target *arena.TankAct
 	if self.Alive && gen == self.Generation {
 		steal = pycompat.MustDecimal("0.25")
 	}
-	for _, v := range areaEnemyTargets(a, self, pos, 192, nowMS) {
+	for _, v := range a.ActorsInOrder() {
+		if !v.Alive || v.Camp == self.Camp || geometry.Dist(pos, v.PositionAt(nowMS)) > 192 {
+			continue
+		}
 		_, _ = self.Damage(a, v, power, arena.DamageOptions{
 			School:    combatmath.SchoolTrue,
 			Lifesteal: steal,
@@ -293,7 +343,7 @@ func (d *DiaoChanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 		}
 	}
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -385,7 +435,7 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 3000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 348100,
@@ -395,7 +445,9 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			Start:         &start,
 			Power:         power,
 		}, nowMS)
-		d.emitCD(a, self, 0)
+		if a.ActiveCaster != self {
+			d.emitCD(a, self, 0)
+		}
 		return true
 	}
 	if slot == 1 {
@@ -474,11 +526,14 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if slot == 2 {
 		d.spaceCount--
 		if !d.spaceNextCharge.Active {
-			d.spaceNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			d.spaceNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		d.syncSpaceSlot(self)
 		applyBuffIDs(a, self, self, nowMS, 348321)
 	}
-	d.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		d.emitCD(a, self, slot)
+	}
 	emitSkillReadyScene(a, self, skillID, start, dest, 0)
 	self.SyncSpeed(a, nowMS)
 	return true
@@ -504,7 +559,7 @@ func (d *DiaoChanBehavior) queueFlowers(a *arena.Arena, ownerID int, cast *diaoC
 			}
 			dist := geometry.Dist(start, ac.PositionAt(dueMS))
 			if dist <= maxD && ar.TeamVisible(cur, ac, dueMS) {
-				npc := ac.IsNPC
+				npc := ac.NPCTemplateID != 0 || ac.IsNPC || ac.IsSummon || ac.IsMapObject
 				if best == nil || (bestNPC && !npc) || (npc == bestNPC && (dist < bestDist || (dist == bestDist && ac.ID < best.ID))) {
 					best = ac
 					bestNPC = npc

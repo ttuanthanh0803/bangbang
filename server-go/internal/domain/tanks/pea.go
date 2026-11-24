@@ -36,16 +36,17 @@ type peaBomb struct {
 // PeaBehavior ports server/domain/actions/pea_actions.py (10000033).
 type PeaBehavior struct {
 	arena.BaseBehavior
-	eCount       int
-	eNextCharge  arena.Deadline
-	gatling      bool
-	photoEpoch   int
-	photosynth   bool
-	untargetable bool
-	traps        map[uint32]*peaTrap
-	trapOrder    []uint32
-	bombs        map[uint32]*peaBomb
-	bombOrder    []uint32
+	eCount            int
+	eNextCharge       arena.Deadline
+	gatling           bool
+	photoEpoch        int
+	photosynth        bool
+	untargetable      bool
+	lastMotionBeginMS arena.Deadline
+	traps             map[uint32]*peaTrap
+	trapOrder         []uint32
+	bombs             map[uint32]*peaBomb
+	bombOrder         []uint32
 }
 
 func newPeaBehavior(_ *gamedata.Catalog) *PeaBehavior {
@@ -56,7 +57,42 @@ func newPeaBehavior(_ *gamedata.Catalog) *PeaBehavior {
 	}
 }
 
+func (p *PeaBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (p *PeaBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for s, sk := range peaSlots {
+		cs, ok := self.Cooldowns.Get(s)
+		if !ok {
+			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
+			self.Cooldowns.Set(s, cs)
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sk
+		}
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		return
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Available = p.eCount
+	if p.eNextCharge.Active {
+		cs.NextCharge.Set(p.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
 func (p *PeaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if a.ActiveCaster == self {
+		return
+	}
 	skill := peaSlots[slot]
 	if p.gatling && (slot == 0 || slot == 2) {
 		if slot == 0 {
@@ -153,6 +189,10 @@ func (p *PeaBehavior) queuePhotoTick(a *arena.Arena, self *arena.TankActor, gen,
 		if !ok || !cur.Alive || cur.Generation != gen || p.photoEpoch != epoch {
 			return
 		}
+		if cur.Motion != nil && cur.Motion.End.AtMS > dueMS {
+			p.resetPhoto(ar, cur, dueMS)
+			return
+		}
 		_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, cur.MaxHP, "0.025"), cur, dueMS)
 		p.addMP(ar, cur, 5, dueMS)
 		p.queuePhotoTick(ar, cur, gen, epoch, dueMS+500)
@@ -166,6 +206,7 @@ func (p *PeaBehavior) endGatling(a *arena.Arena, self *arena.TankActor, nowMS in
 		p.emitCD(a, self, slot, true)
 		p.emitCD(a, self, slot, false)
 	}
+	a.EmitPacket(arena.EncodeAttrSync(self.AcctID, 4, int32(self.FireIntervalMS(a, nowMS))))
 }
 
 func (p *PeaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -175,8 +216,12 @@ func (p *PeaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64
 	}
 	self.MP = self.MaxMP
 	p.gatling = false
+	p.lastMotionBeginMS.Set(0)
+	a.RegisterDeadline(&p.lastMotionBeginMS)
+	p.syncECharge(self)
 	p.resetPhoto(a, self, nowMS)
 	p.queueMPRegen(a, self, self.Generation, nowMS+int64(rowInt(self.Stats, "iMpRecInterv", 1000)))
+	a.EmitPacket(arena.EncodeAttrSync(self.AcctID, 4, int32(self.FireIntervalMS(a, nowMS))))
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{
 		Owner: uint32(self.ID),
 		Value: int32(self.MP),
@@ -207,8 +252,15 @@ func (p *PeaBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowM
 }
 
 func (p *PeaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if self.Motion != nil && self.Motion.Begin.AtMS > p.lastMotionBeginMS.AtMS && self.Motion.Start != self.Motion.Dest {
+		p.lastMotionBeginMS.Set(self.Motion.Begin.AtMS)
+		p.resetPhoto(a, self, nowMS)
+	}
+	if p.gatling && self.MP == 0 {
+		p.endGatling(a, self, nowMS)
+	}
 	if p.eNextCharge.Due(nowMS) {
-		cd := skillCooldown(a, 8000)
+		cd := self.SkillCooldown(a, 8000, -1)
 		for p.eCount < 2 && p.eNextCharge.Due(nowMS) {
 			p.eCount++
 			p.eNextCharge.Set(p.eNextCharge.AtMS + cd)
@@ -216,6 +268,7 @@ func (p *PeaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64)
 		if p.eCount >= 2 {
 			p.eNextCharge.Clear()
 		}
+		p.syncECharge(self)
 		p.emitCD(a, self, 1, false)
 	}
 }
@@ -267,7 +320,8 @@ func (p *PeaBehavior) OnTargetDeath(_ *arena.Arena, _ *arena.TankActor, victim *
 func (p *PeaBehavior) DamageBonus(a *arena.Arena, self, target *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
 	if opts.Basic && target != nil {
 		if inst, ok := target.BuffByTemplate(307121, nowMS); ok && inst.SourceID == self.ID {
-			return decMulStr(a.DecCtx, apd.New(int64(inst.Stacks), 0), "0.05")
+			bonus := decMulStr(a.DecCtx, apd.New(int64(inst.Stacks), 0), "0.05")
+			return decAdd(a.DecCtx, pycompat.DecimalFromInt(1), bonus)
 		}
 	}
 	return nil
@@ -281,9 +335,16 @@ func (p *PeaBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor,
 	applyBuffIDs(a, self, target, nowMS, 307121, 307122)
 }
 
-func (p *PeaBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, _ []byte, nowMS int64) bool {
-	if msgID == protocol.MsgCBattleMove && self.Motion != nil && self.Motion.Begin.AtMS == nowMS && self.Motion.Start != self.Motion.Dest {
-		p.resetPhoto(a, self, nowMS)
+func (p *PeaBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
+	if msgID == protocol.MsgCBattleMove {
+		// actor.go invokes Behavior.HandleInput before processing MsgCBattleMove;
+		// clear photosynthesis synchronously when a valid non-stop move arrives.
+		if in, err := arena.DecodeMoveInput(payload); err == nil && in.SceneID == a.SceneID && in.Direction < 8 && !self.Blocked(a, "move", nowMS) && self.Speed(a, nowMS) > 0 {
+			startPt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
+			if a.Map.Inside(startPt) && a.Map.CanWalkTo(startPt) {
+				p.resetPhoto(a, self, nowMS)
+			}
+		}
 	}
 	return false
 }
@@ -296,7 +357,6 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 	}
 	if slot == 2 && p.gatling {
 		p.endGatling(a, self, nowMS)
-		p.emitCD(a, self, slot, false)
 		return true
 	}
 	if self.CooldownEnd(slot) > nowMS || (slot == 1 && p.eCount == 0) {
@@ -329,13 +389,13 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 	switch slot {
 	case 0:
 		gatling := p.gatling
-		self.SetCooldown(0, skillID, nowMS+skillCooldown(a, self.FireIntervalMS(a, nowMS)))
 		tmpl := 307100
 		spdMult := 1.5
 		if gatling {
 			tmpl = 307321
 			spdMult = 1.0
 		}
+		self.SetCooldown(0, tmpl, nowMS+self.FireIntervalMS(a, nowMS))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate:   tmpl,
 			School:          combatmath.SchoolEnergy,
@@ -349,11 +409,12 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 			p.addMP(a, self, -10, nowMS)
 		}
 	case 1:
-		self.SetCooldown(1, skillID, nowMS+skillCooldown(a, 1000))
+		self.SetCooldown(1, skillID, nowMS+self.SkillCooldown(a, 1000, 1))
 		p.eCount--
 		if !p.eNextCharge.Active {
-			p.eNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			p.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		p.syncECharge(self)
 		emitSkillScene(a, self, 307201, start, dest, 0)
 		ident := a.AddObjectWithType(4, 307201, self.Camp, self.ID, intPoint(dest))
 		tr := &peaTrap{id: ident, pos: dest, power: power}
@@ -367,7 +428,7 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 			}
 			ar.RemoveObject(tr.id, false)
 			delete(p.traps, ident)
-			armedID := ar.AddObjectWithType(4, 307211, self.Camp, ownerID, intPoint(tr.pos))
+			armedID := ar.AddFriendlyObjectWithType(4, 307211, self.Camp, ownerID, intPoint(tr.pos))
 			tr.id = armedID
 			tr.armed = true
 			tr.previous.Set(dueMS)
@@ -377,15 +438,16 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 			p.checkTrap(ar, armedID, dueMS)
 		})
 	case 2:
-		self.SetCooldown(2, skillID, nowMS+skillCooldown(a, 20000))
+		self.SetCooldown(2, skillID, nowMS+self.SkillCooldown(a, 20000, 2))
 		p.gatling = true
 		applyBuffIDs(a, self, self, nowMS, peaGatlingBuffs...)
 		for _, ch := range []int{0, 2} {
 			p.emitCD(a, self, ch, true)
 			p.emitCD(a, self, ch, false)
 		}
+		a.EmitPacket(arena.EncodeAttrSync(self.AcctID, 4, int32(self.FireIntervalMS(a, nowMS))))
 	case 10:
-		self.SetCooldown(10, skillID, nowMS+skillCooldown(a, 10000))
+		self.SetCooldown(10, skillID, nowMS+self.SkillCooldown(a, 10000, 10))
 		inst, ok := target.ApplyBuff(a, arena.BuffSpec{TemplateID: 307401, SourceID: self.ID}, nowMS)
 		if ok && inst != nil {
 			b := &peaBomb{targetID: target.ID, generation: target.Generation, power: power, buffID: inst.InstID}
@@ -425,6 +487,20 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 	return true
 }
 
+// ClearHiddenTraps destroys armed enemy traps within radius without triggering damage (Falcon radar).
+func (p *PeaBehavior) ClearHiddenTraps(a *arena.Arena, center geometry.Point, radius float64) {
+	for _, id := range p.trapOrder {
+		tr, ok := p.traps[id]
+		if !ok || !tr.armed {
+			continue
+		}
+		if geometry.Dist(center, tr.pos) <= radius {
+			delete(p.traps, id)
+			a.RemoveObject(tr.id, false)
+		}
+	}
+}
+
 func (p *PeaBehavior) checkTrap(a *arena.Arena, trapID uint32, nowMS int64) {
 	tr, ok := p.traps[trapID]
 	if !ok {
@@ -435,8 +511,6 @@ func (p *PeaBehavior) checkTrap(a *arena.Arena, trapID uint32, nowMS int64) {
 		a.RemoveObject(tr.id, false)
 		return
 	}
-	owner, _ := a.Actor(a.ActorsInOrder()[0].ID)
-	_ = owner
 	var caster *arena.TankActor
 	for _, ac := range a.ActorsInOrder() {
 		if ac.Behavior == p {

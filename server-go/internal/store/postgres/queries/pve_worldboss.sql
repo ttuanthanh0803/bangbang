@@ -3,6 +3,12 @@ SELECT profile_id, thew, thew_buy, thew_vip, tickets, updated_at
 FROM pve_stamina
 WHERE profile_id = $1;
 
+-- name: GetPvEStaminaForUpdate :one
+SELECT profile_id, thew, thew_buy, thew_vip, tickets, updated_at
+FROM pve_stamina
+WHERE profile_id = $1
+FOR UPDATE;
+
 -- name: EnsurePvEStamina :one
 INSERT INTO pve_stamina (profile_id, thew, thew_buy, thew_vip, tickets)
 VALUES ($1, $2, 0, 0, $3)
@@ -32,6 +38,12 @@ RETURNING profile_id, thew, thew_buy, thew_vip, tickets, updated_at;
 SELECT profile_id, clears, best_grade, second_pet_earned, second_pet_pending, pending_v3, maps_json, hard_maps_json, last_run, updated_at
 FROM pve_progress
 WHERE profile_id = $1;
+
+-- name: GetPvEProgressForUpdate :one
+SELECT profile_id, clears, best_grade, second_pet_earned, second_pet_pending, pending_v3, maps_json, hard_maps_json, last_run, updated_at
+FROM pve_progress
+WHERE profile_id = $1
+FOR UPDATE;
 
 -- name: UpsertPvEProgress :one
 INSERT INTO pve_progress (

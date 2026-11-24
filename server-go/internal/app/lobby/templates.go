@@ -7,6 +7,8 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/bangbang/server-go/internal/domain/modes"
+	"github.com/bangbang/server-go/internal/domain/ranked"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
@@ -16,12 +18,17 @@ const defaultQuickCastOptions = `{"skillSlot":[10,1,2,4],"keyBoardSet":[]}`
 
 // LobbySnapshot holds all player-owned lobby records required to patch Sixcube bootstrap batches.
 type LobbySnapshot struct {
-	Profile      sqlcdb.Profile
-	Tanks        []sqlcdb.GarageTank
-	Items        map[uint32][]protocol.InventoryItem
-	Settings     map[int32]string
-	GameToken    uint32
-	MilitaryStar uint32
+	Profile        sqlcdb.Profile
+	Tanks          []sqlcdb.GarageTank
+	Items          map[uint32][]protocol.InventoryItem
+	Settings       map[int32]string
+	Stamina        *sqlcdb.PveStamina
+	PvEProgress    *modes.PvEProgress
+	GameToken      uint32
+	MilitaryStar   uint32
+	ELO            int
+	ELOSection     int
+	C72ExtraFrames [][]byte
 }
 
 // BuildC56Batch patches frames 3..11 (character data + preferences), skipping 1003 and 1303.
@@ -51,6 +58,21 @@ func BuildC165Batch(catalog *gamedata.Catalog, snap LobbySnapshot) ([]byte, erro
 	return buildBatch(catalog, frames[22:24], snap)
 }
 
+// BuildS1016Frame builds a standalone MsgSCharacterData (1016) frame for the given snapshot.
+func BuildS1016Frame(catalog *gamedata.Catalog, snap LobbySnapshot) ([]byte, error) {
+	for _, lf := range catalog.LobbyFrames() {
+		if lf.MessageID == protocol.MsgSCharacterData && len(lf.Frame) >= protocol.HeaderSize {
+			body := lf.Frame[protocol.HeaderSize:]
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.EncodeFrame(protocol.MsgSCharacterData, patched), nil
+		}
+	}
+	return nil, fmt.Errorf("MsgSCharacterData template frame not found")
+}
+
 func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap LobbySnapshot) ([]byte, error) {
 	var out []protocol.Frame
 	for _, lf := range slice {
@@ -69,11 +91,24 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 			w.WriteU32(snap.GameToken)
 			out = append(out, protocol.Frame{MsgID: mid, Payload: w.Bytes()})
 		case protocol.MsgSCharacterData:
-			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, protocol.Frame{MsgID: mid, Payload: patched})
+			if snap.ELO > 0 || snap.ELOSection > 0 {
+				elo := snap.ELO
+				if elo < ranked.InitialRating {
+					elo = ranked.InitialRating
+				}
+				sec := snap.ELOSection
+				if sec <= 0 {
+					sec = ranked.SectionForRating(elo).ID
+				}
+				for _, rp := range ranked.EncodeRankUpdatePackets(elo, sec) {
+					out = append(out, protocol.Frame{MsgID: rp.MsgID, Payload: rp.Payload})
+				}
+			}
 		case protocol.MsgSAvatarUpdate:
 			w := protocol.NewWriter(4)
 			w.WriteU32(uint32(snap.Profile.Avatar))
@@ -120,6 +155,18 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 					MsgID:   mid,
 					Payload: protocol.EncodeInventoryList(7, snap.Items[7], 1),
 				})
+				for _, rawFrame := range snap.C72ExtraFrames {
+					if len(rawFrame) >= protocol.HeaderSize {
+						extMID := binary.LittleEndian.Uint16(rawFrame[2:4])
+						out = append(out, protocol.Frame{MsgID: extMID, Payload: rawFrame[protocol.HeaderSize:]})
+					}
+				}
+				var pveProg modes.PvEProgress
+				if snap.PvEProgress != nil {
+					pveProg = *snap.PvEProgress
+				}
+				mid1303, body1303 := modes.CityBodyPacket(pveProg)
+				out = append(out, protocol.Frame{MsgID: mid1303, Payload: body1303})
 			}
 		default:
 			out = append(out, protocol.Frame{MsgID: mid, Payload: body})
@@ -128,7 +175,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 	return protocol.EncodeBatch(out)
 }
 
-func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32) ([]byte, error) {
+func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, stamina *sqlcdb.PveStamina) ([]byte, error) {
 	if len(body) < 126 {
 		return nil, fmt.Errorf("S1016 template body too short: %d", len(body))
 	}
@@ -152,6 +199,11 @@ func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32) 
 	head[5] = uint8(p.Level)
 	binary.LittleEndian.PutUint32(head[52:56], uint32(p.Avatar))
 	binary.LittleEndian.PutUint32(head[56:60], uint32(p.DecorateID))
+	const thewOffset = 76
+	if stamina != nil {
+		binary.LittleEndian.PutUint16(head[thewOffset:thewOffset+2], uint16(stamina.Thew))
+		binary.LittleEndian.PutUint16(head[thewOffset+2:thewOffset+4], uint16(stamina.ThewBuy))
+	}
 	bonusSlots := int(p.InventorySlots) - 45
 	if bonusSlots < 0 {
 		bonusSlots = 0

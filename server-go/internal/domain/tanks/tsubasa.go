@@ -44,16 +44,66 @@ type tsubasaBasicCtx struct {
 type TsubasaBehavior struct {
 	arena.BaseBehavior
 	cat         *gamedata.Catalog
+	borrowed    bool
 	eCount      int
 	eNextCharge arena.Deadline
 	ready       *tsubasaCast
 	dash        *tsubasaCast
 	reflections []*tsubasaReflect
 	reflectUsed int
+	botAim      geometry.Point
+	hasBotAim   bool
 }
 
 func newTsubasaBehavior(cat *gamedata.Catalog) *TsubasaBehavior {
 	return &TsubasaBehavior{cat: cat, eCount: 2}
+}
+
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to default slot 0 shots when Tsubasa rejects Cast(0).
+func (t *TsubasaBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *TsubasaBehavior) IsReady() bool { return t.ready != nil }
+
+// SetBorrowedMode marks whether this behavior runs as a borrowed Kakashi E executor.
+func (t *TsubasaBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts per-cast/reflection deadlines on pause/resume without double-shifting eNextCharge.
+func (t *TsubasaBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if t.dash != nil {
+		t.dash.previous.Shift(deltaMS)
+		t.dash.finish.Shift(deltaMS)
+	}
+	for _, r := range t.reflections {
+		if r != nil {
+			r.end.Shift(deltaMS)
+		}
+	}
+}
+
+func (t *TsubasaBehavior) syncESlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: tsubasaSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
 }
 
 func (t *TsubasaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -85,10 +135,12 @@ func (t *TsubasaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 	return &pkt
 }
 
-func (t *TsubasaBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
-		return
-	}
+// AddResource implements arena.ResourceProvider for external MP grants/drains.
+func (t *TsubasaBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.addMP(a, self, delta, nowMS)
+}
+
+func (t *TsubasaBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
 	self.AddMP(a, delta, false)
 }
 
@@ -98,8 +150,10 @@ func (t *TsubasaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 	t.dash = nil
 	t.reflections = nil
 	t.reflectUsed = 0
+	t.hasBotAim = false
 	self.MaxMP = 150
 	self.MP = 150
+	t.syncESlot(self)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{
 		Owner: uint32(self.ID),
 		Value: int32(self.MP),
@@ -153,10 +207,11 @@ func (t *TsubasaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 	for t.eNextCharge.Active && t.eNextCharge.AtMS <= nowMS {
 		t.eCount = min(2, t.eCount+1)
 		if t.eCount < 2 {
-			t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 6000))
+			t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 		} else {
 			t.eNextCharge.Clear()
 		}
+		t.syncESlot(self)
 		t.emitCD(a, self, 1)
 	}
 	kept := t.reflections[:0]
@@ -482,7 +537,7 @@ func (t *TsubasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		return false
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 3000, 2: 30000, 10: 8000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	t.addMP(a, self, -cost, nowMS)
 	power := self.CombatStat(a, "iAttack", nowMS)
 	ownerID := self.ID
@@ -535,8 +590,9 @@ func (t *TsubasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	case 1:
 		t.eCount--
 		if !t.eNextCharge.Active {
-			t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
+		t.syncESlot(self)
 		intended := aimedPoint(start, dest, 300, true)
 		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
 		dur := self.SetMotion(a, body, intended, 720, 0, 3, nowMS)
@@ -554,7 +610,9 @@ func (t *TsubasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		emitSkillScene(a, self, 386201, start, dest, 0)
 		t.stepDash(a, ownerID, cast, nowMS+min64(20, dur))
 	}
-	t.emitCD(a, self, slot)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

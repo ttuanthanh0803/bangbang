@@ -45,6 +45,28 @@ func (t *AngelBehavior) skill(slot int) int {
 	return angelSlots[slot]
 }
 
+func (t *AngelBehavior) HandlesSlot0Cast() bool { return true }
+
+// CooldownPacket returns the active form's MsgSBattleCooldown (1572) packet for slot.
+func (t *AngelBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if _, ok := angelSlots[slot]; !ok {
+		return nil
+	}
+	pkt := arena.EncodeCooldown(uint32(t.skill(slot)), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+	return &pkt
+}
+
+func emitAngelMove(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *AngelBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
 	emitCooldownSlot(a, self, t.skill(slot), slot, -1, self.CooldownEnd(slot), 0, changed)
 }
@@ -55,6 +77,7 @@ func (t *AngelBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int
 	t.sanctuary = nil
 	applyBuffIDs(a, self, self, nowMS, 336401)
 	for _, s := range []int{0, 1, 2, 10} {
+		self.SetCooldown(s, t.skill(s), self.CooldownEnd(s))
 		t.emitCD(a, self, s, true)
 	}
 }
@@ -89,7 +112,10 @@ func (t *AngelBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int6
 
 func (t *AngelBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	if t.ready != nil && buff != nil {
-		et := rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+		et := buff.EffectType
+		if et == 0 {
+			et = rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+		}
 		if et == 30 || et == 35 || et == 66 {
 			t.Interrupt(a, self, "control", nowMS)
 		}
@@ -97,7 +123,11 @@ func (t *AngelBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor,
 }
 
 func (t *AngelBehavior) switchForm(a *arena.Arena, self *arena.TankActor, start, dest geometry.Point, nowMS int64) {
+	hadMotion := self.Motion != nil
 	origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+	if !(hadMotion && self.Motion == nil) {
+		origin = start
+	}
 	old := t.fallen
 	t.fallen = !old
 	if old {
@@ -113,13 +143,14 @@ func (t *AngelBehavior) switchForm(a *arena.Arena, self *arena.TankActor, start,
 	}
 	applyBuffIDs(a, self, self, nowMS, 336109)
 	end := aimedPoint(start, dest, 360, true)
-	dur := self.SetMotion(a, origin, end, 720, 0, 4, nowMS)
+	dur := self.SetMotion(a, origin, end, 720, 8, 4, nowMS)
 	self.ForcedUntil.Set(nowMS + dur)
 	self.SetCooldown(1, t.skill(1), 0)
 	if self.Motion != nil {
-		emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 4)
+		emitAngelMove(a, self, intPoint(self.Motion.Dest), 720, 4)
 	}
 	for _, s := range []int{0, 1, 2, 10} {
+		self.SetCooldown(s, t.skill(s), self.CooldownEnd(s))
 		t.emitCD(a, self, s, true)
 	}
 }
@@ -130,7 +161,7 @@ func (t *AngelBehavior) nextBounce(a *arena.Arena, self *arena.TankActor, cast *
 	}
 	var choices []*arena.TankActor
 	for _, ac := range a.ActorsInOrder() {
-		if ac.Alive && !ac.IsUntargetable(a, nowMS) && !cast.visited[ac.ID] && geometry.Dist(pos, ac.PositionAt(nowMS)) <= 336 {
+		if ac.Alive && !ac.IsUntargetable(a, nowMS) && (ac.Camp == self.Camp || a.TeamVisible(self, ac, nowMS)) && !cast.visited[ac.ID] && geometry.Dist(pos, ac.PositionAt(nowMS)) <= 336 {
 			choices = append(choices, ac)
 		}
 	}
@@ -176,7 +207,7 @@ func (t *AngelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		proj.End = dest
 	}
 	if _, okC := geometry.CircleContact(start, end, tgt.PositionAt(proj.Previous.AtMS), dest, geometry.TankContactRadius); okC {
-		if tgt.Camp != self.Camp && a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if tgt.Camp != self.Camp && (self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) || a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS)) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -218,7 +249,7 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
-	if ((slot == 0 || slot == 10) && start == dest) || (slot == 1 && t.fallen && start == dest) {
+	if !a.Map.Inside(dest) || ((slot == 0 || slot == 10) && start == dest) || (slot == 1 && t.fallen && start == dest) {
 		return false
 	}
 	skill := t.skill(slot)
@@ -230,7 +261,7 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		power = self.CombatStat(a, "iEgAtk", nowMS)
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
-	self.SetCooldown(slot, skill, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	ownerID := self.ID
 	switch {
 	case slot == 0:
@@ -272,7 +303,10 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			cStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, 336601, cStart, cast.dest, 0)
 			cur.SyncSpeed(ar, dueMS)
-			for _, tgt := range coneEnemyTargets(ar, cur, cStart, cast.dest, 408, 20, dueMS) {
+			for _, tgt := range areaEnemyTargets(ar, cur, cStart, -1, dueMS) {
+				if !inCone(tgt.PositionAt(dueMS), cStart, cast.dest, 408, 20) {
+					continue
+				}
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.95"), combatmath.SchoolPhysical, 336601, dueMS)
 				if ar.Finished() {
 					break
@@ -290,7 +324,7 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				tgt.Position = tgt.MoveDestination(ar, p0, desired, dueMS)
 				tgt.Motion = nil
 				tgt.ForcedUntil.Set(dueMS)
-				emitMoveScene(ar, tgt, tgt.Position, 0, 5)
+				emitAngelMove(ar, tgt, tgt.Position, 0, 5)
 			}
 		})
 		emitSkillReadyScene(a, self, skill, start, dest, 0)
@@ -315,10 +349,10 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				} else if !tgt.IsUntargetable(ar, dueMS) && !tgt.CCImmune(ar, false, dueMS) {
 					s0 := ptFromInt(tgt.PrepareDisplacement(ar, dueMS, true, false))
 					pDest := aimedPoint(pos, s0, geometry.Dist(pos, s0)+240, true)
-					dur := tgt.SetMotion(ar, s0, pDest, 480, 0, 1, dueMS)
+					dur := tgt.SetMotion(ar, s0, pDest, 480, 8, 1, dueMS)
 					tgt.ForcedUntil.Set(dueMS + dur)
 					if tgt.Motion != nil {
-						emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 480, 1)
+						emitAngelMove(ar, tgt, intPoint(tgt.Motion.Dest), 480, 1)
 					}
 				}
 			}
@@ -328,12 +362,17 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		emitSkillScene(a, self, skill, start, dest, 0)
 	default:
 		emitSkillScene(a, self, skill, start, dest, 0)
-		for _, tgt := range areaEnemyTargets(a, self, start, 216, nowMS) {
+		for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+			if geometry.Dist(start, tgt.PositionAt(nowMS)) > 216 {
+				continue
+			}
 			dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "4.55"), combatmath.SchoolPhysical, 336701, nowMS)
 			applyBuffIDs(a, self, tgt, nowMS, 336702)
 		}
 	}
-	t.emitCD(a, self, slot, false)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, slot, false)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

@@ -520,3 +520,195 @@ func TestFlashNormalShopBuyGiftMix(t *testing.T) {
 		t.Fatalf("after balances: gold=%d voucher=%d, want gold=340 voucher=0", after.Gold, after.Voucher)
 	}
 }
+
+func TestNormalShopParityComprehensive(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+	sess := economy.NewShopSession()
+
+	// 1. Profile mismatch check
+	pmReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-pm", "operation_id": "op-pm", "action": "status",
+	})
+	pmRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, 0, false, pmReq)
+	pmRep := decodeShopV1ReplyJSON(t, pmRes.Frames)
+	if pmRep["ok"] != false || pmRep["error"].(map[string]any)["code"] != "profile_mismatch" {
+		t.Fatalf("expected profile_mismatch, got %+v", pmRep)
+	}
+
+	prof := seedProfileForEconomy(t, ctx, pool, "shop_parity", 500000, 500000, 500000)
+
+	// 2. Protection flag checks on open_box
+	// 2a. Locked box (ext_flag & 2 != 0) -> item_locked
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof.ProfileID,
+		Container:  2,
+		Uuid:       "box-locked",
+		TemplateID: 2009302,
+		Count:      1,
+		ExtFlag:    2, // locked
+		CreateTime: 1700000000,
+		SlotNo:     10,
+	}); err != nil {
+		t.Fatalf("Insert locked item: %v", err)
+	}
+	lockReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-lock", "operation_id": "op-lock", "action": "preview",
+		"intent": map[string]any{
+			"kind": "open_box",
+			"item": map[string]any{"container": 2, "uuid": "box-locked", "template_id": 2009302, "count": 1, "slot_no": 10},
+		},
+	})
+	lockRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, lockReq)
+	lockRep := decodeShopV1ReplyJSON(t, lockRes.Frames)
+	if lockRep["ok"] != false || lockRep["error"].(map[string]any)["code"] != "item_locked" {
+		t.Fatalf("expected item_locked, got %+v", lockRep)
+	}
+
+	// 2b. Item with unsupported flags (ext_flag & ~17 != 0) -> item_protected
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof.ProfileID,
+		Container:  2,
+		Uuid:       "box-prot",
+		TemplateID: 2009302,
+		Count:      1,
+		ExtFlag:    32, // CUR_USE flag
+		CreateTime: 1700000000,
+		SlotNo:     11,
+	}); err != nil {
+		t.Fatalf("Insert protected item: %v", err)
+	}
+	protReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-prot", "operation_id": "op-prot", "action": "preview",
+		"intent": map[string]any{
+			"kind": "open_box",
+			"item": map[string]any{"container": 2, "uuid": "box-prot", "template_id": 2009302, "count": 1, "slot_no": 11},
+		},
+	})
+	protRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, protReq)
+	protRep := decodeShopV1ReplyJSON(t, protRes.Frames)
+	if protRep["ok"] != false || protRep["error"].(map[string]any)["code"] != "item_protected" {
+		t.Fatalf("expected item_protected, got %+v", protRep)
+	}
+
+	// 2c. Item with lifetime != 0 -> item_timed
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof.ProfileID,
+		Container:  2,
+		Uuid:       "box-timed",
+		TemplateID: 2009302,
+		Count:      1,
+		ExtFlag:    1,
+		LifeTime:   86400,
+		CreateTime: 1700000000,
+		SlotNo:     12,
+	}); err != nil {
+		t.Fatalf("Insert timed item: %v", err)
+	}
+	timedReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-timed", "operation_id": "op-timed", "action": "preview",
+		"intent": map[string]any{
+			"kind": "open_box",
+			"item": map[string]any{"container": 2, "uuid": "box-timed", "template_id": 2009302, "count": 1, "slot_no": 12},
+		},
+	})
+	timedRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, timedReq)
+	timedRep := decodeShopV1ReplyJSON(t, timedRes.Frames)
+	if timedRep["ok"] != false || timedRep["error"].(map[string]any)["code"] != "item_timed" {
+		t.Fatalf("expected item_timed, got %+v", timedRep)
+	}
+
+	// 2d. Missing / altered item -> target_changed
+	missReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-miss", "operation_id": "op-miss", "action": "preview",
+		"intent": map[string]any{
+			"kind": "open_box",
+			"item": map[string]any{"container": 2, "uuid": "box-nonexistent", "template_id": 2009302, "count": 1, "slot_no": 99},
+		},
+	})
+	missRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, missReq)
+	missRep := decodeShopV1ReplyJSON(t, missRes.Frames)
+	if missRep["ok"] != false || missRep["error"].(map[string]any)["code"] != "target_changed" {
+		t.Fatalf("expected target_changed, got %+v", missRep)
+	}
+
+	// 3. Mystery box insurance guard when main tank is already owned
+	// Offer 902009302 sells box 2009302, which has main tank 10000052.
+	// Insert tank 10000052 into garage:
+	if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
+		ProfileID:  prof.ProfileID,
+		Ordinal:    1,
+		Uuid:       "tank-bigngo",
+		TankID:     10000052,
+		Level:      1,
+		ExternalID: 0,
+		OwnTime:    1700000000,
+	}); err != nil {
+		t.Fatalf("Insert garage tank: %v", err)
+	}
+	insReq := wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-ins", "operation_id": "op-ins", "action": "preview",
+		"intent": map[string]any{
+			"kind":     "buy",
+			"goods_id": 902009302,
+			"payment":  "primary",
+			"quantity": 1,
+		},
+	})
+	insRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, insReq)
+	insRep := decodeShopV1ReplyJSON(t, insRes.Frames)
+	if insRep["ok"] != false || insRep["error"].(map[string]any)["code"] != "already_owned" {
+		t.Fatalf("expected already_owned insurance rejection, got %+v", insRep)
+	}
+	expectedMsg := "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền. Không quay lại hoặc đổi phần thưởng trùng."
+	if insRep["error"].(map[string]any)["message"] != expectedMsg {
+		t.Fatalf("expected message %q, got %q", expectedMsg, insRep["error"].(map[string]any)["message"])
+	}
+
+	// 4. S1039 packet presence on opening box (even when outcome does not mutate currency)
+	prof2 := seedProfileForEconomy(t, ctx, pool, "shop_box_s1039", 500000, 500000, 500000)
+	validBoxUUID := "box-valid-1"
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof2.ProfileID,
+		Container:  2,
+		Uuid:       validBoxUUID,
+		TemplateID: 2009302,
+		Count:      1,
+		ExtFlag:    1,
+		CreateTime: 1700000000,
+		SlotNo:     15,
+	}); err != nil {
+		t.Fatalf("Insert valid box: %v", err)
+	}
+	openIntent := map[string]any{
+		"kind": "open_box",
+		"item": map[string]any{"container": 2, "uuid": validBoxUUID, "template_id": 2009302, "count": 1, "slot_no": 15},
+	}
+	prevBox := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof2.ProfileID, false, wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-pbox", "operation_id": "op-box-s1039", "action": "preview", "intent": openIntent,
+	}))
+	prevBoxRep := decodeShopV1ReplyJSON(t, prevBox.Frames)
+	if prevBoxRep["ok"] != true {
+		t.Fatalf("preview box failed: %+v", prevBoxRep)
+	}
+	appBox := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof2.ProfileID, false, wrapShopV1Payload(t, map[string]any{
+		"v": 1, "request_id": "req-abox", "operation_id": "op-box-s1039", "action": "apply",
+		"intent": openIntent, "proof": prevBoxRep["proof"],
+	}))
+	appRep := decodeShopV1ReplyJSON(t, appBox.Frames)
+	if appRep["ok"] != true {
+		t.Fatalf("apply box failed: %+v", appRep)
+	}
+	// S1039 must be the first frame
+	if len(appBox.Frames) < 2 {
+		t.Fatalf("expected at least S1039 and S60009 frames, got %d", len(appBox.Frames))
+	}
+	firstMsgID := protocol.FrameMsgID(appBox.Frames[0])
+	if firstMsgID != protocol.MsgSCurrencyUpdate {
+		t.Fatalf("first frame message ID = %d, want S1039 (%d)", firstMsgID, protocol.MsgSCurrencyUpdate)
+	}
+}

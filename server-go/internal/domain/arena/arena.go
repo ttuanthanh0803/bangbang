@@ -34,9 +34,9 @@ const (
 	// ObjectTypeBuff identifies buff instances ((6 << 26) | serial).
 	ObjectTypeBuff = 6
 
-	defaultTickInterval   = 20 * time.Millisecond
-	defaultInputBuffer    = 256
-	defaultMaxDurationMS  = 5 * 60 * 1000
+	defaultTickInterval  = 20 * time.Millisecond
+	defaultInputBuffer   = 256
+	defaultMaxDurationMS = 5 * 60 * 1000
 )
 
 // Directions8 lists the 8 compass directions matching server/domain/bots/bot_ai.py DIRECTIONS.
@@ -184,6 +184,8 @@ type ArenaConfig struct {
 	SceneID       uint32
 	Mode          string
 	MapID         int
+	IsPK          bool
+	IntroUntilMS  int64
 	Map           *geometry.BattleMap
 	Catalog       *gamedata.Catalog
 	Clock         clock.Clock
@@ -203,48 +205,66 @@ type ArenaConfig struct {
 
 // Arena runs a deterministic single-goroutine combat simulation room.
 type Arena struct {
-	MatchID       string
-	SceneID       uint32
-	Mode          string
-	MapID         int
-	Map           *geometry.BattleMap
-	Catalog       *gamedata.Catalog
-	Clock         clock.Clock
-	DecCtx        *pycompat.DecimalContext
+	MatchID          string
+	SceneID          uint32
+	Mode             string
+	MapID            int
+	IsPK             bool
+	Map              *geometry.BattleMap
+	Catalog          *gamedata.Catalog
+	Clock            clock.Clock
+	DecCtx           *pycompat.DecimalContext
 	ForcedBasicActor int
-	Calc          *combatmath.Calculator
-	RNG           RNG
-	Deadlines     *DeadlineRegistry
-	KillTarget    int
-	MaxDurationMS int64
+	Calc             *combatmath.Calculator
+	RNG              RNG
+	Deadlines        *DeadlineRegistry
+	KillTarget       int
+	MaxDurationMS    int64
+	MapObjects       *MapObjectsState
+	ActiveCaster     *TankActor
+	CurrentSlot      int
+	DamageContextID  uint32
+	damageSeq        uint32
 
 	serial            int
 	eventSeq          uint64
 	startMS           int64
+	lastStepMS        int64
 	pending           eventHeap
 	actors            *pycompat.OrderedMap[int, *TankActor]
 	activeProjectiles *pycompat.OrderedMap[uint32, *FlightProjectile]
 	objects           *pycompat.OrderedMap[uint32, geometry.Rect]
 	hazards           *pycompat.OrderedMap[uint32, HazardObject]
 	matchEndDeadline  Deadline
+	introUntil        Deadline
+
+	CurrentFlight   *FlightProjectile
+	lastDamageSkill uint32
 
 	scene   SceneUpdate
 	packets []Packet
 
-	finished   bool
-	abandoned  bool
-	paused     bool
-	pausedAtMS int64
-	started    atomic.Bool
-	pausedFlag atomic.Bool
-	resultMu   sync.RWMutex
-	result     *MatchResult
-	onPackets    func(sceneID uint32, pkts []Packet)
-	onFinish     func(result MatchResult)
-	onPanic      func(matchID string, recovered any, stack []byte)
-	onTick       func(a *Arena, nowMS int64)
-	onActorHP    func(a *Arena, target *TankActor, beforeHP *apd.Decimal, src *TankActor, nowMS int64)
-	onActorDeath func(a *Arena, victim, killer *TankActor, nowMS int64)
+	finished         bool
+	abandoned        bool
+	paused           bool
+	pausedAtMS       int64
+	started          atomic.Bool
+	pausedFlag       atomic.Bool
+	finishedFlag     atomic.Bool
+	resultMu         sync.RWMutex
+	result           *MatchResult
+	onPackets        func(sceneID uint32, pkts []Packet)
+	onFinish         func(result MatchResult)
+	onPanic          func(matchID string, recovered any, stack []byte)
+	onTick           func(a *Arena, nowMS int64)
+	onActorHP        func(a *Arena, target *TankActor, beforeHP *apd.Decimal, src *TankActor, nowMS int64)
+	onActorDeath     func(a *Arena, victim, killer *TankActor, nowMS int64)
+	onActorRespawn   func(a *Arena, actor *TankActor, nowMS int64)
+	respawnDelayFn   func(a *Arena, actor *TankActor, nowMS int64) int64
+	onGeometryChange func(a *Arena)
+	onMapObjectDeath func(a *Arena, obj, killer *TankActor, nowMS int64)
+	matchEndHook     func(a *Arena, nowMS int64) (int, bool)
+	inputGate        func(a *Arena, nowMS int64) bool
 
 	tickInterval time.Duration
 	inputCh      chan InputCommand
@@ -282,6 +302,7 @@ func NewArena(cfg ArenaConfig) (*Arena, error) {
 		SceneID:           cfg.SceneID,
 		Mode:              cfg.Mode,
 		MapID:             cfg.MapID,
+		IsPK:              cfg.IsPK,
 		Map:               cfg.Map,
 		Catalog:           cfg.Catalog,
 		Clock:             cfg.Clock,
@@ -291,6 +312,7 @@ func NewArena(cfg ArenaConfig) (*Arena, error) {
 		Deadlines:         NewDeadlineRegistry(),
 		KillTarget:        cfg.KillTarget,
 		MaxDurationMS:     cfg.MaxDurationMS,
+		MapObjects:        NewMapObjectsState(),
 		serial:            cfg.SerialStart,
 		startMS:           nowMS,
 		actors:            pycompat.NewOrderedMap[int, *TankActor](16),
@@ -310,9 +332,29 @@ func NewArena(cfg ArenaConfig) (*Arena, error) {
 		doneCh:            make(chan struct{}),
 	}
 	a.matchEndDeadline.Set(nowMS + cfg.MaxDurationMS)
-	a.Deadlines.Register(&a.matchEndDeadline)
+	if cfg.IntroUntilMS > 0 {
+		a.introUntil.Set(cfg.IntroUntilMS)
+	}
+	a.Deadlines.Register(&a.matchEndDeadline, &a.introUntil)
+	a.MapObjects.RegisterDeadlines(a.Deadlines)
+	a.MapObjects.OnGrantXP = func(ar *Arena, tank *TankActor, amount int, pos geometry.IntPoint, ts int64) bool {
+		if tank == nil || tank.BattleLevel == nil || !BattleLevelsEnabledForActor(ar, tank) {
+			return false
+		}
+		pt := geometry.Point{X: float64(pos.X), Y: float64(pos.Y)}
+		pkts := GrantBattleExp(ar, tank, tank.BattleLevel, amount, ts, &pt, false, tank.RefreshStatsOpts(ar))
+		for _, p := range pkts {
+			ar.EmitPacket(p)
+		}
+		return true
+	}
 	heap.Init(&a.pending)
 	return a, nil
+}
+
+func (a *Arena) nextDamageKeyID() uint32 {
+	a.damageSeq++
+	return a.damageSeq
 }
 
 // NewObjectID allocates a monotonic ID encoded as ((objectType << 26) | serial).
@@ -343,6 +385,23 @@ func (a *Arena) RegisterDeadline(deadlines ...*Deadline) {
 func (a *Arena) AddActor(actor *TankActor, nowMS int64) {
 	a.registerActor(actor)
 	if actor != nil {
+		if actor.Crystal != nil && !actor.Crystal.HealAt.Active {
+			actor.Crystal.HealAt.Set(nowMS + 5000)
+		}
+		if actor.Guild != nil && actor.Guild.Eligible {
+			if a.Catalog != nil {
+				wasFullHP := actor.HP != nil && actor.MaxHP != nil && actor.HP.Cmp(actor.MaxHP) == 0
+				ApplyGuildPassives(a.Catalog, a.DecCtx, actor.Stats, actor.Guild.Build)
+				if wasFullHP {
+					hp := statDecimalOrDefault(actor.Stats, "iHp", "1000")
+					actor.HP = cloneDecimal(hp)
+					actor.MaxHP = cloneDecimal(hp)
+				}
+				actor.LastSpeed = statIntOrDefault(actor.Stats, "iSpeed", 180)
+				actor.LastInterval = statIntOrDefault(actor.Stats, "iFireInterv", 1000)
+			}
+			SpawnGuildPassives(a, actor.Guild, actor, nowMS)
+		}
 		actor.Behavior.OnSpawn(a, actor, nowMS)
 	}
 }
@@ -374,7 +433,13 @@ func (a *Arena) registerActor(actor *TankActor) {
 	if actor.Buffs == nil {
 		actor.Buffs = pycompat.NewOrderedMap[uint32, *BuffInstance](8)
 	}
-	a.Deadlines.Register(&actor.ForcedUntil, &actor.RespawnAt)
+	a.Deadlines.Register(&actor.ForcedUntil, &actor.RespawnAt, &actor.CaoCaoHostageEnd, &actor.PortalSafeUntil, &actor.PKSafeUntil, &actor.RepairReadyAt)
+	if actor.Crystal != nil {
+		a.Deadlines.Register(&actor.Crystal.HealAt)
+	}
+	if actor.Guild != nil {
+		actor.Guild.RegisterDeadlines(a.Deadlines)
+	}
 	a.actors.Set(actor.ID, actor)
 }
 
@@ -393,6 +458,26 @@ func (a *Arena) AddObjectWithType(objectType, templateID, camp, ownerID int, pos
 		Bottom: float64(pos.Y),
 	})
 	a.EmitPacket(EncodeSpawnObject(a.SceneID, id, uint32(templateID), int16(pos.X), int16(pos.Y), 0, uint8(camp), 0, uint32(ownerID)))
+	return id
+}
+
+// AddFriendlyObjectWithType registers a dynamic map object whose S1556 spawn packet is visible only to camp allies.
+func (a *Arena) AddFriendlyObjectWithType(objectType, templateID, camp, ownerID int, pos geometry.IntPoint) uint32 {
+	id := a.NewObjectID(objectType)
+	a.objects.Set(id, geometry.Rect{
+		Left:   float64(pos.X),
+		Top:    float64(pos.Y),
+		Right:  float64(pos.X),
+		Bottom: float64(pos.Y),
+	})
+	pkt := EncodeSpawnObject(a.SceneID, id, uint32(templateID), int16(pos.X), int16(pos.Y), 0, uint8(camp), 0, uint32(ownerID))
+	for _, act := range a.ActorsInOrder() {
+		if act.Camp == camp {
+			p := pkt
+			p.ViewerID = act.ID
+			a.EmitPacket(p)
+		}
+	}
 	return id
 }
 
@@ -633,7 +718,26 @@ func (a *Arena) UnregisterProjectile(id uint32) {
 
 // ActiveProjectiles returns all in-flight projectiles in deterministic order.
 func (a *Arena) ActiveProjectiles() []*FlightProjectile {
+	if a == nil || a.activeProjectiles == nil {
+		return nil
+	}
 	return a.activeProjectiles.Values()
+}
+
+// CurrentFlightTemplate returns the SkillTemplate of the projectile currently stepping, or 0.
+func (a *Arena) CurrentFlightTemplate() uint32 {
+	if a != nil && a.CurrentFlight != nil && a.CurrentFlight.SkillTemplate > 0 {
+		return uint32(a.CurrentFlight.SkillTemplate)
+	}
+	return 0
+}
+
+// LastDamageSkill returns the most recent non-zero SkillID passed through Damage.
+func (a *Arena) LastDamageSkill() uint32 {
+	if a != nil {
+		return a.lastDamageSkill
+	}
+	return 0
 }
 
 // RegisterHazard records an active ground hazard or warning zone for Bot AI evasion.
@@ -666,10 +770,76 @@ func (a *Arena) SetDeathHook(fn func(a *Arena, victim, killer *TankActor, nowMS 
 	a.onActorDeath = fn
 }
 
+// SetRespawnHook installs an external callback invoked when an actor respawns.
+func (a *Arena) SetRespawnHook(fn func(a *Arena, actor *TankActor, nowMS int64)) {
+	a.onActorRespawn = fn
+}
+
+// SetRespawnDelayFn installs a callback computing respawn delay in ms (<=0 suppresses respawn).
+func (a *Arena) SetRespawnDelayFn(fn func(a *Arena, actor *TankActor, nowMS int64) int64) {
+	a.respawnDelayFn = fn
+}
+
+// SetGeometryChangeHook installs an external callback invoked when destructible map geometry changes.
+func (a *Arena) SetGeometryChangeHook(fn func(a *Arena)) {
+	a.onGeometryChange = fn
+}
+
+// SetMapObjectDeathHook installs an external callback invoked when a MapObject is destroyed.
+func (a *Arena) SetMapObjectDeathHook(fn func(a *Arena, obj, killer *TankActor, nowMS int64)) {
+	a.onMapObjectDeath = fn
+}
+
+// SetMatchEndHook installs an external evaluator for mode-specific victory conditions.
+func (a *Arena) SetMatchEndHook(fn func(a *Arena, nowMS int64) (int, bool)) {
+	a.matchEndHook = fn
+}
+
+// SetIntroUntil configures the pre-match lock timestamp in ms.
+func (a *Arena) SetIntroUntil(ms int64) {
+	if ms > 0 {
+		a.introUntil.Set(ms)
+	} else {
+		a.introUntil.Clear()
+	}
+}
+
+// IntroUntilMS returns the pre-match lock timestamp in ms (0 if inactive).
+func (a *Arena) IntroUntilMS() int64 {
+	if !a.introUntil.Active {
+		return 0
+	}
+	return a.introUntil.AtMS
+}
+
+// SetInputGate installs a predicate controlling InputOpen.
+func (a *Arena) SetInputGate(gate func(a *Arena, nowMS int64) bool) {
+	a.inputGate = gate
+}
+
+// InputOpen reports whether client combat inputs are currently accepted at nowMS.
+func (a *Arena) InputOpen(nowMS int64) bool {
+	if a.finished {
+		return false
+	}
+	if a.introUntil.Active && nowMS < a.introUntil.AtMS {
+		return false
+	}
+	if a.inputGate != nil && !a.inputGate(a, nowMS) {
+		return false
+	}
+	return true
+}
+
+// FinishWithWinner terminates an unfinished match with the specified winnerCamp.
+func (a *Arena) FinishWithWinner(winnerCamp int, nowMS int64) {
+	a.finishMatch(winnerCamp, nowMS, false)
+}
+
 // HandleInput processes one client command synchronously at nowMS and returns emitted packets.
 func (a *Arena) HandleInput(actorID int, msgID uint16, payload []byte, nowMS int64) []Packet {
 	pkts := a.Step(nowMS)
-	if a.finished {
+	if !a.InputOpen(nowMS) {
 		return pkts
 	}
 	actor, ok := a.actors.Get(actorID)
@@ -684,6 +854,13 @@ func (a *Arena) HandleInput(actorID int, msgID uint16, payload []byte, nowMS int
 func (a *Arena) Step(nowMS int64) []Packet {
 	if a.finished {
 		return nil
+	}
+	a.lastStepMS = nowMS
+	if a.introUntil.Active && nowMS < a.introUntil.AtMS {
+		return nil
+	}
+	if a.matchEndDeadline.Active && nowMS > a.matchEndDeadline.AtMS {
+		nowMS = a.matchEndDeadline.AtMS
 	}
 	for a.pending.Len() > 0 && a.pending[0].dueMS <= nowMS {
 		ev := heap.Pop(&a.pending).(scheduledEvent)
@@ -702,8 +879,16 @@ func (a *Arena) Step(nowMS int64) []Packet {
 						}
 					}
 				}
+				prevCaster, prevSlot := a.ActiveCaster, a.CurrentSlot
+				a.ActiveCaster = actor
+				a.CurrentSlot = -1
 				actor.Update(a, nowMS)
+				a.ActiveCaster, a.CurrentSlot = prevCaster, prevSlot
 			}
+		}
+		if a.MapObjects != nil && a.MapObjects.Installed && !a.finished {
+			TickMapObjects(a, a.MapObjects, nowMS)
+			AirDropTick(a, a.MapObjects, nowMS)
 		}
 		if a.onTick != nil && !a.finished {
 			a.onTick(a, nowMS)
@@ -711,6 +896,20 @@ func (a *Arena) Step(nowMS int64) []Packet {
 		a.evaluateMatchEnd(nowMS)
 	}
 	return a.flushPackets()
+}
+
+func (a *Arena) sceneCounts() [9]int {
+	return [9]int{
+		len(a.scene.Moves),
+		len(a.scene.Fires),
+		len(a.scene.Skills),
+		len(a.scene.HP),
+		len(a.scene.MP),
+		len(a.scene.BlownBullets),
+		len(a.scene.Removed),
+		len(a.scene.ExpiredBullets),
+		len(a.scene.Shields),
+	}
 }
 
 func (a *Arena) flushPackets() []Packet {
@@ -726,6 +925,11 @@ func (a *Arena) flushPackets() []Packet {
 	return out
 }
 
+// FlushPackets drains and returns accumulated packets and pending scene updates.
+func (a *Arena) FlushPackets() []Packet {
+	return a.flushPackets()
+}
+
 // ShiftAll shifts every registered Deadline, queued event timestamp, projectile, motion, buff,
 // and shield timestamp by deltaMS for deterministic pause/resume without drift (spec §5).
 func (a *Arena) ShiftAll(deltaMS int64) {
@@ -734,7 +938,7 @@ func (a *Arena) ShiftAll(deltaMS int64) {
 	}
 	a.Deadlines.ShiftAll(deltaMS)
 	for i := range a.pending {
-		a.pending[i].dueMS += deltaMS
+		a.pending[i].dueMS = shiftTimestamp(a.pending[i].dueMS, deltaMS)
 	}
 	for _, proj := range a.activeProjectiles.Values() {
 		proj.Shift(deltaMS)
@@ -747,7 +951,7 @@ func (a *Arena) ShiftAll(deltaMS int64) {
 // Snapshot returns an observable state frame matching observable_state.schema.json.
 func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 	actors := a.actors.Values()
-	sort.Slice(actors, func(i, j int) bool {
+	sort.SliceStable(actors, func(i, j int) bool {
 		return actors[i].ID < actors[j].ID
 	})
 	frame := ObservableFrame{
@@ -762,7 +966,7 @@ func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 				shields = append(shields, s)
 			}
 		}
-		sort.Slice(shields, func(i, j int) bool {
+		sort.SliceStable(shields, func(i, j int) bool {
 			if shields[i].ExpiresMS != shields[j].ExpiresMS {
 				return shields[i].ExpiresMS < shields[j].ExpiresMS
 			}
@@ -787,7 +991,7 @@ func (a *Arena) Snapshot(nowMS int64) ObservableFrame {
 				})
 			}
 		}
-		sort.Slice(buffs, func(i, j int) bool {
+		sort.SliceStable(buffs, func(i, j int) bool {
 			if buffs[i].TemplateID != buffs[j].TemplateID {
 				return buffs[i].TemplateID < buffs[j].TemplateID
 			}
@@ -818,8 +1022,14 @@ func (a *Arena) evaluateMatchEnd(nowMS int64) {
 	if a.finished {
 		return
 	}
+	if a.matchEndHook != nil {
+		if winner, done := a.matchEndHook(a, nowMS); done {
+			a.finishMatch(winner, nowMS, false)
+			return
+		}
+	}
 	winnerCamp := 0
-	if a.KillTarget > 0 {
+	if a.KillTarget > 0 && a.matchEndHook == nil {
 		campKills := [3]int{}
 		for _, actor := range a.actors.Values() {
 			if actor.Camp == 1 || actor.Camp == 2 {
@@ -854,7 +1064,7 @@ func (a *Arena) leadingCampByKills() int {
 	if campKills[2] > campKills[1] {
 		return 2
 	}
-	return 1
+	return 0
 }
 
 func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
@@ -862,7 +1072,14 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 		return
 	}
 	a.finished = true
+	a.finishedFlag.Store(true)
 	actors := a.actors.Values()
+	for _, actor := range actors {
+		pt := actor.PositionAt(nowMS)
+		actor.Position = geometry.IntPoint{X: int(pycompat.Round(pt.X)), Y: int(pycompat.Round(pt.Y))}
+		actor.Motion = nil
+	}
+	a.pending = nil
 	stats := make([]ActorMatchStat, 0, len(actors))
 	for _, actor := range actors {
 		if actor.IsSummon {
@@ -879,13 +1096,20 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 			Won:       winnerCamp != 0 && actor.Camp == winnerCamp,
 		})
 	}
+	durationMS := nowMS - a.startMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	if a.MaxDurationMS > 0 && durationMS > a.MaxDurationMS && !panicked && !a.abandoned {
+		durationMS = a.MaxDurationMS
+	}
 	res := MatchResult{
 		MatchID:    a.MatchID,
 		SceneID:    a.SceneID,
 		Mode:       a.Mode,
 		MapID:      a.MapID,
 		WinnerCamp: winnerCamp,
-		DurationMS: nowMS - a.startMS,
+		DurationMS: durationMS,
 		Panicked:   panicked,
 		Abandoned:  a.abandoned,
 		ActorStats: stats,
@@ -905,7 +1129,7 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 
 // Finished reports whether the match has terminated.
 func (a *Arena) Finished() bool {
-	return a.finished
+	return a.finishedFlag.Load() || a.finished
 }
 
 // Done closes when the Arena goroutine exits (or Finish runs synchronously).
@@ -925,6 +1149,9 @@ func (a *Arena) Result() (MatchResult, bool) {
 
 // SubmitInput enqueues an InputCommand onto the bounded Arena channel without blocking.
 func (a *Arena) SubmitInput(cmd InputCommand) bool {
+	if a.finishedFlag.Load() {
+		return false
+	}
 	select {
 	case <-a.stopCh:
 		return false
@@ -943,6 +1170,14 @@ func (a *Arena) SubmitInput(cmd InputCommand) bool {
 // StartMS returns the arena's effective start timestamp in milliseconds (shifted on resume).
 func (a *Arena) StartMS() int64 {
 	return a.startMS
+}
+
+// NowMS returns the current arena clock timestamp in milliseconds (or 0 if Clock is nil).
+func (a *Arena) NowMS() int64 {
+	if a == nil || a.Clock == nil {
+		return 0
+	}
+	return a.Clock.NowMillis()
 }
 
 // IsPaused reports whether the arena simulation clock is currently paused.
@@ -997,7 +1232,7 @@ func (a *Arena) SetPaused(paused bool) bool {
 		delta := nowMS - ar.pausedAtMS
 		if delta > 0 {
 			ar.ShiftAll(delta)
-			ar.startMS += delta
+			ar.startMS = shiftTimestamp(ar.startMS, delta)
 		}
 	})
 }
@@ -1009,7 +1244,14 @@ func (a *Arena) ForceFinish(winnerCamp int, abandoned bool) bool {
 			return
 		}
 		ar.abandoned = abandoned
-		ar.finishMatch(winnerCamp, ar.Clock.NowMillis(), false)
+		nowMS := ar.lastStepMS
+		if ar.Clock != nil {
+			clkMS := ar.Clock.NowMillis()
+			if clkMS > nowMS {
+				nowMS = clkMS
+			}
+		}
+		ar.finishMatch(winnerCamp, nowMS, false)
 	})
 }
 
@@ -1033,10 +1275,10 @@ func (a *Arena) Start(ctx context.Context) (stop func()) {
 			if r := recover(); r != nil {
 				stack := debug.Stack()
 				nowMS := a.Clock.NowMillis()
-				a.finishMatch(0, nowMS, true)
 				if a.onPanic != nil {
 					a.onPanic(a.MatchID, r, stack)
 				}
+				a.finishMatch(0, nowMS, true)
 			}
 		}()
 

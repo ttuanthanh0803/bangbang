@@ -23,6 +23,7 @@ type swordGodCast struct {
 // SwordGodBehavior implements tank 10000081 (Kiem Than).
 type SwordGodBehavior struct {
 	arena.BaseBehavior
+	borrowed    bool
 	eCount      int
 	eNextCharge arena.Deadline
 	ready       *swordGodCast
@@ -40,8 +41,47 @@ func NewSwordGodBehavior() arena.TankBehavior {
 	}
 }
 
-func (t *SwordGodBehavior) Init(a *arena.Arena, self *arena.TankActor) {
-	a.RegisterDeadline(&t.eNextCharge, &t.walkPrev, &t.walkEnd, &t.walkNextAt)
+func (t *SwordGodBehavior) HandlesSlot0Cast() bool { return true }
+
+func (t *SwordGodBehavior) syncECharge(self *arena.TankActor) {
+	if cs, ok := self.Cooldowns.Get(1); ok && cs != nil {
+		cs.Charges = &combatmath.Charges{Maximum: 3, Available: t.eCount}
+		cs.NextCharge = t.eNextCharge
+	}
+}
+
+// SetBorrowedMode marks this behavior as a Kakashi borrowed-E donor.
+func (t *SwordGodBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts behavior deadlines on pause/resume (Arena.ShiftAll).
+func (t *SwordGodBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	t.eNextCharge.Shift(deltaMS)
+	t.walkPrev.Shift(deltaMS)
+	t.walkEnd.Shift(deltaMS)
+	t.walkNextAt.Shift(deltaMS)
+}
+
+// CooldownPacket returns the MsgSBattleCooldown (1572) packet for slot, including E charge state on slot 1.
+func (t *SwordGodBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	skillID, ok := swordGodSlots[slot]
+	if !ok {
+		return nil
+	}
+	cnt := int8(-1)
+	var next uint64
+	if slot == 1 {
+		cnt = int8(t.eCount)
+		if t.eNextCharge.Active {
+			next = uint64(t.eNextCharge.AtMS)
+		}
+	}
+	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(self.CooldownEnd(slot)), next, uint32(self.ID))
+	return &pkt
 }
 
 func (t *SwordGodBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
@@ -49,13 +89,22 @@ func (t *SwordGodBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot in
 	var next int64
 	if slot == 1 {
 		cnt = int8(t.eCount)
-		next = t.eNextCharge.AtMS
+		if t.eNextCharge.Active {
+			next = t.eNextCharge.AtMS
+		}
 	}
 	emitCooldownSlot(a, self, swordGodSlots[slot], slot, cnt, self.CooldownEnd(slot), next, false)
 }
 
 func (t *SwordGodBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
 	if self.InStasis(nowMS) {
+		return
+	}
+	if t.borrowed {
+		if delta == -100 && self.MP > 100 {
+			delta = -100
+		}
+		self.AddMP(a, delta, false)
 		return
 	}
 	old := self.MP
@@ -75,6 +124,7 @@ func (t *SwordGodBehavior) resource(a *arena.Arena, self *arena.TankActor, delta
 }
 
 func (t *SwordGodBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eNextCharge, &t.walkPrev, &t.walkEnd, &t.walkNextAt)
 	self.MP = 0
 	t.ready = nil
 	t.nearby = false
@@ -82,6 +132,7 @@ func (t *SwordGodBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS 
 	t.walkEnd.Set(nowMS + 2000)
 	t.walkNextAt.Clear()
 	t.walkDist = 0
+	t.syncECharge(self)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: 0})
 	t.stepAura(a, self.ID, self.Generation, nowMS)
 }
@@ -92,19 +143,43 @@ func (t *SwordGodBehavior) stepAura(a *arena.Arena, ownerID, gen int, atMS int64
 		if !ok || !cur.Alive || cur.Generation != gen {
 			return
 		}
-		t.nearby = len(areaEnemyTargets(ar, cur, cur.PositionAt(dueMS), 360, dueMS)) > 0
+		nearby := false
+		curPos := cur.PositionAt(dueMS)
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+				continue
+			}
+			if geometry.Dist(curPos, tgt.PositionAt(dueMS)) <= 360 {
+				nearby = true
+				break
+			}
+		}
+		t.nearby = nearby
 		t.stepAura(ar, ownerID, gen, dueMS+1000)
 		cur.SyncSpeed(ar, dueMS)
 	})
 }
 
-func (t *SwordGodBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
+func (t *SwordGodBehavior) Speed(a *arena.Arena, self *arena.TankActor, baseSpeed float64, nowMS int64) float64 {
 	_, ok36 := self.BuffTypes(a, nowMS)[36]
 	if t.nearby && !ok36 {
-		base := float64(rowInt(self.Stats, "iSpeed", 180))
-		return base + float64(pycompat.Round(base*0.25)), true
+		statSpeed := float64(rowInt(self.Stats, "iSpeed", 180))
+		return baseSpeed + float64(pycompat.Round(statSpeed*0.25))
 	}
-	return 0, false
+	return baseSpeed
+}
+
+func (t *SwordGodBehavior) cleanseAll(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	self.Cleanse(a, nowMS)
+	for _, b := range self.Buffs.Values() {
+		src, ok := a.Actor(b.SourceID)
+		if ok && src.Camp != self.Camp {
+			et := rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0)
+			if et == 30 || et == 35 || et == 36 || et == 39 || et == 62 || et == 66 {
+				self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
+			}
+		}
+	}
 }
 
 func (t *SwordGodBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
@@ -112,15 +187,16 @@ func (t *SwordGodBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 }
 
 func (t *SwordGodBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
-		for t.eCount < 3 && nowMS >= t.eNextCharge.AtMS {
+	for t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
+		if t.eCount < 3 {
 			t.eCount++
-			if t.eCount < 3 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + skillCooldown(a, 6000))
-			} else {
-				t.eNextCharge.Clear()
-			}
 		}
+		if t.eCount < 3 {
+			t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
+		} else {
+			t.eNextCharge.Clear()
+		}
+		t.syncECharge(self)
 		t.emitCD(a, self, 1)
 	}
 	dist := 0.0
@@ -208,6 +284,12 @@ func (t *SwordGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		return false
 	}
 	energy := self.MP
+	if energy > 100 {
+		energy = 100
+	}
+	if energy < 0 {
+		energy = 0
+	}
 	eDec := pycompat.DecimalFromInt(int64(energy))
 	step := new(apd.Decimal)
 	_ = a.DecCtx.Quo(step, decMulStr(a.DecCtx, eDec, "0.25"), pycompat.DecimalFromInt(100))
@@ -228,9 +310,10 @@ func (t *SwordGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if slot == 1 {
 		t.eCount--
 		if !t.eNextCharge.Active {
-			t.eNextCharge.Set(nowMS + skillCooldown(a, 6000))
+			t.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
-		self.SetCooldown(1, 355201, nowMS+skillCooldown(a, 2000))
+		t.syncECharge(self)
+		self.SetCooldown(1, 355201, nowMS+self.SkillCooldown(a, 2000, 1))
 		step5 := new(apd.Decimal)
 		_ = a.DecCtx.Quo(step5, decMulStr(a.DecCtx, eDec, "0.5"), pycompat.DecimalFromInt(100))
 		cast := &swordGodCast{
@@ -265,7 +348,7 @@ func (t *SwordGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if slot == 2 {
 		baseCD = 25000
 	}
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	t.emitCD(a, self, slot)
 	if slot == 2 {
 		for _, tgt := range areaEnemyTargets(a, self, start, 1200, nowMS) {
@@ -302,7 +385,7 @@ func (t *SwordGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		}
 		return true
 	}
-	self.Cleanse(a, nowMS)
+	t.cleanseAll(a, self, nowMS)
 	t.resource(a, self, 50, nowMS)
 	applyBuffIDs(a, self, self, nowMS, 355403)
 	emitSkillScene(a, self, 355401, start, start, 0)

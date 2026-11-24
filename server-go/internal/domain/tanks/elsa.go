@@ -41,6 +41,51 @@ func newElsaBehavior(cat *gamedata.Catalog) *ElsaBehavior {
 	}
 }
 
+// HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
+func (e *ElsaBehavior) HandlesSlot0Cast() bool { return true }
+
+// IsReady reports whether Elsa is in E ready windup or Space channel.
+func (e *ElsaBehavior) IsReady() bool { return e.ready != nil || e.channel != nil }
+
+func (e *ElsaBehavior) syncRSlot(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok {
+		cs = &arena.CooldownSlot{Slot: 10, SkillID: elsaSlots[10]}
+		self.Cooldowns.Set(10, cs)
+	}
+	if cs.SkillID == 0 {
+		cs.SkillID = elsaSlots[10]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = e.rCount
+	if e.rNextCharge.Active {
+		cs.NextCharge.Set(e.rNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (e *ElsaBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range elsaSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	e.syncRSlot(self)
+}
+
 func (e *ElsaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
 	skill := elsaSlots[slot]
 	end := self.CooldownEnd(slot)
@@ -86,6 +131,7 @@ func (e *ElsaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int6
 	e.ready = nil
 	e.channel = nil
 	e.hitCaps = make(map[uint32]*apd.Decimal)
+	e.syncCooldownSlots(self)
 	e.emitCD(a, self, 2, true)
 	for tmpl := 381101; tmpl <= 381105; tmpl++ {
 		applyBuffIDs(a, self, self, nowMS, tmpl)
@@ -93,16 +139,20 @@ func (e *ElsaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int6
 }
 
 func (e *ElsaBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, _ *arena.TankActor, opts arena.DamageOptions, _ int64) *apd.Decimal {
+	cap := decMulStr(a.DecCtx, self.MaxHP, "0.15")
+	var q apd.Decimal
+	if err := a.DecCtx.QuantizeMilli(&q, cap); err == nil {
+		cap = &q
+	}
 	if opts.BulletID == 0 {
+		if cap.Cmp(amount) < 0 {
+			return cap
+		}
 		return amount
 	}
 	rem, ok := e.hitCaps[opts.BulletID]
 	if !ok {
-		rem = decMulStr(a.DecCtx, self.MaxHP, "0.15")
-		var q apd.Decimal
-		if err := a.DecCtx.QuantizeMilli(&q, rem); err == nil {
-			rem = &q
-		}
+		rem = cap
 	}
 	allowed := amount
 	if rem.Cmp(allowed) < 0 {
@@ -188,10 +238,11 @@ func (e *ElsaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 	for e.rNextCharge.Active && e.rNextCharge.AtMS <= nowMS {
 		e.rCount = min(2, e.rCount+1)
 		if e.rCount < 2 {
-			e.rNextCharge.Set(e.rNextCharge.AtMS + skillCooldown(a, 8000))
+			e.rNextCharge.Set(e.rNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
 		} else {
 			e.rNextCharge.Clear()
 		}
+		e.syncRSlot(self)
 		e.emitCD(a, self, 10, false)
 	}
 	if e.ready != nil && self.SkillSealed(a, 1, nowMS) {
@@ -234,7 +285,7 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 4000}[slot]
-	self.SetCooldown(slot, skillID, nowMS+skillCooldown(a, baseCD))
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 381100,
@@ -243,7 +294,9 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		e.emitCD(a, self, 0, false)
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 0, false)
+		}
 		return true
 	}
 	cast := &elsaCast{
@@ -260,8 +313,9 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	if slot == 10 {
 		e.rCount--
 		if !e.rNextCharge.Active {
-			e.rNextCharge.Set(nowMS + skillCooldown(a, 8000))
+			e.rNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
 		}
+		e.syncRSlot(self)
 		cast.objID = a.AddObject(381401, self.Camp, self.ID, intPoint(cast.pos))
 		a.Queue(nowMS+650, func(ar *arena.Arena, dueMS int64) {
 			ar.RemoveObject(cast.objID, false)
@@ -273,8 +327,14 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			ar.Queue(dueMS+1000, func(ar2 *arena.Arena, _ int64) {
 				ar2.RemoveObject(expID, false)
 			})
-			for _, tgt := range areaEnemyTargets(ar, cur, cast.pos, 168, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp {
+					continue
+				}
 				d := geometry.Dist(cast.pos, tgt.PositionAt(dueMS))
+				if d > 168 {
+					continue
+				}
 				if d > 72 {
 					applyBuffIDs(ar, cur, tgt, dueMS, 381412)
 				}
@@ -284,7 +344,9 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				}
 			}
 		})
-		e.emitCD(a, self, 10, false)
+		if a.ActiveCaster != self {
+			e.emitCD(a, self, 10, false)
+		}
 		return true
 	}
 	body := self.PrepareDisplacement(a, nowMS, false, false)
@@ -302,7 +364,10 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			cur.SyncSpeed(ar, dueMS)
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, 381201, curStart, cast.dest, 0)
-			for _, tgt := range coneEnemyTargets(ar, cur, curStart, cast.dest, 360, 60, dueMS) {
+			for _, tgt := range ar.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 360, 60) {
+					continue
+				}
 				e.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.88"), dueMS)
 				if ar.Finished() {
 					return
@@ -327,7 +392,9 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		applyBuffIDs(a, self, self, nowMS, 381303, 381305, 381306, 381307, 381308)
 		e.queueWave(a, self, cast, 1, nowMS+750)
 	}
-	e.emitCD(a, self, slot, slot == 2)
+	if a.ActiveCaster != self || slot == 2 {
+		e.emitCD(a, self, slot, slot == 2)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }
@@ -343,9 +410,12 @@ func (e *ElsaBehavior) queueWave(a *arena.Arena, self *arena.TankActor, cast *el
 			ar.RemoveObject(cast.objID, false)
 			cast.objID = ar.AddObject(381302, cur.Camp, cur.ID, intPoint(cast.pos))
 		}
-		for _, tgt := range areaEnemyTargets(ar, cur, cast.pos, 216, dueMS) {
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(cast.pos, tgt.PositionAt(dueMS)) > 216 {
+				continue
+			}
 			raw := decMulStr(ar.DecCtx, cast.power, "1.77")
-			if tgt.IsNPC {
+			if tgt.NPCTemplateID == 20017 || tgt.NPCTemplateID == 20006 {
 				raw = decMulStr(ar.DecCtx, raw, "0.25")
 			}
 			e.hit(ar, cur, tgt, raw, dueMS)

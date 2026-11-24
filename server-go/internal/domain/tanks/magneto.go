@@ -32,9 +32,31 @@ func newMagnetoBehavior(_ *gamedata.Catalog) *MagnetoBehavior {
 	return &MagnetoBehavior{}
 }
 
+func (m *MagnetoBehavior) HandlesSlot0Cast() bool {
+	return true
+}
+
+func (m *MagnetoBehavior) IsReady() bool {
+	return m.ready != nil
+}
+
+func (m *MagnetoBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil {
+		return
+	}
+	for slot, skillID := range magnetoSlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+}
+
 func (m *MagnetoBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
 	if sid, ok := magnetoSlots[slot]; ok {
-		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
+		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(max64(0, self.CooldownEnd(slot))), 0, uint32(self.ID))
 		return &pkt
 	}
 	return nil
@@ -42,6 +64,7 @@ func (m *MagnetoBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 
 func (m *MagnetoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	m.ready = nil
+	m.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 372101, SourceID: self.ID}, nowMS)
 }
 
@@ -49,11 +72,11 @@ func (m *MagnetoBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, 
 	return m.ready != nil
 }
 
-func (m *MagnetoBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
+func (m *MagnetoBehavior) SpeedOverride(_ *arena.Arena, _ *arena.TankActor, _ int64) (float64, bool) {
 	if m.ready != nil {
-		return 0
+		return 0, true
 	}
-	return base
+	return 0, false
 }
 
 func (m *MagnetoBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
@@ -124,8 +147,17 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		return false
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 30000, 10: 6000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	var cd int64
+	if slot == 0 {
+		cd = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
+	} else {
+		cd = self.SkillCooldown(a, map[int]int64{1: 8000, 2: 30000, 10: 6000}[slot], slot)
+	}
+	end := nowMS + cd
+	self.SetCooldown(slot, skillID, end)
+	if a.ActiveCaster != self {
+		a.EmitPacket(arena.EncodeCooldown(uint32(skillID), uint8(slot), -1, uint64(end), 0, uint32(self.ID)))
+	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 372100,
@@ -225,6 +257,7 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 					return
 				}
 				direct := make(map[arena.ActorGenKey]bool)
+				var lifted []*arena.TankActor
 				var victims []*arena.TankActor
 				seen := make(map[int]bool)
 				for _, k := range cast.targets {
@@ -232,20 +265,25 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 					if !ok || !tgt.Alive || tgt.Generation != k.Generation {
 						continue
 					}
+					lifted = append(lifted, tgt)
 					direct[k] = true
 					if !seen[tgt.ID] {
 						seen[tgt.ID] = true
 						victims = append(victims, tgt)
 					}
-					if cast.lifted[k] {
-						pos := tgt.PositionAt(landMS)
-						applyBuffIDs(ar2, cur2, tgt, landMS, 372206)
-						m.spawnObj(ar2, cur2, 372209, pos, landMS+400, false)
-						for _, other := range m.areaTargets(ar2, cur2, pos, 108, landMS) {
-							if !other.IsNPC && !seen[other.ID] {
-								seen[other.ID] = true
-								victims = append(victims, other)
-							}
+				}
+				for _, tgt := range lifted {
+					k := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
+					if !cast.lifted[k] {
+						continue
+					}
+					pos := tgt.PositionAt(landMS)
+					applyBuffIDs(ar2, cur2, tgt, landMS, 372206)
+					m.spawnObj(ar2, cur2, 372209, pos, landMS+400, false)
+					for _, other := range m.areaTargets(ar2, cur2, pos, 108, landMS) {
+						if !other.IsNPC && !seen[other.ID] {
+							seen[other.ID] = true
+							victims = append(victims, other)
 						}
 					}
 				}
@@ -277,7 +315,7 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 						continue
 					}
 					_, hasReveal := ac.BuffTypes(ar, dueMS)[26]
-					if ac.IsUntargetable(ar, dueMS) && !hasReveal {
+					if ac.UntargetableFlag && !hasReveal {
 						continue
 					}
 					targets = append(targets, ac)

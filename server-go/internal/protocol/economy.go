@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"unicode/utf8"
 )
 
 const (
@@ -72,10 +72,10 @@ func DecodeShopV1Payload(body []byte) ([]byte, error) {
 		return nil, errors.New("chiều dài gói shop không hợp lệ")
 	}
 	declared := int(binary.LittleEndian.Uint16(body[:2]))
-	if declared != len(body)-2 {
+	if declared <= 0 || declared > ShopV1MaxRequestBytes || len(body) < declared+2 || !AllZeroBytes(body[declared+2:]) {
 		return nil, errors.New("chiều dài gói shop không khớp")
 	}
-	return body[2:], nil
+	return body[2 : declared+2], nil
 }
 
 // BuyPacket is the decoded C250 shop purchase payload.
@@ -91,32 +91,32 @@ type BuyPacket struct {
 // DecodeBuyPacket parses a C250 shop purchase payload matching cosmetic_shop._parse_buy_packet.
 func DecodeBuyPacket(payload []byte) (BuyPacket, error) {
 	if len(payload) < 22 {
-		return BuyPacket{}, errors.New("yêu cầu shop không hợp lệ")
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	r := NewReader(payload)
 	kind, err := r.ReadI32()
 	if err != nil {
-		return BuyPacket{}, err
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	goods, err := r.ReadU32()
 	if err != nil {
-		return BuyPacket{}, err
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	coin, err := r.ReadU32()
 	if err != nil {
-		return BuyPacket{}, err
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	price, err := r.ReadI32()
 	if err != nil {
-		return BuyPacket{}, err
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	count, err := r.ReadI32()
 	if err != nil {
-		return BuyPacket{}, err
+		return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	n, err := r.ReadU16()
 	if err != nil || n > 6 {
-		return BuyPacket{}, errors.New("yêu cầu mua không hợp lệ")
+		return BuyPacket{}, errors.New("Yêu cầu mua không hợp lệ.")
 	}
 	if err := checkTrailerPadding(payload, 22+int(n)*8); err != nil {
 		return BuyPacket{}, err
@@ -125,14 +125,14 @@ func DecodeBuyPacket(payload []byte) (BuyPacket, error) {
 	for i := 0; i < int(n); i++ {
 		key, err := r.ReadU32()
 		if err != nil {
-			return BuyPacket{}, err
+			return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 		}
 		val, err := r.ReadI32()
 		if err != nil {
-			return BuyPacket{}, err
+			return BuyPacket{}, errors.New("Yêu cầu shop không hợp lệ.")
 		}
 		if _, dup := coins[key]; dup || key < 1 || key > 6 || val < 0 {
-			return BuyPacket{}, errors.New("yêu cầu thanh toán không hợp lệ")
+			return BuyPacket{}, errors.New("Yêu cầu thanh toán không hợp lệ.")
 		}
 		coins[key] = val
 	}
@@ -149,16 +149,16 @@ func DecodeBuyPacket(payload []byte) (BuyPacket, error) {
 // DecodeSaleItem parses C151 RequestSaleItem (<Ih: container, slot_no).
 func DecodeSaleItem(payload []byte) (uint32, int16, error) {
 	if len(payload) < 6 {
-		return 0, 0, errors.New("yêu cầu bán vật phẩm không hợp lệ")
+		return 0, 0, errors.New("Yêu cầu bán vật phẩm không hợp lệ.")
 	}
 	r := NewReader(payload)
 	container, err := r.ReadU32()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, errors.New("Yêu cầu bán vật phẩm không hợp lệ.")
 	}
 	slotNo, err := r.ReadI16()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, errors.New("Yêu cầu bán vật phẩm không hợp lệ.")
 	}
 	if err := checkTrailerPadding(payload, 6); err != nil {
 		return 0, 0, err
@@ -169,12 +169,12 @@ func DecodeSaleItem(payload []byte) (uint32, int16, error) {
 // DecodeCleanUpCont parses C152 RequestCleanUpCont (<I: container).
 func DecodeCleanUpCont(payload []byte) (uint32, error) {
 	if len(payload) < 4 {
-		return 0, errors.New("yêu cầu sắp xếp túi không hợp lệ")
+		return 0, errors.New("Yêu cầu sắp xếp túi không hợp lệ.")
 	}
 	r := NewReader(payload)
 	container, err := r.ReadU32()
 	if err != nil {
-		return 0, err
+		return 0, errors.New("Yêu cầu sắp xếp túi không hợp lệ.")
 	}
 	if err := checkTrailerPadding(payload, 4); err != nil {
 		return 0, err
@@ -196,67 +196,93 @@ func DecodeCosmeticBuy(payload []byte) (uint32, error) {
 		}
 	}
 	if pkt.Kind != 1 || pkt.Coin != CosmeticSilverCoin || pkt.Price != CosmeticFixedPrice || pkt.Count != 1 || pkt.Coins[CosmeticSilverCoin] != CosmeticFixedPrice || otherPaid {
-		return 0, errors.New("mỗi avatar/nền mua một lần, giá 100 bạc và sở hữu vĩnh viễn")
+		return 0, errors.New("Mỗi avatar/nền mua một lần, giá 100 bạc và sở hữu vĩnh viễn.")
 	}
 	if pkt.Goods <= CosmeticGoodsBase {
-		return 0, errors.New("mã avatar/nền không hợp lệ")
+		return 0, errors.New("Món này chưa đủ tài nguyên để mở bán.")
 	}
 	return pkt.Goods - CosmeticGoodsBase, nil
 }
 
-// DecodeCosmeticUse validates C153 payload matching server/app/economy/cosmetic_shop.py::_use.
-func DecodeCosmeticUse(payload []byte, charUUID string) (uint32, int16, error) {
+// ItemUseRequest contains decoded C153 payload fields.
+type ItemUseRequest struct {
+	Container uint32
+	Slot      int16
+	Target    string
+	Count     int32
+	AutoUse   uint8
+}
+
+// DecodeItemUse validates C153 payload matching Flash RequestUseItem.
+func DecodeItemUse(payload []byte) (ItemUseRequest, error) {
+	if len(payload) < 8 {
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
+	}
 	r := NewReader(payload)
 	container, err := r.ReadU32()
 	if err != nil {
-		return 0, 0, err
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	slot, err := r.ReadI16()
 	if err != nil {
-		return 0, 0, err
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	targetLen, err := r.ReadU16()
 	if err != nil || targetLen > 200 {
-		return 0, 0, errors.New("yêu cầu sử dụng không hợp lệ")
+		return ItemUseRequest{}, errors.New("Yêu cầu sử dụng không hợp lệ.")
 	}
 	targetBytes, err := r.ReadBytes(int(targetLen))
-	if err != nil {
-		return 0, 0, errors.New("yêu cầu sử dụng không hợp lệ")
+	if err != nil || !utf8.Valid(targetBytes) {
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	count, err := r.ReadI32()
 	if err != nil {
-		return 0, 0, err
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	autoUse, err := r.ReadU8()
 	if err != nil {
-		return 0, 0, err
+		return ItemUseRequest{}, errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	end := 13 + int(targetLen)
 	if err := checkTrailerPadding(payload, end); err != nil {
+		return ItemUseRequest{}, err
+	}
+	return ItemUseRequest{
+		Container: container,
+		Slot:      slot,
+		Target:    string(targetBytes),
+		Count:     count,
+		AutoUse:   autoUse,
+	}, nil
+}
+
+// DecodeCosmeticUse validates C153 payload matching server/app/economy/cosmetic_shop.py::_use.
+func DecodeCosmeticUse(payload []byte, charUUID string) (uint32, int16, error) {
+	req, err := DecodeItemUse(payload)
+	if err != nil {
 		return 0, 0, err
 	}
-	target := string(targetBytes)
 	minSlot := int16(0)
-	if container == 7 {
+	if req.Container == 7 {
 		minSlot = -1
 	}
-	if (container != 4 && container != 7) || slot < minSlot || (count != 0 && count != 1) || autoUse != 0 || (target != "" && target != charUUID) {
-		return 0, 0, errors.New("chỉ hỗ trợ chọn avatar/nền đã sở hữu cho nhân vật của bạn")
+	if (req.Container != 4 && req.Container != 7) || req.Slot < minSlot || (req.Count != 0 && req.Count != 1) || req.AutoUse != 0 || (req.Target != "" && req.Target != charUUID) {
+		return 0, 0, errors.New("Chỉ hỗ trợ chọn avatar/nền đã sở hữu cho nhân vật của bạn.")
 	}
-	return container, slot, nil
+	return req.Container, req.Slot, nil
 }
 
 func checkTrailerPadding(payload []byte, end int) error {
 	if len(payload) < end {
-		return fmt.Errorf("truncated payload: got %d bytes, want >= %d", len(payload), end)
+		return errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	rem := len(payload) - end
-	if rem != 0 && rem != ((-(6 + end)%8)+8)%8 {
-		return errors.New("yêu cầu shop không hợp lệ")
+	if rem != 0 && rem != ((-(6+end)%8)+8)%8 {
+		return errors.New("Yêu cầu shop không hợp lệ.")
 	}
 	for _, b := range payload[end:] {
 		if b != 0 {
-			return errors.New("yêu cầu shop không hợp lệ")
+			return errors.New("Yêu cầu shop không hợp lệ.")
 		}
 	}
 	return nil
