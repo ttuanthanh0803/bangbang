@@ -650,6 +650,10 @@ func TestNormalShopParityComprehensive(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Insert garage tank: %v", err)
 	}
+	// 3. Buying a random egg whose unique tank is ALREADY in the garage is allowed
+	// because duplicate tank outcomes are converted to Thẻ Tank (nType=46).
+	// Profile already owns tank 10000001 (Iron Man) and 10000052 (Bí Ngô Vương).
+	// Goods 902009302 is Trứng Xe Bí Ngô -> main reward tank 10000052 (Thẻ Tank 2000027 exists).
 	insReq := wrapShopV1Payload(t, map[string]any{
 		"v": 1, "request_id": "req-ins", "operation_id": "op-ins", "action": "preview",
 		"intent": map[string]any{
@@ -661,12 +665,8 @@ func TestNormalShopParityComprehensive(t *testing.T) {
 	})
 	insRes := economy.HandleShopV1(ctx, pool, cat, clk, sess, prof.ProfileID, false, insReq)
 	insRep := decodeShopV1ReplyJSON(t, insRes.Frames)
-	if insRep["ok"] != false || insRep["error"].(map[string]any)["code"] != "already_owned" {
-		t.Fatalf("expected already_owned insurance rejection, got %+v", insRep)
-	}
-	expectedMsg := "Bạn đã sở hữu phần thưởng vĩnh viễn trong hộp. Không thể mua thêm hộp này; chưa trừ tiền. Không quay lại hoặc đổi phần thưởng trùng."
-	if insRep["error"].(map[string]any)["message"] != expectedMsg {
-		t.Fatalf("expected message %q, got %q", expectedMsg, insRep["error"].(map[string]any)["message"])
+	if insRep["ok"] != true || insRep["status"] != "preview" {
+		t.Fatalf("expected preview success for tank egg with card conversion, got %+v", insRep)
 	}
 
 	// 4. S1039 packet presence on opening box (even when outcome does not mutate currency)

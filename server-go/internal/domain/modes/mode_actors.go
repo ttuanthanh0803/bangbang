@@ -149,9 +149,12 @@ func NewBaseRobotBehavior(templateID int, routePoint int) *BaseRobotBehavior {
 	rb.FireRange = 650
 	rb.InitialRoutePoint = routePoint
 	rb.RoutePoint = routePoint
-	rb.AutoAttack = true
+	rb.AutoAttack = false
 	return &BaseRobotBehavior{RoboBehavior: rb}
 }
+
+// Update is a no-op because BaseRobot combat/patrol is driven by bots.Controller.
+func (*BaseRobotBehavior) Update(*arena.Arena, *arena.TankActor, int64) {}
 
 // Cast fires a single fixed-aim 1000165 projectile at speed 217 (no 3-shot burst).
 func (b *BaseRobotBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
@@ -400,9 +403,13 @@ func (*BombCartBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec 
 
 // CommitHP handles BombCart destruction and route reset.
 func (b *BombCartBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, beforeHP, nextHP *apd.Decimal, src *arena.TankActor, nowMS int64) {
-	if self.Alive || b.State == nil {
+	if b.State == nil || !b.State.Alive || nextHP == nil || nextHP.Sign() > 0 {
 		return
 	}
+	b.destroyAndScheduleRespawn(a, self, nowMS)
+}
+
+func (b *BombCartBehavior) destroyAndScheduleRespawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	for _, hid := range b.Herders {
 		if h, ok := a.Actor(hid); ok && h.Alive {
 			h.RemoveBuffByTemplate(a, b.HerderBuff, nowMS)
@@ -414,13 +421,15 @@ func (b *BombCartBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, befor
 	b.State.Alive = false
 	b.State.HP = 0
 	b.State.CartSpeed = 0
-	b.State.RouteIndex = 1
-	b.State.Position = b.State.Spawn
+	b.State.Position = b.State.RespawnPoint()
+	b.State.RouteIndex = b.State.RespawnRouteIndex()
 	b.State.Moving = false
 	b.State.MotionStartAt.Clear()
 	b.State.MotionEndAt.Clear()
 	b.State.RespawnAt.Set(nowMS + 10000)
-	self.Position = b.State.Spawn
+	self.Alive = false
+	self.HP = pycompat.DecimalFromInt(0)
+	self.Position = b.State.Position
 	self.Motion = nil
 	a.EmitPacket(encodeSceneRemoved(a.SceneID, uint32(self.ID)))
 }
@@ -439,8 +448,8 @@ func (b *BombCartBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS 
 			c.Alive = true
 			c.HP = BombCartMaxHP
 			c.RespawnAt.Clear()
-			c.Position = c.Spawn
-			c.RouteIndex = 1
+			c.Position = c.RespawnPoint()
+			c.RouteIndex = c.RespawnRouteIndex()
 			c.Moving = false
 			c.MotionStartAt.Clear()
 			c.MotionEndAt.Clear()
@@ -448,7 +457,7 @@ func (b *BombCartBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS 
 			self.Generation++
 			self.HP = pycompat.DecimalFromInt(BombCartMaxHP)
 			self.MaxHP = pycompat.DecimalFromInt(BombCartMaxHP)
-			self.Position = c.Spawn
+			self.Position = c.Position
 			self.Motion = nil
 			b.OnSpawn(a, self, nowMS)
 		}
@@ -460,6 +469,9 @@ func (b *BombCartBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS 
 		c.MotionStartAt.Clear()
 		c.MotionEndAt.Clear()
 		c.RouteIndex++
+		if c.RouteIndex >= 2 {
+			c.CheckpointReached = true
+		}
 		self.Position = c.Position
 		self.Motion = nil
 	}
@@ -1048,7 +1060,7 @@ func (t *TornadoBehavior) positionAt(nowMS int64) geometry.IntPoint {
 	}
 }
 
-// Advance advances Tornado spawning, warning notices, looping route, and 200ms hit ticks.
+// Advance advances Tornado spawning, looping route, and 200ms hit ticks.
 func (t *TornadoBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	st := t.State
 	if st == nil || len(st.Route) == 0 {
@@ -1058,7 +1070,6 @@ func (t *TornadoBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS i
 		if !st.SpawnDueAt.Due(nowMS) {
 			if !st.Warned && nowMS >= st.SpawnDueAt.AtMS-3000 {
 				st.Warned = true
-				a.EmitPacket(encodeNoticePacket("Lốc xoáy mới xuất hiện sau 3 giây!"))
 			}
 			return
 		}
@@ -1066,14 +1077,9 @@ func (t *TornadoBehavior) Advance(a *arena.Arena, self *arena.TankActor, nowMS i
 		st.Warned = true
 		self.Alive = true
 		self.HP = pycompat.DecimalFromInt(1)
-		text := "Lốc xoáy đã xuất hiện — chú ý né tránh!"
-		if t.SpawnOffsetMS == 0 {
-			text = "Lốc đầu đã xuất hiện: né lốc để tránh hất 1,5s và chậm dần; không gây sát thương."
-		}
 		if pkt, ok := t.SnapshotPacket(a, self, nowMS); ok {
 			a.EmitPacket(pkt)
 		}
-		a.EmitPacket(encodeNoticePacket(text))
 		self.ApplyBuff(a, arena.BuffSpec{
 			TemplateID:  10400192,
 			SourceID:    self.ID,
@@ -1170,6 +1176,27 @@ func NewMascotBehavior(templateID int, routePoint int) *MascotBehavior {
 	return &MascotBehavior{RoboBehavior: rb}
 }
 
+// SnapshotPacket builds S1556 for an alive Mascot on battle entry or reconnect.
+func (m *MascotBehavior) SnapshotPacket(a *arena.Arena, self *arena.TankActor, nowMS int64) (arena.Packet, bool) {
+	if a == nil || self == nil || !self.Alive || m.TemplateID <= 0 {
+		return arena.Packet{}, false
+	}
+	pos := self.PositionAt(nowMS)
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	return arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		uint32(m.TemplateID),
+		int16(pycompat.Round(pos.X)),
+		int16(pycompat.Round(pos.Y)),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(self.OwnerID),
+	), true
+}
+
 // Cast returns false (Mascot never attacks).
 func (*MascotBehavior) Cast(*arena.Arena, *arena.TankActor, arena.CastRequest, int64) bool {
 	return false
@@ -1203,7 +1230,7 @@ func (m *MascotBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		return
 	}
 	m.HealAt.Set(nowMS + 10000)
-	if self.Blocked(a, "skill", nowMS) {
+	if self.Blocked(a, "skill", nowMS) || self.SkillSealed(a, 1, nowMS) {
 		return
 	}
 	pos := self.PositionAt(nowMS)
@@ -1702,6 +1729,8 @@ type ModeController struct {
 	ActiveVents     map[int]uint32
 	ZoneObjectID    uint32
 	ResultLockIDs   []introLockEntry
+	EscortBaseIDs   [3]uint32
+	EscortBaseHP    [3]int32
 	initialBots     []arena.TankActorConfig
 }
 
@@ -1762,6 +1791,12 @@ func InstallModeActors(a *arena.Arena, pk *PKState, rt *PKRuntime, nowMS int64) 
 		}
 		if pk != nil {
 			pk.Escort = escort
+		}
+		mc.EscortBaseHP = [3]int32{0, escortBaseMaxHP, escortBaseMaxHP}
+		for _, npc := range a.Map.Data.NPCs {
+			if (npc.Template == 4103 || npc.Template == 4104) && (npc.Camp == 1 || npc.Camp == 2) {
+				mc.EscortBaseIDs[npc.Camp] = uint32((3 << 26) | npc.Instance)
+			}
 		}
 	}
 
@@ -1886,6 +1921,7 @@ func InstallModeActors(a *arena.Arena, pk *PKState, rt *PKRuntime, nowMS int64) 
 				Camp:           def.Camp,
 				IsNPC:          true,
 				IsRobo:         false,
+				NPCTemplateID:  def.Template,
 				Position:       def.Position,
 				RespawnDelayMS: 30000,
 				Stats: gamedata.Row{
@@ -1907,6 +1943,7 @@ func InstallModeActors(a *arena.Arena, pk *PKState, rt *PKRuntime, nowMS int64) 
 				ID:             id,
 				Camp:           def.Camp,
 				Position:       def.Position,
+				Alive:          true,
 				HealIntervalMS: 10000,
 			}
 			ms.NextHealAt.Set(nowMS + 10000)
@@ -2053,6 +2090,8 @@ func InstallModeActors(a *arena.Arena, pk *PKState, rt *PKRuntime, nowMS int64) 
 			for idx := 0; idx < 2; idx++ {
 				id := int(a.NewObjectID(arena.ObjectTypeRobo))
 				beh := NewMineSpiderBehavior(nest.Template, nest.Position)
+				beh.InitialRoutePoint = nest.Point
+				beh.RoutePoint = nest.Point
 				act := arena.NewTankActor(arena.TankActorConfig{
 					ID:             id,
 					Name:           "Nhện mìn",
@@ -2098,17 +2137,75 @@ func (mc *ModeController) Tick(a *arena.Arena, nowMS int64) {
 	}
 	// Map 70: Escort BombCarts
 	if len(mc.BombCartActors) > 0 {
+		var escort *EscortState
+		if rt != nil && rt.Escort != nil {
+			escort = rt.Escort
+		} else if mc.PK != nil {
+			escort = mc.PK.Escort
+		}
+		var hpUpdates []arena.ValueEvent
+		winnerCamp := 0
 		for _, act := range mc.BombCartActors {
 			if bc, ok := act.Behavior.(*BombCartBehavior); ok {
 				bc.Advance(a, act, nowMS)
 				if bc.State != nil && bc.State.Progress(nowMS) >= 1.0 {
-					if mc.PK != nil {
-						mc.PK.Winner = act.Camp
+					enemyCamp := 3 - act.Camp
+					if a.MapID == 70 && escort != nil && (enemyCamp == 1 || enemyCamp == 2) {
+						nextPct := escort.BasePct[enemyCamp] - 50
+						if nextPct < 0 {
+							nextPct = 0
+						}
+						escort.BasePct[enemyCamp] = nextPct
+						nextHP := escortBaseHPForPct(nextPct)
+						if mc.EscortBaseIDs[enemyCamp] != 0 && nextHP != mc.EscortBaseHP[enemyCamp] {
+							mc.EscortBaseHP[enemyCamp] = nextHP
+							hpUpdates = append(hpUpdates, arena.ValueEvent{
+								Owner: mc.EscortBaseIDs[enemyCamp],
+								Value: nextHP,
+							})
+						}
+						pos := bc.State.PositionAt(nowMS)
+						a.EmitPacket(arena.EncodeSceneUpdate(arena.SceneUpdate{
+							HP: []arena.ValueEvent{{
+								Owner: uint32(act.ID),
+								Value: 0,
+							}},
+							Skills: []arena.SkillEvent{{
+								SkillID: 1000062,
+								Owner:   uint32(act.ID),
+								Target:  mc.EscortBaseIDs[enemyCamp],
+								SX:      int16(pos.X),
+								SY:      int16(pos.Y),
+								DX:      int16(pos.X),
+								DY:      int16(pos.Y),
+							}},
+						}))
+						if nextPct <= 0 {
+							if winnerCamp == 0 {
+								winnerCamp = act.Camp
+							}
+						} else {
+							bc.destroyAndScheduleRespawn(a, act, nowMS)
+						}
+					} else if winnerCamp == 0 {
+						winnerCamp = act.Camp
 					}
-					a.FinishWithWinner(act.Camp, nowMS)
-					return
 				}
 			}
+		}
+		if len(hpUpdates) > 0 {
+			a.EmitPacket(arena.EncodeSceneUpdate(arena.SceneUpdate{HP: hpUpdates}))
+		}
+		if winnerCamp != 0 {
+			if escort != nil {
+				escort.Finished = true
+				escort.Winner = winnerCamp
+			}
+			if mc.PK != nil {
+				mc.PK.Winner = winnerCamp
+			}
+			a.FinishWithWinner(winnerCamp, nowMS)
+			return
 		}
 	}
 	// Maps 20, 36: Cows

@@ -222,15 +222,16 @@ func (t *MermaidBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}, nowMS)
 	case 1:
 		dest = clampDistDest(start, dest, 600)
-		id := a.AddObject(340201, self.Camp, self.ID, intPoint(dest))
+		camp := self.Camp
+		id := a.AddObject(340201, camp, self.ID, intPoint(dest))
 		a.Queue(nowMS+800, func(ar *arena.Arena, dueMS int64) {
 			ar.RemoveObject(id, false)
+			id2 := ar.AddObject(340202, camp, ownerID, intPoint(dest))
+			ar.RemoveObject(id2, true)
 			cur, ok := ar.Actor(ownerID)
 			if !ok {
 				return
 			}
-			id2 := ar.AddObject(340202, cur.Camp, cur.ID, intPoint(dest))
-			ar.RemoveObject(id2, true)
 			for _, tgt := range areaEnemyTargets(ar, cur, dest, 120, dueMS) {
 				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.16"), dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 340212)

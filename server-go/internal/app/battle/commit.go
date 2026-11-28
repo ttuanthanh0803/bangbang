@@ -11,13 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
+	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
 
-// MatchReward holds currency deltas granted to a player profile on match completion.
+// PvPCoinItemID is ItemTool.PVP_COIN_ID (8000005, COIN_TYPE.COIN_TOKEN) displayed as lblCoin in ResultPvp4TankExpProxy.
+const PvPCoinItemID uint32 = 8000005
+
+// MatchReward holds currency, EXP, PvP coin, and item deltas granted to a player profile on match completion.
 type MatchReward struct {
-	Gold   int64
-	Silver int64
+	Gold    int64
+	Silver  int64
+	CharExp int
+	TankExp int
+	PvPCoin int
+	Items   []protocol.AwardEntry
 }
 
 // CommitRequest contains the validated match completion payload for idempotent Postgres persistence.

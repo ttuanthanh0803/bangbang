@@ -159,4 +159,10 @@ func TestStandardPacketsMatchGoldenWireShapes(t *testing.T) {
 	assertBytes("S1100_body", protocol.EncodeInventoryList(7, []protocol.InventoryItem{{
 		UUID: "i-1", TemplateID: 2801001, ExtFlag: 32, Count: -1, Level: 1, CreateTime: 1700000000, SlotNo: -1,
 	}}, 1), "0700000001000300692d3169bd2a000000000020000000ffffffff01000000000000000000000000000000f15365ffff01")
+
+	// Skin Gacha (S1163, S1164, S1165, S1185)
+	assertBytes("S1163", protocol.EncodeTankSkinChipInfo([]protocol.TankSkinChipInfo{{SkinID: 2901001, Schedule: 42}}), "12008b0400000000010009442c002a000000")
+	assertBytes("S1164", protocol.EncodeSkinChipResult(protocol.BuySkinChipOK, 2901001, 43), "14008c04000000000100000009442c002b000000")
+	assertBytes("S1165", protocol.EncodeGetTankSkinResult(protocol.GetTankSkinOK, 2901001), "10008d04000000000100000009442c00")
+	assertBytes("S1185", protocol.EncodeRepeatGiveTankSkin(3000151), "0c00a1040000000057c72d00")
 }

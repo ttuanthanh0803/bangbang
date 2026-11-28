@@ -13,6 +13,12 @@ const RoomsV1MaxRequestBytes = 4096
 // RoomsV1MaxReplyBytes caps server-to-client S60007 JSON size matching multiplayer_rooms.MAX_REPLY_BYTES.
 const RoomsV1MaxReplyBytes = 60000
 
+// Matchmaking pool types for S1719 NotifyStartMatch (PVP_PAIR_POOL_TYPE).
+const (
+	PoolTypeCommon uint8 = 2 // PVP_PAIR_POOL_TYPE.PPP_T_COMMON
+	PoolTypeLadder uint8 = 4 // PVP_PAIR_POOL_TYPE.PPP_T_LADDER
+)
+
 // PlayerBrief mirrors Sixcube serialize_player_brief fields in wire order.
 type PlayerBrief struct {
 	AcctID        uint32
@@ -232,6 +238,120 @@ func EncodeRoomOp(op uint8, startOID, target uint32) []byte {
 	return EncodeFrame(MsgSRoomOp, w.Bytes())
 }
 
+// EncodeNotifyRoomAdd builds S1702 (0x06A6) NotifyRoomAdd: CHAR_BRIEF + isObserver (u8).
+func EncodeNotifyRoomAdd(charBrief []byte, isObserver uint8) []byte {
+	w := NewWriter(len(charBrief) + 1)
+	w.WriteBytes(charBrief)
+	w.WriteU8(isObserver)
+	return EncodeFrame(MsgSNotifyRoomAdd, w.Bytes())
+}
+
+// DecodeRequestPlayerList decodes C604 RequestPlayerList: listType(u8) + site(i32).
+func DecodeRequestPlayerList(payload []byte) (listType uint8, site int32, err error) {
+	r := NewReader(payload)
+	listType, err = r.ReadU8()
+	if err != nil {
+		return 0, 0, err
+	}
+	site, err = r.ReadI32()
+	if err != nil {
+		return 0, 0, err
+	}
+	return listType, site, nil
+}
+
+// DecodeRequestRoomInvite decodes C717 RequestRoomInvite: targetName(PString).
+func DecodeRequestRoomInvite(payload []byte) (string, error) {
+	r := NewReader(payload)
+	return r.ReadString(256, false)
+}
+
+// DecodeRejectRoomInvite decodes C609 RejectRoomInvite: startID(u32).
+func DecodeRejectRoomInvite(payload []byte) (uint32, error) {
+	r := NewReader(payload)
+	return r.ReadU32()
+}
+
+// DecodeLookRoom decodes C615 RequestLookRoom: roomID(u32) + roomType(u8) + contestID(u32).
+func DecodeLookRoom(payload []byte) (roomID uint32, roomType uint8, contestID uint32, err error) {
+	r := NewReader(payload)
+	if roomID, err = r.ReadU32(); err != nil {
+		return 0, 0, 0, err
+	}
+	if roomType, err = r.ReadU8(); err != nil {
+		return 0, 0, 0, err
+	}
+	if contestID, err = r.ReadU32(); err != nil {
+		return 0, 0, 0, err
+	}
+	return roomID, roomType, contestID, nil
+}
+
+// DecodeLookScene decodes C612 RequestLookScene: sceneID(u32).
+func DecodeLookScene(payload []byte) (uint32, error) {
+	r := NewReader(payload)
+	return r.ReadU32()
+}
+
+// EncodeNotifyPlayerList builds S1703 NotifyPlayerList: listType(u8) + pageNumber(u8) + count(u16) + []PLAYER_BRIEF.
+func EncodeNotifyPlayerList(listType, pageNumber uint8, playerBriefs [][]byte) []byte {
+	w := NewWriter(4 + len(playerBriefs)*80)
+	w.WriteU8(listType)
+	w.WriteU8(pageNumber)
+	w.WriteU16(uint16(len(playerBriefs)))
+	for _, pb := range playerBriefs {
+		w.WriteBytes(pb)
+	}
+	return EncodeFrame(MsgSNotifyPlayerList, w.Bytes())
+}
+
+// EncodeAddPlayerList builds S1712 AddPlayerList: PLAYER_BRIEF.
+func EncodeAddPlayerList(playerBrief []byte) []byte {
+	w := NewWriter(len(playerBrief))
+	w.WriteBytes(playerBrief)
+	return EncodeFrame(MsgSAddPlayerList, w.Bytes())
+}
+
+// EncodeDelPlayerList builds S1713 DelPlayerList: acctID(u32).
+func EncodeDelPlayerList(acctID uint32) []byte {
+	w := NewWriter(4)
+	w.WriteU32(acctID)
+	return EncodeFrame(MsgSDelPlayerList, w.Bytes())
+}
+
+// EncodeUpdatePlayerList builds S1714 UpdatePlayerList: acctID(u32) + elo(i32) + vipLevel(u8).
+func EncodeUpdatePlayerList(acctID uint32, elo int32, vipLevel uint8) []byte {
+	w := NewWriter(9)
+	w.WriteU32(acctID)
+	w.WriteI32(elo)
+	w.WriteU8(vipLevel)
+	return EncodeFrame(MsgSUpdatePlayerList, w.Bytes())
+}
+
+// NotifyRoomInviteParams carries fields for EncodeNotifyRoomInvite (S1715).
+type NotifyRoomInviteParams struct {
+	StartName  string
+	RoomID     uint32
+	RoomType   uint8
+	Password   uint32
+	StartID    uint32
+	MapID      uint32
+	BattleMode uint32
+}
+
+// EncodeNotifyRoomInvite builds S1715 NotifyRoomInvite.
+func EncodeNotifyRoomInvite(p NotifyRoomInviteParams) []byte {
+	w := NewWriter(28 + len(p.StartName))
+	w.WritePString(p.StartName)
+	w.WriteU32(p.RoomID)
+	w.WriteU8(p.RoomType)
+	w.WriteU32(p.Password)
+	w.WriteU32(p.StartID)
+	w.WriteU32(p.MapID)
+	w.WriteU32(p.BattleMode)
+	return EncodeFrame(MsgSNotifyRoomInvite, w.Bytes())
+}
+
 // EncodeRoomMap builds S1704 (0x06A8): <I (mapID).
 func EncodeRoomMap(mapID uint32) []byte {
 	w := NewWriter(4)
@@ -327,6 +447,37 @@ func EncodePrebattleLocked(acctID, tankID uint32) []byte {
 	w.WriteU32(tankID)
 	w.WriteU32(0)
 	return EncodeFrame(MsgSPrebattleLocked, w.Bytes())
+}
+
+// EncodeSetBattleMode builds S1521 (<I: modeMask).
+func EncodeSetBattleMode(modeMask uint32) []byte {
+	w := NewWriter(4)
+	w.WriteU32(modeMask)
+	return EncodeFrame(MsgSSetBattleMode, w.Bytes())
+}
+
+// EncodeStartMatch builds S1719 (<IBII: pairTime, roomType, avgTime, count).
+func EncodeStartMatch(pairTime uint32, roomType uint8, avgTime, count uint32) []byte {
+	w := NewWriter(13)
+	w.WriteU32(pairTime)
+	w.WriteU8(roomType)
+	w.WriteU32(avgTime)
+	w.WriteU32(count)
+	return EncodeFrame(MsgSStartMatch, w.Bytes())
+}
+
+// EncodeStopMatch builds S1720 with an empty payload.
+func EncodeStopMatch() []byte {
+	return EncodeFrame(MsgSStopMatch, nil)
+}
+
+// EncodeNeedRoomPassword builds S1729 (<IBB: roomID, roomType, mode).
+func EncodeNeedRoomPassword(roomID uint32, roomType, mode uint8) []byte {
+	w := NewWriter(6)
+	w.WriteU32(roomID)
+	w.WriteU8(roomType)
+	w.WriteU8(mode)
+	return EncodeFrame(MsgSNeedRoomPassword, w.Bytes())
 }
 
 // EncodeReturnLobby builds S1017 with an empty payload.

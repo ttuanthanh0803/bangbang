@@ -253,11 +253,109 @@ func TestTankUpgradeSkinHaloE2E(t *testing.T) {
 		w.WriteU8(0)
 		return w.Bytes()
 	}
-	if res := economy.ApplyTankSkin(ctx, pool, cat, prof.ProfileID, mkSkin("level-look:761"), false); res.ErrorMsg != "" {
+	if res := economy.ApplyTankSkin(ctx, pool, cat, nil, prof.ProfileID, mkSkin("level-look:761"), false); res.ErrorMsg != "" {
 		t.Fatalf("C207 level-look:761 failed: %s", res.ErrorMsg)
 	}
-	if res := economy.ApplyTankSkin(ctx, pool, cat, prof.ProfileID, mkSkin("level-look:762"), false); res.ErrorMsg == "" {
+	if res := economy.ApplyTankSkin(ctx, pool, cat, nil, prof.ProfileID, mkSkin("level-look:762"), false); res.ErrorMsg == "" {
 		t.Fatal("expected level-look:762 to fail at level 1")
+	}
+
+	// 5. Upgrade IronMan (10000001) from level 3 -> 4 and verify level-award skin 2900111 is granted and equippable.
+	ironLv3UUID := "tank-iron-lv3"
+	if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
+		ProfileID: prof.ProfileID, Ordinal: 2, Uuid: ironLv3UUID, TankID: 10000001, Level: 3, OwnTime: 1700000000,
+	}); err != nil {
+		t.Fatalf("Insert IronMan lv3: %v", err)
+	}
+	lv3Needs := make(map[int]int32)
+	lv3MaxStth := 0
+	for stth := 1; stth <= 10; stth++ {
+		r, err := cat.TableRow("TankStrengthenTemplate_table.xml", map[string]string{
+			"nTankId": "10000001", "nTankLevel": "3", "nLevel": strconv.Itoa(stth),
+		})
+		if err != nil {
+			break
+		}
+		lv3MaxStth = stth
+		for i := 1; i <= 5; i++ {
+			id, _ := strconv.Atoi(r[fmt.Sprintf("nItemId%d", i)])
+			cnt, _ := strconv.Atoi(r[fmt.Sprintf("iItemCount%d", i)])
+			if id > 0 && cnt > 0 {
+				lv3Needs[id] += int32(cnt)
+			}
+		}
+	}
+	up3Row, err := cat.TableRow("TankUpTemplate_table.xml", map[string]string{"nTankId": "10000001", "nLevel": "3"})
+	if err != nil {
+		t.Fatalf("TankUpTemplate lv3: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		id, _ := strconv.Atoi(up3Row[fmt.Sprintf("nItemId%d", i)])
+		cnt, _ := strconv.Atoi(up3Row[fmt.Sprintf("iItemCount%d", i)])
+		if id > 0 && cnt > 0 {
+			lv3Needs[id] += int32(cnt)
+		}
+	}
+	for iid, cnt := range lv3Needs {
+		if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID: prof.ProfileID, Container: 3, Uuid: fmt.Sprintf("mat-lv3-%d", iid),
+			TemplateID: int32(iid), Count: cnt, CreateTime: 1700000000, SlotNo: slot,
+		}); err != nil {
+			t.Fatalf("InsertInventoryItem lv3 mat: %v", err)
+		}
+		slot++
+	}
+	w204Lv3 := protocol.NewWriter(8 + len(ironLv3UUID))
+	w204Lv3.WritePString(ironLv3UUID)
+	w204Lv3.WriteU32(0)
+	for s := 1; s <= lv3MaxStth; s++ {
+		if res := economy.ApplyTankUpgradeOrStrengthen(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCTankStrengthen, w204Lv3.Bytes(), false); res.ErrorMsg != "" {
+			t.Fatalf("C204 lv3 step %d failed: %s", s, res.ErrorMsg)
+		}
+	}
+	w203Lv3 := protocol.NewWriter(4 + len(ironLv3UUID))
+	w203Lv3.WritePString(ironLv3UUID)
+	resUp4 := economy.ApplyTankUpgradeOrStrengthen(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCTankUpgrade, w203Lv3.Bytes(), false)
+	if resUp4.ErrorMsg != "" {
+		t.Fatalf("C203 lv3->4 failed: %s", resUp4.ErrorMsg)
+	}
+	invItems, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItemsByProfile: %v", err)
+	}
+	var skin2900111UUID string
+	for _, it := range invItems {
+		if it.Container == 6 && it.TemplateID == 2900111 && it.Count > 0 {
+			skin2900111UUID = it.Uuid
+			break
+		}
+	}
+	if skin2900111UUID == "" {
+		t.Fatal("expected tank level 4 upgrade to grant skin 2900111 in container 6")
+	}
+	hasCont6Frame := false
+	for _, fr := range resUp4.Frames {
+		if len(fr) >= protocol.HeaderSize && protocol.FrameMsgID(fr) == protocol.MsgSInventoryList {
+			r := protocol.NewReader(fr[protocol.HeaderSize:])
+			if cont, err := r.ReadU32(); err == nil && cont == 6 {
+				hasCont6Frame = true
+				break
+			}
+		}
+	}
+	if !hasCont6Frame {
+		t.Fatal("expected MsgSInventoryList for container 6 after granting level-4 skin")
+	}
+	w207 := protocol.NewWriter(8 + len(ironLv3UUID) + len(skin2900111UUID))
+	w207.WritePString(ironLv3UUID)
+	w207.WritePString(skin2900111UUID)
+	w207.WriteU8(0)
+	if res := economy.ApplyTankSkin(ctx, pool, cat, nil, prof.ProfileID, w207.Bytes(), false); res.ErrorMsg != "" {
+		t.Fatalf("C207 equip level-4 skin 2900111 failed: %s", res.ErrorMsg)
+	}
+	gotIron4, _ := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{ProfileID: prof.ProfileID, Uuid: ironLv3UUID})
+	if gotIron4.ExternalID != 124 {
+		t.Fatalf("IronMan lv4 ExternalID=%d, want 124", gotIron4.ExternalID)
 	}
 }
 
@@ -588,5 +686,343 @@ func TestMilitaryRankCombatParity(t *testing.T) {
 	cdRate := economy.MilitaryCooldownRate(m50)
 	if cdRate.String() != "-0.005" {
 		t.Fatalf("MilitaryCooldownRate=%s, want -0.005", cdRate.String())
+	}
+}
+
+func TestMsgCExchangeCrystalParity(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "exchange_crystal_user", 1000, 1000, 0)
+
+	// 1. Seed 10x 3000051 (Hoàng ngọc) in container 3, slot 0
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof.ProfileID,
+		Container:  3,
+		Uuid:       "hoangngoc-1",
+		TemplateID: 3000051,
+		ExtFlag:    1,
+		Count:      10,
+		CreateTime: 1700000000,
+		SlotNo:     0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem: %v", err)
+	}
+
+	// 2. Build C155 packet: recipe 62 (5x 3000051 + 50 silver -> 1x 3000052)
+	// count=1, recipe=62, amount=1, coins=1, coinType=2, coinVal=50
+	w155 := protocol.NewWriter(32)
+	w155.WriteU16(1)
+	w155.WriteU32(62)
+	w155.WriteU32(1)
+	w155.WriteU16(1)
+	w155.WriteU32(2)
+	w155.WriteI32(50)
+	// Add 6 zero bytes to match 8-byte trailer alignment (total consumed=20, payload=26)
+	w155.WriteBytes(make([]byte, 6))
+
+	res := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCExchangeCrystal, w155.Bytes(), false, nil)
+	if res.ErrorMsg != "" {
+		t.Fatalf("ApplyCrystalOp C155 generic exchange failed: %v", res.ErrorMsg)
+	}
+
+	// Verify inventory: 3000051 should have 5 left, 3000052 should have 1
+	items, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItemsByProfile: %v", err)
+	}
+	var count51, count52 int32
+	for _, it := range items {
+		if it.TemplateID == 3000051 {
+			count51 += it.Count
+		}
+		if it.TemplateID == 3000052 {
+			count52 += it.Count
+		}
+	}
+	if count51 != 5 {
+		t.Fatalf("expected 5x 3000051 left, got %d", count51)
+	}
+	if count52 != 1 {
+		t.Fatalf("expected 1x 3000052 awarded, got %d", count52)
+	}
+
+	// Verify wallet: 50 silver deducted (1000 - 50 = 950)
+	updatedProf, err := q.GetProfileByID(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("GetProfile: %v", err)
+	}
+	if updatedProf.Silver != 950 {
+		t.Fatalf("expected 950 silver left, got %d", updatedProf.Silver)
+	}
+
+	// 3. Test insufficient materials: try to exchange 2x (needs 10x 3000051, but only 5 left)
+	w155Ex := protocol.NewWriter(32)
+	w155Ex.WriteU16(1)
+	w155Ex.WriteU32(62)
+	w155Ex.WriteU32(2)
+	w155Ex.WriteU16(1)
+	w155Ex.WriteU32(2)
+	w155Ex.WriteI32(100)
+	w155Ex.WriteBytes(make([]byte, 6))
+
+	resFail := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCExchangeCrystal, w155Ex.Bytes(), false, nil)
+	if resFail.ErrorMsg != "không đủ vật phẩm" {
+		t.Fatalf("expected 'không đủ vật phẩm', got %q", resFail.ErrorMsg)
+	}
+
+	// 4. Test modern crystal conversion: recipe 2927 (200x 8000024 -> 1x 5640101 Lv4 crystal)
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  prof.ProfileID,
+		Container:  3,
+		Uuid:       "pieces-1",
+		TemplateID: 8000024,
+		ExtFlag:    1,
+		Count:      210,
+		CreateTime: 1700000000,
+		SlotNo:     2,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem pieces: %v", err)
+	}
+
+	wModern := protocol.NewWriter(18)
+	wModern.WriteU16(1)
+	wModern.WriteU32(2927)
+	wModern.WriteU32(1)
+	wModern.WriteU16(0)
+	wModern.WriteBytes(make([]byte, 6)) // 6 bytes padding so (6+12+6) % 8 == 0
+
+	resModern := economy.ApplyCrystalOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCExchangeCrystal, wModern.Bytes(), false, nil)
+	if resModern.ErrorMsg != "" {
+		t.Fatalf("ApplyCrystalOp C155 modern crystal failed: %v", resModern.ErrorMsg)
+	}
+
+	// Verify pieces deducted (210 - 200 = 10) and crystal 5640101 added to container 10
+	itemsAfter, _ := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	var piecesCount, crystalCount int32
+	for _, it := range itemsAfter {
+		if it.TemplateID == 8000024 {
+			piecesCount += it.Count
+		}
+		if it.TemplateID == 5640101 && it.Container == 10 {
+			crystalCount += it.Count
+		}
+	}
+	if piecesCount != 10 {
+		t.Fatalf("expected 10 pieces left, got %d", piecesCount)
+	}
+	if crystalCount != 1 {
+		t.Fatalf("expected 1 modern crystal awarded in container 10, got %d", crystalCount)
+	}
+}
+
+func encodeSplitPayload(container uint32, slots ...int16) []byte {
+	w := protocol.NewWriter(6 + 2*len(slots))
+	w.WriteU32(container)
+	w.WriteU16(uint16(len(slots)))
+	for _, s := range slots {
+		w.WriteI16(s)
+	}
+	return w.Bytes()
+}
+
+func TestBoosterSplitItem(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "split_user", 0, 0, 0)
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 5, Uuid: "pet-active",
+		TemplateID: 4440004, Count: 1, Level: 1, CreateTime: 1700000000, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("Insert active pet: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 5, Uuid: "pet-h1",
+		TemplateID: 4100000, Count: 1, Level: 1, CreateTime: 1700000000, SlotNo: 1,
+	}); err != nil {
+		t.Fatalf("Insert h1 pet: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 5, Uuid: "pet-h2",
+		TemplateID: 4100900, Count: 1, Level: 1, CreateTime: 1700000000, SlotNo: 2,
+	}); err != nil {
+		t.Fatalf("Insert h2 pet: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 5, Uuid: "pet-locked",
+		TemplateID: 4100000, Count: 1, Level: 1, ExtFlag: 2, CreateTime: 1700000000, SlotNo: 3,
+	}); err != nil {
+		t.Fatalf("Insert locked pet: %v", err)
+	}
+
+	// Equip pet-active.
+	w166 := protocol.NewWriter(2 + len("pet-active"))
+	w166.WritePString("pet-active")
+	if res := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCBoosterEquip, w166.Bytes(), false, nil); res.ErrorMsg != "" {
+		t.Fatalf("equip failed: %s", res.ErrorMsg)
+	}
+
+	// Splitting equipped or locked booster must fail.
+	if res := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCSplitItem, encodeSplitPayload(5, 0), false, nil); res.ErrorMsg == "" {
+		t.Fatal("expected error splitting active booster")
+	}
+	if res := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCSplitItem, encodeSplitPayload(5, 3), false, nil); res.ErrorMsg == "" {
+		t.Fatal("expected error splitting locked booster")
+	}
+
+	// Split unequipped pet-h1 (slot 1 -> H1=4030001) and pet-h2 (slot 2 -> H2=4030002).
+	res := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCSplitItem, encodeSplitPayload(5, 1, 2), false, func(n int) int {
+		return n - 1 // always pick max (2 fragments each)
+	})
+	if res.ErrorMsg != "" {
+		t.Fatalf("split failed: %s", res.ErrorMsg)
+	}
+
+	var saw1103, saw1100, saw1104, saw1501 bool
+	for _, fr := range res.Frames {
+		if len(fr) < 4 {
+			continue
+		}
+		msgID := uint16(fr[2]) | uint16(fr[3])<<8
+		switch msgID {
+		case protocol.MsgSInventoryDelete:
+			saw1103 = true
+		case protocol.MsgSInventoryList:
+			saw1100 = true
+		case protocol.MsgSSettleAward:
+			saw1104 = true
+		case protocol.MsgSTip:
+			saw1501 = true
+		}
+	}
+	if !saw1103 || !saw1100 || !saw1104 || saw1501 {
+		t.Fatalf("expected S1103, S1100, S1104 without S1501 tip, got delete=%v list=%v award=%v tip=%v", saw1103, saw1100, saw1104, saw1501)
+	}
+
+	itemsAfter, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItemsByProfile: %v", err)
+	}
+	var h1Count, h2Count int32
+	for _, it := range itemsAfter {
+		if it.Uuid == "pet-h1" || it.Uuid == "pet-h2" {
+			t.Fatalf("expected split booster %s to be deleted", it.Uuid)
+		}
+		if it.Container == 3 && it.TemplateID == 4030001 {
+			h1Count += it.Count
+		}
+		if it.Container == 3 && it.TemplateID == 4030002 {
+			h2Count += it.Count
+		}
+	}
+	if h1Count != 2 || h2Count != 2 {
+		t.Fatalf("expected 2x 4030001 and 2x 4030002, got h1=%d h2=%d", h1Count, h2Count)
+	}
+}
+
+func TestBoosterFeedConsumesFullStack(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "feed_stack_user", 0, 0, 0)
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 5, Uuid: "pet-feed-stack",
+		TemplateID: 4440004, Count: 1, Level: 1, CreateTime: 1700000000, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("Insert pet: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 3, Uuid: "chip-stack-10",
+		TemplateID: 3700002, Count: 10, CreateTime: 1700000000, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("Insert chip stack: %v", err)
+	}
+
+	w156 := protocol.NewWriter(6)
+	w156.WriteI16(0)
+	w156.WriteI32(0)
+	res := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCBoosterFeed, w156.Bytes(), false, nil)
+	if res.ErrorMsg != "" {
+		t.Fatalf("C156 failed: %s", res.ErrorMsg)
+	}
+
+	itemsAfter, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItemsByProfile: %v", err)
+	}
+	var petItem *sqlcdb.InventoryItem
+	for i := range itemsAfter {
+		it := &itemsAfter[i]
+		if it.Uuid == "chip-stack-10" && it.Count > 0 {
+			t.Fatalf("expected entire chip stack to be consumed, remaining=%d", it.Count)
+		}
+		if it.Uuid == "pet-feed-stack" {
+			petItem = it
+		}
+	}
+	if petItem == nil {
+		t.Fatal("pet-feed-stack missing after feed")
+	}
+	if petItem.Level <= 1 {
+		t.Fatalf("expected pet level > 1 after consuming 10 chips, got level=%d", petItem.Level)
+	}
+
+	// Huge stack should stop consuming once pet reaches iLevelLimit.
+	itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": "4440004"})
+	if err != nil {
+		t.Fatalf("ItemTemplate 4440004: %v", err)
+	}
+	petRow, err := cat.TableRow("BoosterTemplate_table.xml", map[string]string{"nId": itemRow["iReuseA"]})
+	if err != nil {
+		t.Fatalf("BoosterTemplate %s: %v", itemRow["iReuseA"], err)
+	}
+	capLvl, _ := strconv.Atoi(petRow["iLevelLimit"])
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 3, Uuid: "chip-stack-huge",
+		TemplateID: 3700002, Count: 100000, CreateTime: 1700000001, SlotNo: 1,
+	}); err != nil {
+		t.Fatalf("Insert huge chip stack: %v", err)
+	}
+	w156Huge := protocol.NewWriter(6)
+	w156Huge.WriteI16(0)
+	w156Huge.WriteI32(1)
+	resHuge := economy.ApplyBoosterOp(ctx, pool, cat, clk, prof.ProfileID, protocol.MsgCBoosterFeed, w156Huge.Bytes(), false, nil)
+	if resHuge.ErrorMsg != "" {
+		t.Fatalf("C156 huge stack failed: %s", resHuge.ErrorMsg)
+	}
+	itemsHuge, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("ListInventoryItemsByProfile huge: %v", err)
+	}
+	var remainingHuge int32
+	var lvlAfter int16
+	var expAfter int32
+	for _, it := range itemsHuge {
+		if it.Uuid == "chip-stack-huge" {
+			remainingHuge = it.Count
+		}
+		if it.Uuid == "pet-feed-stack" {
+			lvlAfter = it.Level
+			expAfter = it.Exp
+		}
+	}
+	if int(lvlAfter) != capLvl || expAfter != 0 {
+		t.Fatalf("expected pet at cap=%d exp=0, got level=%d exp=%d", capLvl, lvlAfter, expAfter)
+	}
+	if remainingHuge <= 0 || remainingHuge >= 100000 {
+		t.Fatalf("expected partial consumption of huge stack, remaining=%d", remainingHuge)
 	}
 }

@@ -551,6 +551,70 @@ func TestCosmeticShopParity(t *testing.T) {
 			t.Fatalf("expected 0 eggs remaining after use-all, got %d", eggCountAfterAll)
 		}
 	})
+
+	t.Run("OpenVNTankEgg9055", func(t *testing.T) {
+		p := seedProfileForEconomy(t, ctx, pool, "player_vn_egg_9055", 0, 1000, 0)
+
+		// Seed 20x 2003503 (Trứng Tư Mã Ý), 1x 2003504 (Trứng Hoa Mộc Lan), 1x 2003506 (Trứng Chu Du).
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "vn-egg-2003503",
+			TemplateID: 2003503,
+			Count:      20,
+			SlotNo:     0,
+		})
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "vn-egg-2003504",
+			TemplateID: 2003504,
+			Count:      1,
+			SlotNo:     1,
+		})
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "vn-egg-2003506",
+			TemplateID: 2003506,
+			Count:      1,
+			SlotNo:     2,
+		})
+
+		// Open all 20x Trứng Tư Mã Ý.
+		res := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 0, 0), false)
+		if res.ErrorMsg != "" {
+			t.Fatalf("open 2003503 failed: %s", res.ErrorMsg)
+		}
+		// Open Trứng Hoa Mộc Lan & Trứng Chu Du.
+		if r2 := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 1, 1), false); r2.ErrorMsg != "" {
+			t.Fatalf("open 2003504 failed: %s", r2.ErrorMsg)
+		}
+		if r3 := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 2, 1), false); r3.ErrorMsg != "" {
+			t.Fatalf("open 2003506 failed: %s", r3.ErrorMsg)
+		}
+
+		itemsAfter, _ := q.ListInventoryItemsByProfile(ctx, p.ProfileID)
+		cardID, _, _ := cat.FindTankCardItem(10000098)
+		allowedTemplates := map[int32]bool{
+			2900074:       true, // Mảnh Tư Mã Ý
+			2003279:       true, // Mảnh Hoa Mộc Lan
+			2003505:       true, // Mảnh Chu Du
+			3000051:       true, // Topaz
+			3000001:       true, // Mảnh Sắt
+			3000147:       true, // Thủy Tinh Moonlight
+			3000148:       true, // Thạch Anh Mặt Trời
+			int32(cardID): true, // Thẻ Tank Tư Mã Ý (if duplicate)
+		}
+		for _, it := range itemsAfter {
+			if it.Uuid == "vn-egg-2003503" || it.Uuid == "vn-egg-2003504" || it.Uuid == "vn-egg-2003506" {
+				t.Fatalf("expected egg %s to be fully consumed, count=%d", it.Uuid, it.Count)
+			}
+			if !allowedTemplates[it.TemplateID] {
+				t.Fatalf("unexpected reward item template_id=%d count=%d", it.TemplateID, it.Count)
+			}
+		}
+	})
 }
 
 func encodeCosmeticUsePayloadWithCount(container uint32, slot int16, count int32) []byte {

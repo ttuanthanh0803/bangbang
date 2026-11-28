@@ -411,3 +411,60 @@ func TestPKGoldenBinaryAndStructureHPFilter(t *testing.T) {
 		t.Fatalf("turret damage = %d, want 500", pkBase.Stats[attacker.ID][modes.StatStructureDamage])
 	}
 }
+
+func TestEncodeSettlementWithAwards(t *testing.T) {
+	t.Parallel()
+	bmap := geometry.NewBattleMap(&geometry.MapData{ID: 19, Width: 1600, Height: 1200})
+	a, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "award-test", SceneID: 77, Mode: "pk_robo", MapID: 19, Map: bmap,
+		Clock: clock.NewFake(time.UnixMilli(1000)),
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	a1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, AcctID: 101, Camp: 1, Human: true, TankID: 10000001, TankLevel: 5,
+	})
+	a.AddActor(a1, 1000)
+
+	pk := modes.NewPKState(a, 1000)
+	pk.Stats[1][modes.StatExp] = 380
+	pk.Stats[1][modes.StatCoins] = 120
+
+	// nil awards MUST match EncodeSettlementWithRoomType byte-for-byte.
+	pNil := pk.EncodeSettlementWithAwards(a, "uuid-1", 2, nil, nil)
+	pLegacy := pk.EncodeSettlementWithRoomType(a, "uuid-1", 2, nil)
+	if !bytes.Equal(pNil.Payload, pLegacy.Payload) {
+		t.Fatalf("nil awards payload mismatch with EncodeSettlementWithRoomType")
+	}
+
+	awards := map[uint32]modes.PlayerSettleAwards{
+		101: {
+			HasAward: true,
+			Exp:      []modes.SettleGroup{{Type: 0, Value: 380}},
+			Coin:     []modes.SettleGroup{{Type: 0, Value: 120}},
+			TankExp:  []modes.SettleGroup{{Type: 0, Value: 255}},
+		},
+	}
+	pAw := pk.EncodeSettlementWithAwards(a, "uuid-1", 2, nil, awards)
+	// Header (21 bytes) + 1 row (113 fixed + 3*(2+8) vectors + 2 itemVec len + 5 evalPve = 150) + tail (41 + 6 = 47) = 218.
+	if len(pAw.Payload) != 218 {
+		t.Fatalf("award settlement payload len = %d, want 218", len(pAw.Payload))
+	}
+	row := pAw.Payload[21 : 21+150]
+	if row[106] != 1 {
+		t.Fatalf("m_bAward = %d, want 1", row[106])
+	}
+	// m_expVec: len=1, type=0, val=380
+	if binary.LittleEndian.Uint16(row[113:115]) != 1 || binary.LittleEndian.Uint32(row[119:123]) != 380 {
+		t.Fatalf("unexpected m_expVec bytes: %x", row[113:123])
+	}
+	// m_coinVec: len=1, type=0, val=120
+	if binary.LittleEndian.Uint16(row[123:125]) != 1 || binary.LittleEndian.Uint32(row[129:133]) != 120 {
+		t.Fatalf("unexpected m_coinVec bytes: %x", row[123:133])
+	}
+	// m_tankExpVec: len=1, type=0, val=255
+	if binary.LittleEndian.Uint16(row[133:135]) != 1 || binary.LittleEndian.Uint32(row[139:143]) != 255 {
+		t.Fatalf("unexpected m_tankExpVec bytes: %x", row[133:143])
+	}
+}

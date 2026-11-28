@@ -670,3 +670,321 @@ func TestRoomKickPlayerAndBotWithoutSlotNilPointerSafety(t *testing.T) {
 		t.Fatalf("expected occupant_changed error, got: %+v", knReply)
 	}
 }
+
+func TestOwnerCanStartWithoutReady(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock:       clk,
+		CodeFactory: func() int { return 100002 },
+	})
+	p1 := rooms.PeerProfile{
+		ProfileID: 30000901, CharUUID: "u1", Name: "Owner", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "tank-u1-a",
+	}
+	p2 := rooms.PeerProfile{
+		ProfileID: 30000902, CharUUID: "u2", Name: "Guest", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "tank-u2-a",
+	}
+	g1, err := hub.Register(p1)
+	if err != nil {
+		t.Fatalf("Register p1: %v", err)
+	}
+	g2, err := hub.Register(p2)
+	if err != nil {
+		t.Fatalf("Register p2: %v", err)
+	}
+
+	view, err := hub.Create(p1.ProfileID, g1, rooms.RoomConfig{MapID: 101, Mode: 1, Camp: 1}, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	camp2 := 2
+	if _, err := hub.Join(p2.ProfileID, g2, view.Code, &camp2); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	// Owner explicitly unreadies; guest readies.
+	unready := false
+	reqUnready := rooms.RoomsV1Request{V: 1, RequestID: "owner-unready", Action: "ready", Ready: &unready}
+	if rep, err := hub.Command(p1.ProfileID, g1, reqUnready, nil, nil, nil); err != nil || !rep.OK {
+		t.Fatalf("owner unready: %+v err=%v", rep, err)
+	}
+	ready := true
+	reqReady := rooms.RoomsV1Request{V: 1, RequestID: "guest-ready", Action: "ready", Ready: &ready}
+	if rep, err := hub.Command(p2.ProfileID, g2, reqReady, nil, nil, nil); err != nil || !rep.OK {
+		t.Fatalf("guest ready: %+v err=%v", rep, err)
+	}
+
+	// Owner can still begin selection without being marked ready.
+	if _, err := hub.BeginSelection(p1.ProfileID, g1); err != nil {
+		t.Fatalf("BeginSelection failed when owner not ready: %v", err)
+	}
+}
+
+func TestRoomFreelyMapSelectPasswordAndBotCampSwap(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock:       clk,
+		CodeFactory: func() int { return 200001 },
+	})
+
+	p1 := rooms.PeerProfile{
+		ProfileID: 30001001, CharUUID: "f1", Name: "Host", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "t-f1",
+	}
+	g1, err := hub.Register(p1)
+	if err != nil {
+		t.Fatalf("Register p1: %v", err)
+	}
+
+	cfg, specs := rooms.BuildBotSpecs(bots.RoomScopeCustom, 1200, bots.DefaultSetup(), nil, "Tu Do")
+	cfg.RoomType = 1
+	cfg.MaxPlayers = 10
+	cfg.MinPlayers = 2
+	cfg.MapID = 0
+	cfg.RandomMap = true
+	cfg.Password = 1234
+	view, err := hub.Create(p1.ProfileID, g1, cfg, specs)
+	if err != nil {
+		t.Fatalf("Create ROOM_FREELY: %v", err)
+	}
+	if view.RoomType != 1 || view.MaxPlayers != 10 || !view.HasPassword || view.BotCount != 9 {
+		t.Fatalf("unexpected ROOM_FREELY view: %+v", view)
+	}
+
+	// Password check: 0 prompts, wrong errors, 1234 succeeds.
+	needPrompt, _, _, _, err := hub.CheckJoinAccess(view.Code, 0)
+	if !needPrompt || err != nil {
+		t.Fatalf("CheckJoinAccess(0) = needPrompt=%v err=%v", needPrompt, err)
+	}
+	if _, _, _, _, err := hub.CheckJoinAccess(view.Code, 9999); err == nil {
+		t.Fatal("expected wrong_password error for 9999")
+	}
+	if needPrompt, _, _, _, err := hub.CheckJoinAccess(view.Code, 1234); needPrompt || err != nil {
+		t.Fatalf("CheckJoinAccess(1234) = needPrompt=%v err=%v", needPrompt, err)
+	}
+
+	// Camp switch in full 5v5 bot room swaps a Camp 2 bot into Camp 1 instead of deleting it.
+	camp2 := 2
+	rev := view.Revision
+	rep, err := hub.Command(p1.ProfileID, g1, rooms.RoomsV1Request{
+		V: 1, RequestID: "swap-camp", Action: "team", Camp: &camp2, Revision: &rev,
+	}, nil, nil, nil)
+	if err != nil || !rep.OK {
+		t.Fatalf("team swap failed: %+v err=%v", rep, err)
+	}
+	if rep.Room.BotCount != 9 {
+		t.Fatalf("BotCount after camp swap = %d, want 9 (bot should swap back to old slot)", rep.Room.BotCount)
+	}
+
+	// SetMap specific + 0 (random).
+	rd, err := hub.SetMap(p1.ProfileID, g1, 14)
+	if err != nil || rd.View.MapID != 14 || rd.Config.ModeKey != "base_ruins" {
+		t.Fatalf("SetMap(14) = %+v err=%v", rd.Config, err)
+	}
+	rd, err = hub.SetMap(p1.ProfileID, g1, 0)
+	if err != nil || rd.View.MapID != 0 || !rd.Config.RandomMap {
+		t.Fatalf("SetMap(0) = %+v err=%v", rd.Config, err)
+	}
+}
+
+func TestRoomPvPPartyAndMatchmakingQueue(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	var nextCode atomic.Int32
+	nextCode.Store(300000)
+	hub := rooms.NewHub(rooms.HubConfig{
+		Clock:       clk,
+		PvPWait:     2 * time.Second,
+		CodeFactory: func() int { return int(nextCode.Add(1)) },
+	})
+
+	p1 := rooms.PeerProfile{
+		ProfileID: 30001101, CharUUID: "p1", Name: "P1", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "t-p1", BattleMode: 1 << 2, // MODE_OCCUPY
+	}
+	p2 := rooms.PeerProfile{
+		ProfileID: 30001102, CharUUID: "p2", Name: "P2", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "t-p2", BattleMode: 1 << 2, // MODE_OCCUPY
+	}
+	g1, _ := hub.Register(p1)
+	g2, _ := hub.Register(p2)
+
+	// p1 creates a 5-slot ROOM_PVP party room (Camp 1 only, 0 bots).
+	view, err := hub.Create(p1.ProfileID, g1, rooms.RoomConfig{
+		Name: "Party PvP", RoomType: 2, MaxPlayers: 5, MinPlayers: 1, RandomMap: true, PartyRoom: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Create ROOM_PVP: %v", err)
+	}
+	if view.MaxPlayers != 5 || view.BotCount != 0 {
+		t.Fatalf("unexpected party room view: %+v", view)
+	}
+	// Map editing & camp switching must be rejected in party room.
+	if _, err := hub.SetMap(p1.ProfileID, g1, 19); err == nil {
+		t.Fatal("expected SetMap to fail in ROOM_PVP party room")
+	}
+	camp2 := 2
+	if _, err := hub.Join(p2.ProfileID, g2, view.Code, &camp2); err == nil {
+		t.Fatal("expected Join camp 2 to fail in ROOM_PVP party room")
+	}
+
+	// p1 queues party, p2 queues solo -> compatible MODE_OCCUPY matches immediately!
+	if _, err := hub.EnqueuePvP(p1.ProfileID, g1); err != nil {
+		t.Fatalf("EnqueuePvP p1: %v", err)
+	}
+	// Queued party room must be hidden from hall browser and reject direct joins.
+	if listed := hub.ListRooms(); len(listed) != 0 {
+		t.Fatalf("expected queued party room to be excluded from ListRooms, got %+v", listed)
+	}
+	if _, err := hub.Join(p2.ProfileID, g2, view.Code, nil); err == nil {
+		t.Fatal("expected Join to reject a party room currently in PvP queue")
+	}
+	if _, err := hub.EnqueuePvP(p2.ProfileID, g2); err != nil {
+		t.Fatalf("EnqueuePvP p2: %v", err)
+	}
+	groups := hub.ClaimPvPGroups()
+	if len(groups) != 1 || len(groups[0].Team1IDs) != 1 || len(groups[0].Team2IDs) != 1 {
+		t.Fatalf("unexpected ClaimPvPGroups: %+v", groups)
+	}
+	botPool := rooms.BuildPvPMatchBotSpecs(nil, 42)
+	rdMatch, err := hub.CreatePvPMatch(groups[0].ReservationID, botPool)
+	if err != nil {
+		t.Fatalf("CreatePvPMatch: %v", err)
+	}
+	if rdMatch.View.Phase != rooms.PhaseSelecting || len(rdMatch.Bots) != 8 || len(rdMatch.Members) != 2 {
+		t.Fatalf("unexpected match state: phase=%s bots=%d members=%d", rdMatch.View.Phase, len(rdMatch.Bots), len(rdMatch.Members))
+	}
+	info, ok := rooms.LookupPvPMap(rdMatch.View.MapID)
+	if !ok || info.BattleMode != 2 {
+		t.Fatalf("expected MODE_OCCUPY map, got map=%d info=%+v", rdMatch.View.MapID, info)
+	}
+
+	// EndBattle strips ephemeral bots & guest p2, restoring p1's clean 5-slot party room.
+	afterView, err := hub.EndBattle(rdMatch.View.RoomID)
+	if err != nil || afterView == nil {
+		t.Fatalf("EndBattle: %v", err)
+	}
+	if afterView.HumanCount != 1 || afterView.BotCount != 0 || afterView.MapID != 0 {
+		t.Fatalf("party room not restored cleanly: %+v", afterView)
+	}
+	if _, inRoom := hub.RoomFor(p2.ProfileID); inRoom {
+		t.Fatal("expected ephemeral guest p2 to be detached after EndBattle")
+	}
+
+	// Solo ephemeral ROOM_PVP match: hidden from ListRooms, and Detach during PhaseSelecting closes it cleanly.
+	p3 := rooms.PeerProfile{
+		ProfileID: 30001103, CharUUID: "p3", Name: "P3", Level: 36,
+		TankID: 10000001, TankLevel: 5, SelectedTankUUID: "t-p3", BattleMode: 1,
+	}
+	g3, _ := hub.Register(p3)
+	if _, err := hub.EnqueuePvP(p3.ProfileID, g3); err != nil {
+		t.Fatalf("EnqueuePvP p3: %v", err)
+	}
+	clk.Advance(3 * time.Second)
+	soloGroups := hub.ClaimPvPGroups()
+	if len(soloGroups) != 1 {
+		t.Fatalf("expected 1 solo PvP reservation, got %+v", soloGroups)
+	}
+	rdSolo, err := hub.CreatePvPMatch(soloGroups[0].ReservationID, rooms.BuildPvPMatchBotSpecs(nil, 7))
+	if err != nil {
+		t.Fatalf("CreatePvPMatch solo: %v", err)
+	}
+	if listed := hub.ListRooms(); len(listed) != 1 || listed[0].RoomID != view.RoomID {
+		t.Fatalf("expected only waiting party room in ListRooms, got %+v", listed)
+	}
+	hub.Detach(p3.ProfileID, g3, "left")
+	if _, exists := hub.RoomData(rdSolo.View.RoomID); exists {
+		t.Fatal("expected ephemeral ROOM_PVP match to close on Detach during PhaseSelecting")
+	}
+}
+
+func TestAdjustMaxPlayersAndBotDeltaEvents(t *testing.T) {
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	hub := rooms.NewHub(rooms.HubConfig{Clock: clk})
+	p1 := rooms.PeerProfile{ProfileID: 30002001, CharUUID: "p1", Name: "P1", Level: 10, TankID: 10000001, TankLevel: 1}
+	p2 := rooms.PeerProfile{ProfileID: 30002002, CharUUID: "p2", Name: "P2", Level: 10, TankID: 10000001, TankLevel: 1}
+	p3 := rooms.PeerProfile{ProfileID: 30002003, CharUUID: "p3", Name: "P3", Level: 10, TankID: 10000001, TankLevel: 1}
+	g1, _ := hub.Register(p1)
+	g2, _ := hub.Register(p2)
+	g3, _ := hub.Register(p3)
+
+	// Create 10-player custom room, close down to 2 players (1 per camp).
+	view, err := hub.Create(p1.ProfileID, g1, rooms.RoomConfig{
+		Name: "CloseSlot", MapID: 19, Mode: 3, RoomType: 1, MaxPlayers: 10, MinPlayers: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		rd, aErr := hub.AdjustMaxPlayers(p1.ProfileID, g1, true)
+		if aErr != nil {
+			t.Fatalf("AdjustMaxPlayers(close %d): %v", i, aErr)
+		}
+		if rd.View.MaxPlayers != 10-(i+1)*2 {
+			t.Fatalf("MaxPlayers = %d, want %d", rd.View.MaxPlayers, 10-(i+1)*2)
+		}
+	}
+	// Cannot close below MinPlayers=2.
+	if _, err := hub.AdjustMaxPlayers(p1.ProfileID, g1, true); err == nil {
+		t.Fatal("expected error closing below MinPlayers")
+	}
+	// p2 joins camp 2 (allowed), p3 cannot join camp 1 or 2 because slots are closed.
+	camp2 := 2
+	if _, err := hub.Join(p2.ProfileID, g2, view.Code, &camp2); err != nil {
+		t.Fatalf("p2 Join camp 2: %v", err)
+	}
+	if _, err := hub.Join(p3.ProfileID, g3, view.Code, nil); err == nil {
+		t.Fatal("expected p3 Join to fail when slots are closed")
+	}
+	// Open 2 slots -> p3 can now join.
+	if rd, err := hub.AdjustMaxPlayers(p1.ProfileID, g1, false); err != nil || rd.View.MaxPlayers != 4 {
+		t.Fatalf("AdjustMaxPlayers(open): rd=%+v err=%v", rd.View, err)
+	}
+	if _, err := hub.Join(p3.ProfileID, g3, view.Code, nil); err != nil {
+		t.Fatalf("p3 Join after open: %v", err)
+	}
+	// Drain prior events, then test add_bot / remove_bot emit bot AccountID.
+	_, _ = hub.DrainEvents(p1.ProfileID, g1, 128)
+	rev := 0
+	if rd, ok := hub.RoomData(view.RoomID); ok {
+		rev = rd.View.Revision
+	}
+	c2 := 2
+	lvl := 1
+	botSpec := &rooms.BotSpec{
+		AccountID: 39000001, CharUUID: "bot1", Name: "Bot1", Level: 10, TankID: 10000001, TankLevel: 1, Camp: 2, Side: "enemies",
+	}
+	reply, err := hub.Command(p1.ProfileID, g1, rooms.RoomsV1Request{
+		V: 1, RequestID: "add-bot-1", Action: "add_bot", Camp: &c2, Level: &lvl, Revision: &rev,
+	}, nil, nil, botSpec)
+	if err != nil || !reply.OK {
+		t.Fatalf("add_bot: reply=%+v err=%v", reply, err)
+	}
+	evs, _ := hub.DrainEvents(p1.ProfileID, g1, 128)
+	var addedBotID int64
+	for _, ev := range evs {
+		if ev.Kind == "room_changed" && ev.Reason == "bot_added" {
+			addedBotID = ev.AccountID
+		}
+	}
+	if addedBotID <= 0 || addedBotID == p1.ProfileID {
+		t.Fatalf("expected bot_added AccountID to be bot ID, got %d", addedBotID)
+	}
+	rev++
+	reply, err = hub.Command(p1.ProfileID, g1, rooms.RoomsV1Request{
+		V: 1, RequestID: "rm-bot-1", Action: "remove_bot", ExpectedAccountID: &addedBotID, Revision: &rev,
+	}, nil, nil, nil)
+	if err != nil || !reply.OK {
+		t.Fatalf("remove_bot: reply=%+v err=%v", reply, err)
+	}
+	evs, _ = hub.DrainEvents(p1.ProfileID, g1, 128)
+	var removedBotID int64
+	for _, ev := range evs {
+		if ev.Kind == "room_changed" && ev.Reason == "bot_removed" {
+			removedBotID = ev.AccountID
+		}
+	}
+	if removedBotID != addedBotID {
+		t.Fatalf("expected bot_removed AccountID=%d, got %d", addedBotID, removedBotID)
+	}
+}

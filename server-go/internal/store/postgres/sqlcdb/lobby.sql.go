@@ -40,7 +40,7 @@ INSERT INTO profiles (
     $12, $13, $14, $15, $16, $17,
     $18, $19, $20, $21, $22, $23
 )
-RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at
+RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
 `
 
 type CreateProfileParams struct {
@@ -122,12 +122,23 @@ func (q *Queries) CreateProfile(ctx context.Context, arg CreateProfileParams) (P
 		&i.PresentPoint,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
 	)
 	return i, err
 }
 
 const getProfileByID = `-- name: GetProfileByID :one
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
 FROM profiles
 WHERE profile_id = $1
 `
@@ -161,12 +172,23 @@ func (q *Queries) GetProfileByID(ctx context.Context, profileID int64) (Profile,
 		&i.PresentPoint,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
 	)
 	return i, err
 }
 
 const getProfileByUUID = `-- name: GetProfileByUUID :one
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
 FROM profiles
 WHERE char_uuid = $1
 `
@@ -200,12 +222,23 @@ func (q *Queries) GetProfileByUUID(ctx context.Context, charUuid string) (Profil
 		&i.PresentPoint,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
 	)
 	return i, err
 }
 
 const getProfileByUsername = `-- name: GetProfileByUsername :one
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
 FROM profiles
 WHERE username = $1
 `
@@ -239,6 +272,17 @@ func (q *Queries) GetProfileByUsername(ctx context.Context, username string) (Pr
 		&i.PresentPoint,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
 	)
 	return i, err
 }
@@ -538,7 +582,7 @@ func (q *Queries) ListProfileSettingsByProfile(ctx context.Context, profileID in
 }
 
 const listProfiles = `-- name: ListProfiles :many
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
 FROM profiles
 ORDER BY profile_id ASC
 `
@@ -578,6 +622,17 @@ func (q *Queries) ListProfiles(ctx context.Context) ([]Profile, error) {
 			&i.PresentPoint,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Exp,
+			&i.VipExpiresAt,
+			&i.SuperVipExpiresAt,
+			&i.VipPoints,
+			&i.VipDailyGiftDate,
+			&i.VipClaimedLevelGifts,
+			&i.VipPointsToday,
+			&i.VipPointsDate,
+			&i.VipDecayDate,
+			&i.VipThewDate,
+			&i.GoldenPool,
 		); err != nil {
 			return nil, err
 		}

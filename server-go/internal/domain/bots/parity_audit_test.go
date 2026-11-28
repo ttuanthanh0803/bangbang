@@ -357,3 +357,92 @@ func TestNavigationObstaclesHazardsAndEngagementParity(t *testing.T) {
 	// Sanity check unused import guard.
 	_ = apd.Decimal{}
 }
+
+func TestEliteTargetSelectionAndLegacyContactParity(t *testing.T) {
+	cat := loadCatalogForBots(t)
+	bm, err := geometry.LoadBattleMap(cat, 19)
+	if err != nil {
+		t.Fatalf("LoadBattleMap(19): %v", err)
+	}
+	fc := clock.NewFake(time.Date(2026, 11, 24, 14, 0, 0, 0, time.UTC))
+	nowMS := fc.NowMillis()
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "parity-target-test", SceneID: 42, Mode: "pk", MapID: 19, Map: bm,
+		Catalog: cat, Clock: fc, RNG: pycompat.NewPythonRandom(99, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+
+	spawn1 := bm.Spawn(1, 0, false)
+	bot := newTestActor(t, cat, 1, 10000001, 1, spawn1) // IronMan
+	ar.AddActor(bot, nowMS)
+
+	ctrl := bots.NewController(ar, bots.PolicyElite, nil)
+	brain := ctrl.BrainOfOrDefault(bot.ID)
+
+	var obsDL arena.Deadline
+	obsDL.Set(nowMS - 200)
+
+	// Create 3 candidate targets:
+	// Target 1: normal tank at (spawn1.X + 200, spawn1.Y), HP 0.8
+	// Target 2: low HP tank (HP 0.2) at (spawn1.X + 220, spawn1.Y)
+	// Target 3: guarded tank with EliteGuarded at (spawn1.X + 150, spawn1.Y), HP 0.5
+	cands := []bots.ContactSample{
+		{
+			ID: 10, Generation: 1,
+			Pos: geometry.Point{X: float64(spawn1.X + 200), Y: float64(spawn1.Y)},
+			HP:  0.8, ObservedAt: obsDL,
+		},
+		{
+			ID: 20, Generation: 1,
+			Pos: geometry.Point{X: float64(spawn1.X + 220), Y: float64(spawn1.Y)},
+			HP:  0.2, ObservedAt: obsDL,
+		},
+		{
+			ID: 30, Generation: 1,
+			Pos:          geometry.Point{X: float64(spawn1.X + 150), Y: float64(spawn1.Y)},
+			HP:           0.5,
+			EliteGuarded: true,
+			ObservedAt:   obsDL,
+		},
+	}
+
+	// Target 2 should be selected because of the low HP bonus (-140) despite being slightly further away.
+	best := bots.SelectEliteTargetForTest(ar, bot, brain, cands, nil, nil, nowMS)
+	if best.ID != 20 {
+		t.Fatalf("expected low-HP target 20 selected, got %d", best.ID)
+	}
+	if !brain.HasTarget || brain.TargetID != 20 {
+		t.Fatalf("expected brain.TargetID = 20, got %d", brain.TargetID)
+	}
+	if brain.EliteTargetUntil.AtMS != nowMS+650 {
+		t.Fatalf("expected EliteTargetUntil = %d, got %d", nowMS+650, brain.EliteTargetUntil.AtMS)
+	}
+
+	// Verify localLegacyMap triggers "legacy_contact" micro policy on Map 19.
+	enemyActor := newTestActor(t, cat, 20, 10000019, 2, geometry.IntPoint{X: spawn1.X + 220, Y: spawn1.Y})
+	ar.AddActor(enemyActor, nowMS)
+	brain.Observations = cands
+	ctrl.Tick(ar, nowMS)
+
+	br, ok := ctrl.BrainOf(bot.ID)
+	if !ok {
+		t.Fatal("expected brain initialized for bot")
+	}
+	if br.EliteMicroPolicy != "legacy_contact" {
+		t.Fatalf("expected EliteMicroPolicy = 'legacy_contact' on Map 19 with mature contacts, got %q", br.EliteMicroPolicy)
+	}
+
+	// Verify Pea Shooter photosynthesis cancels synchronously on walk step.
+	peaBot := newTestActor(t, cat, 5, 10000033, 1, geometry.IntPoint{X: spawn1.X, Y: spawn1.Y + 200})
+	ar.AddActor(peaBot, nowMS)
+	peaBrain := ctrl.BrainOfOrDefault(peaBot.ID)
+	peaBrain.SetGoal(geometry.Point{X: float64(spawn1.X + 100), Y: float64(spawn1.Y + 200)})
+
+	// Advance time and check walk step
+	ctrl.WalkForTest(ar, peaBot, peaBrain, peaBrain.Goal, nowMS)
+	if peaBot.Motion == nil {
+		t.Fatal("expected Pea bot to begin motion")
+	}
+}

@@ -33,6 +33,8 @@ const (
 	StatAssists         = 3
 	StatDamageDealt     = 6
 	StatStructureDamage = 7
+	StatExp             = 10
+	StatCoins           = 11
 	StatDamageTaken     = 13
 )
 
@@ -41,6 +43,20 @@ type RankDeltaInfo struct {
 	Old     int16
 	New     int16
 	Section uint8
+}
+
+// SettleGroup encodes one Sixcube SettleGroup (<ii: m_type, m_value).
+type SettleGroup struct {
+	Type  int32 // 0 = BATTLE_ST_BASE
+	Value int32
+}
+
+// PlayerSettleAwards holds per-account settle vectors and m_bAward flag for S1708 TankSettleInfo.
+type PlayerSettleAwards struct {
+	HasAward bool
+	Exp      []SettleGroup
+	Coin     []SettleGroup
+	TankExp  []SettleGroup
 }
 
 // DamageCredit records the last damage timestamp by an attacker on a victim for assist tracking.
@@ -400,6 +416,12 @@ func (pk *PKState) ResolveWinner(a *arena.Arena, escort *EscortState, nowMS int6
 		escort = pk.Escort
 	}
 	if a.MapID == 70 {
+		if escort != nil && escort.BasePct[1] != escort.BasePct[2] {
+			if escort.BasePct[1] > escort.BasePct[2] {
+				return 1
+			}
+			return 2
+		}
 		var p1, p2 float64
 		var have1, have2 bool
 		if escort != nil {
@@ -483,8 +505,22 @@ func (pk *PKState) Finish(a *arena.Arena, matchUUID string, ranked bool, rankRes
 // FinishWithEscort transitions the match into terminal settled state using an explicit EscortState
 // for Map 70 cart-progress tie-breaking, and builds S1708.
 func (pk *PKState) FinishWithEscort(a *arena.Arena, escort *EscortState, matchUUID string, ranked bool, rankResults map[uint32]RankDeltaInfo, nowMS int64) arena.Packet {
+	roomType := uint8(2)
+	if ranked {
+		roomType = 9
+	}
+	return pk.FinishWithEscortRoomType(a, escort, matchUUID, roomType, rankResults, nowMS)
+}
+
+// FinishWithEscortRoomType finalizes match state and encodes S1708 with explicit roomType (1=freely, 2=pvp, 9=ranked).
+func (pk *PKState) FinishWithEscortRoomType(a *arena.Arena, escort *EscortState, matchUUID string, roomType uint8, rankResults map[uint32]RankDeltaInfo, nowMS int64) arena.Packet {
+	return pk.FinishWithEscortAndAwards(a, escort, matchUUID, roomType, rankResults, nil, nowMS)
+}
+
+// FinishWithEscortAndAwards finalizes match state and encodes S1708 with explicit roomType and per-account award vectors.
+func (pk *PKState) FinishWithEscortAndAwards(a *arena.Arena, escort *EscortState, matchUUID string, roomType uint8, rankResults map[uint32]RankDeltaInfo, awards map[uint32]PlayerSettleAwards, nowMS int64) arena.Packet {
 	if pk.Finished {
-		return pk.EncodeSettlement(a, matchUUID, ranked, rankResults)
+		return pk.EncodeSettlementWithAwards(a, matchUUID, roomType, rankResults, awards)
 	}
 	pk.Finished = true
 	maxElapsed := int64(0)
@@ -509,7 +545,7 @@ func (pk *PKState) FinishWithEscort(a *arena.Arena, escort *EscortState, matchUU
 		actor.Position = geometry.IntPoint{X: int(pycompat.Round(pos.X)), Y: int(pycompat.Round(pos.Y))}
 		actor.Motion = nil
 	}
-	return pk.EncodeSettlement(a, matchUUID, ranked, rankResults)
+	return pk.EncodeSettlementWithAwards(a, matchUUID, roomType, rankResults, awards)
 }
 
 // ScorePackets encodes S1710/S1731/S1733 (+S1736 alive count for Death Mode) and S1561 scoreboard.
@@ -604,6 +640,33 @@ func (pk *PKState) EncodeScoreboard(a *arena.Arena) arena.Packet {
 
 // EncodeSettlement encodes MsgSBattleSettlement (1708) matching pk_rules.settlement.
 func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked bool, rankResults map[uint32]RankDeltaInfo) arena.Packet {
+	roomType := uint8(2)
+	if ranked {
+		roomType = 9
+	}
+	return pk.EncodeSettlementWithRoomType(a, matchUUID, roomType, rankResults)
+}
+
+// EncodeSettlementWithRoomType encodes MsgSBattleSettlement (1708) with explicit m_roomType.
+func (pk *PKState) EncodeSettlementWithRoomType(a *arena.Arena, matchUUID string, roomType uint8, rankResults map[uint32]RankDeltaInfo) arena.Packet {
+	return pk.EncodeSettlementWithAwards(a, matchUUID, roomType, rankResults, nil)
+}
+
+func appendSettleGroupVec(dst []byte, vec []SettleGroup) []byte {
+	var hdr [2]byte
+	binary.LittleEndian.PutUint16(hdr[:], uint16(len(vec)))
+	dst = append(dst, hdr[:]...)
+	for _, g := range vec {
+		var item [8]byte
+		binary.LittleEndian.PutUint32(item[0:4], uint32(g.Type))
+		binary.LittleEndian.PutUint32(item[4:8], uint32(g.Value))
+		dst = append(dst, item[:]...)
+	}
+	return dst
+}
+
+// EncodeSettlementWithAwards encodes MsgSBattleSettlement (1708) with explicit m_roomType and per-account SettleGroup vectors.
+func (pk *PKState) EncodeSettlementWithAwards(a *arena.Arena, matchUUID string, roomType uint8, rankResults map[uint32]RankDeltaInfo, awards map[uint32]PlayerSettleAwards) arena.Packet {
 	if matchUUID == "" {
 		matchUUID = fmt.Sprintf("local-pk-%d", a.SceneID)
 	}
@@ -614,8 +677,8 @@ func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked boo
 		}
 	}
 
-	const rowLen = 126
-	rows := make([]byte, 0, len(pk.ActorOrder)*rowLen)
+	const fixedPrefixLen = 113
+	rows := make([]byte, 0, len(pk.ActorOrder)*126)
 	rowCount := 0
 	for _, id := range pk.ActorOrder {
 		actor, ok := a.Actor(id)
@@ -623,7 +686,11 @@ func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked boo
 		if !ok || st == nil {
 			continue
 		}
-		row := make([]byte, rowLen)
+		var aw PlayerSettleAwards
+		if awards != nil {
+			aw = awards[actor.AcctID]
+		}
+		row := make([]byte, fixedPrefixLen)
 		binary.LittleEndian.PutUint32(row[0:4], actor.AcctID)
 		binary.LittleEndian.PutUint32(row[4:8], uint32(actor.TankID))
 		binary.LittleEndian.PutUint16(row[8:10], 21)
@@ -638,8 +705,10 @@ func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked boo
 		binary.LittleEndian.PutUint16(row[96:98], uint16(rInfo.Old))
 		binary.LittleEndian.PutUint16(row[98:100], uint16(rInfo.New))
 		// 1 int32 (0) at [102..106]
-		// 7 uint8 at [106..113]: 0, winner==camp, !human, section, level, campCount, camp
-		row[106] = 0
+		// 7 uint8 at [106..113]: m_bAward, winner==camp, !human, section, level, campCount, camp
+		if aw.HasAward {
+			row[106] = 1
+		}
 		if pk.Winner == actor.Camp && pk.Winner != 0 {
 			row[107] = 1
 		}
@@ -652,15 +721,19 @@ func (pk *PKState) EncodeSettlement(a *arena.Arena, matchUUID string, ranked boo
 			row[111] = campCounts[actor.Camp]
 		}
 		row[112] = uint8(actor.Camp)
-		// 4 uint16 (0) at [113..121]
-		// 5 uint8 (0) at [121..126]
+
+		row = appendSettleGroupVec(row, aw.Exp)
+		row = appendSettleGroupVec(row, aw.Coin)
+		row = appendSettleGroupVec(row, aw.TankExp)
+		// m_itemVec length (uint16 = 0) + PVE_Evaluation_Result (5 uint8 = 0)
+		row = append(row, 0, 0, 0, 0, 0, 0, 0)
 		rows = append(rows, row...)
 		rowCount++
 	}
 
-	modeFlag := uint8(2)
-	if ranked {
-		modeFlag = 9
+	modeFlag := roomType
+	if modeFlag == 0 {
+		modeFlag = 2
 	}
 	outcomeCode := uint8(1)
 	if pk.Winner == 0 {

@@ -22,11 +22,14 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/auth"
 	"github.com/bangbang/server-go/internal/app/battle"
+	"github.com/bangbang/server-go/internal/app/chat"
 	"github.com/bangbang/server-go/internal/app/economy"
+	"github.com/bangbang/server-go/internal/app/quest"
 	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/tanks"
+	"github.com/bangbang/server-go/internal/domain/vip"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/session"
@@ -58,7 +61,16 @@ type Service struct {
 	shopSessions      map[*session.ClientSession]*economy.ShopSession
 	peerSessions      map[int64]*session.ClientSession
 	peerGens          map[int64]string
-	chatSessions      map[int64]*session.ClientSession
+	hallWatchers      map[int64]bool
+	chatSvc           *chat.Service
+	friendSvc         *economy.FriendService
+	soloPvERooms      map[int64]int
+	postBattleRooms   map[int64]postBattleInfo
+}
+
+type postBattleInfo struct {
+	sceneID  uint32
+	roomType uint8
 }
 
 // NewService constructs a lobby Service.
@@ -103,9 +115,9 @@ func NewService(
 		connTokens:     make(map[*session.ClientSession]uint32),
 		finalSyncs:     make(map[*session.ClientSession]bool),
 		shopSessions:   make(map[*session.ClientSession]*economy.ShopSession),
-		peerSessions:   make(map[int64]*session.ClientSession),
-		peerGens:       make(map[int64]string),
-		chatSessions:   make(map[int64]*session.ClientSession),
+		peerSessions:     make(map[int64]*session.ClientSession),
+		peerGens:         make(map[int64]string),
+		postBattleRooms:  make(map[int64]postBattleInfo),
 	}
 	svc.roomHub = rooms.NewHub(rooms.HubConfig{
 		Clock:         clk,
@@ -118,12 +130,48 @@ func NewService(
 		Sink:           svc.deliverBattleFrames,
 		OnSharedFinish: svc.handleSharedMatchFinish,
 	})
+	svc.chatSvc = chat.NewService(chat.Config{
+		Pool:    pool,
+		Clock:   clk,
+		Logger:  logger,
+		Rooms:   &roomChatDirectory{svc: svc, hub: svc.roomHub},
+		Battles: svc.battleMgr,
+		SendGateFrames: func(profileID int64, frames [][]byte) {
+			svc.connMu.Lock()
+			peerCS := svc.peerSessions[profileID]
+			svc.connMu.Unlock()
+			if peerCS != nil {
+				_ = svc.sendFrames(peerCS, frames)
+			}
+		},
+		OnBugleUsed: func(ctx context.Context, profileID int64, channel int32) {
+			_ = quest.RecordEvent(ctx, svc.pool, svc.catalog, svc.clk, profileID, quest.Event{
+				Kind:  quest.CheckBugleUse,
+				Param: int(channel),
+				Delta: 1,
+			})
+			svc.connMu.Lock()
+			peerCS := svc.peerSessions[profileID]
+			svc.connMu.Unlock()
+			svc.pushQuestChanged(ctx, peerCS, profileID)
+		},
+	})
+	svc.friendSvc = economy.NewFriendService(pool, clk, svc.friendPresence)
+	svc.chatSvc.SetBlocks(svc.friendSvc)
 	return svc
+}
+
+// ChatService returns the service's chat coordinator.
+func (s *Service) ChatService() *chat.Service {
+	return s.chatSvc
 }
 
 // SetSessionCleanupRegistrar injects wsbridge.Handler.RegisterCleanup without circular imports.
 func (s *Service) SetSessionCleanupRegistrar(fn func(cs *session.ClientSession, cb func())) {
 	s.cleanupReg = fn
+	if s.chatSvc != nil {
+		s.chatSvc.SetCleanupRegistrar(fn)
+	}
 }
 
 // TokenOwner implements wsbridge.SessionLookup.
@@ -300,11 +348,15 @@ func (s *Service) handleGATE(
 		if err != nil {
 			return err
 		}
+		batch = append(batch, s.questChangedBytes(ctx, boundProfile)...)
 		return cs.Send(batch)
 
 	case protocol.MsgCClientReady:
 		if !bound {
 			return errors.New("missing bound profile")
+		}
+		if s.pool != nil {
+			_, _ = economy.CleanupExpiredSkins(ctx, s.pool, s.catalog, boundProfile, s.clk.Now().Unix())
 		}
 		snap, err := s.loadSnapshot(ctx, boundProfile)
 		if err != nil {
@@ -318,11 +370,26 @@ func (s *Service) handleGATE(
 			if bf, bErr := economy.BoosterLoginFrames(ctx, q, boundProfile); bErr == nil {
 				snap.C72ExtraFrames = append(snap.C72ExtraFrames, bf...)
 			}
+			if sf, sErr := economy.BuildSkinChipLoginFrame(ctx, q, boundProfile); sErr == nil && len(sf) > 0 {
+				snap.C72ExtraFrames = append(snap.C72ExtraFrames, sf)
+			}
 		}
 		batch, err := BuildC72Batch(s.catalog, snap)
 		if err != nil {
 			return err
 		}
+		var pveProg modes.PvEProgress
+		if snap.PvEProgress != nil {
+			pveProg = *snap.PvEProgress
+		}
+		s.logger.Info("C72 login S1303 pve progress",
+			slog.Int64("profile_id", boundProfile),
+			slog.Int("clears_201", pveProg.Clears),
+			slog.Bool("unlocked_201", modes.IsPvEMapUnlocked(pveProg, 201)),
+			slog.Bool("unlocked_204", modes.IsPvEMapUnlocked(pveProg, 204)),
+			slog.Bool("unlocked_211", modes.IsPvEMapUnlocked(pveProg, 211)),
+		)
+		batch = append(batch, s.questChangedBytes(ctx, boundProfile)...)
 		return cs.Send(batch)
 
 	case protocol.MsgCFinalSync:
@@ -344,13 +411,28 @@ func (s *Service) handleGATE(
 		_, _ = s.registerPeerSession(ctx, boundProfile, cs, snap)
 		economy.UpdateGuildLastSeen(ctx, s.pool, boundProfile, s.clk.Now().Unix())
 		_ = cs.Send(protocol.EncodeMailUnreadCount(economy.MailUnreadCount(ctx, s.pool, boundProfile)))
+		if qFrame, qErr := quest.BuildNativeQuestListFrame(ctx, s.pool, s.catalog, s.clk, boundProfile); qErr == nil && len(qFrame) > 0 {
+			_ = cs.Send(qFrame)
+		}
 		if guildSnap, gErr := economy.BuildGuildSnapshot(ctx, sqlcdb.New(s.pool), boundProfile, s.clk.Now().Format("2006-01-02"), s.onlineProfileSet()); gErr == nil {
 			_ = s.sendFrames(cs, guildSnap)
+		}
+		if s.friendSvc != nil {
+			if relFrames, rErr := s.friendSvc.InitRelationFrames(ctx, boundProfile); rErr == nil && len(relFrames) > 0 {
+				_ = s.sendFrames(cs, relFrames)
+			}
+			s.broadcastFriendPresence(ctx, boundProfile)
 		}
 		s.maybeSendReconnectSnapshot(cs, boundProfile)
 		s.flushRoomEvents(boundProfile)
 		if wbFrames, wbErr := battle.DeliverWorldBossRewards(ctx, s.pool, s.catalog, boundProfile, s.clk.NowMillis()); wbErr == nil && len(wbFrames) > 0 {
 			_ = s.sendFrames(cs, wbFrames)
+		}
+		if pveFrames, pveErr := battle.DeliverPendingPvERewards(ctx, s.pool, s.catalog, boundProfile, s.clk.NowMillis()); pveErr == nil && len(pveFrames) > 0 {
+			_ = s.sendFrames(cs, pveFrames)
+		}
+		if vipFrames := economy.BuildVIPStageRewardFrames(s.catalog, snap.Profile, vip.DateKey(s.clk.Now())); len(vipFrames) > 0 {
+			_ = s.sendFrames(cs, vipFrames)
 		}
 		return nil
 
@@ -435,23 +517,30 @@ func (s *Service) handleGATE(
 		return nil
 
 	case protocol.MsgCHallDisplay:
-		return s.handleHallDisplay(cs)
+		return s.handleHallDisplay(cs, f.Payload)
 
 	case protocol.MsgCPrimaryTank,
 		protocol.MsgCHallListLegacy,
+		protocol.MsgCSetBattleMode,
 		protocol.MsgCRoomsV1Request,
 		protocol.MsgCRoomCreate,
 		protocol.MsgCRoomJoin,
 		protocol.MsgCRoomOp,
 		protocol.MsgCRoomMap,
+		protocol.MsgCPlayerList,
+		protocol.MsgCOutHall,
+		protocol.MsgCRejectRoomInvite,
+		protocol.MsgCRoomInvite,
 		protocol.MsgCPrebattleSelect,
 		protocol.MsgCPrebattleLock,
 		protocol.MsgCPrebattleCancel,
+		protocol.MsgCLookScene,
 		protocol.MsgCRoomLoadProgress,
 		protocol.MsgCBattleSceneReady,
 		protocol.MsgCBattleLeave,
 		protocol.MsgCBattleForfeit,
-		protocol.MsgCBattleExitAfterEnd:
+		protocol.MsgCBattleExitAfterEnd,
+		protocol.MsgCLookRoom:
 		if !bound {
 			return errors.New("missing bound profile")
 		}
@@ -468,7 +557,17 @@ func (s *Service) handleGATE(
 			return s.handleGuildFrame(ctx, cs, boundProfile, f)
 		}
 		res := economy.ApplyCosmeticBuy(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
-		return s.sendFrames(cs, res.Frames)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		if res.ErrorMsg == "" {
+			_ = quest.RecordEvent(ctx, s.pool, s.catalog, s.clk, boundProfile, quest.Event{Kind: quest.CheckShopBuy, Delta: 1})
+			s.pushQuestChanged(ctx, cs, boundProfile)
+			if res.VIPChanged {
+				s.notifyRoomProfileChanged(ctx, cs, boundProfile, true)
+			}
+		}
+		return nil
 
 	case protocol.MsgCSaleItem:
 		if !bound {
@@ -524,7 +623,15 @@ func (s *Service) handleGATE(
 		}
 		shopSess := s.getOrCreateShopSession(cs)
 		res := economy.HandleShopV1(ctx, s.pool, s.catalog, s.clk, shopSess, boundProfile, s.isProfileRestrictedForShop(boundProfile), f.Payload)
-		return s.sendFrames(cs, res.Frames)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		if res.Mutated {
+			_ = quest.RecordEvent(ctx, s.pool, s.catalog, s.clk, boundProfile, quest.Event{Kind: quest.CheckShopBuy, Delta: 1})
+			s.pushQuestChanged(ctx, cs, boundProfile)
+			s.notifyRoomProfileChanged(ctx, cs, boundProfile, true)
+		}
+		return nil
 
 	case protocol.MsgCTankUpgrade, protocol.MsgCTankStrengthen:
 		if !bound {
@@ -540,6 +647,7 @@ func (s *Service) handleGATE(
 		}
 		if res.ErrorMsg == "" {
 			s.notifyRoomProfileChanged(ctx, cs, boundProfile, false)
+			s.pushQuestChanged(ctx, cs, boundProfile)
 		}
 		return nil
 
@@ -551,7 +659,33 @@ func (s *Service) handleGATE(
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Đã chốt xe; hãy đợi trận tiếp theo để thay trang bị."))
 		}
 		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
-		res := economy.ApplyTankSkin(ctx, s.pool, s.catalog, boundProfile, f.Payload, inBattle)
+		res := economy.ApplyTankSkin(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, inBattle)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		if res.ErrorMsg == "" {
+			s.notifyRoomProfileChanged(ctx, cs, boundProfile, false)
+			s.pushQuestChanged(ctx, cs, boundProfile)
+		}
+		return nil
+
+	case protocol.MsgCBuyTankSkinChip:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.BuyTankSkinChip(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, inBattle, nil)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		return nil
+
+	case protocol.MsgCGetTankSkin:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := economy.GetTankSkin(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, inBattle)
 		if err := s.sendFrames(cs, res.Frames); err != nil {
 			return err
 		}
@@ -574,6 +708,7 @@ func (s *Service) handleGATE(
 		}
 		if res.ErrorMsg == "" {
 			s.notifyRoomProfileChanged(ctx, cs, boundProfile, false)
+			s.pushQuestChanged(ctx, cs, boundProfile)
 		}
 		return nil
 
@@ -581,6 +716,7 @@ func (s *Service) handleGATE(
 		protocol.MsgCBoosterStrengthen,
 		protocol.MsgCBoosterRankUp,
 		protocol.MsgCBoosterTransfer,
+		protocol.MsgCSplitItem,
 		protocol.MsgCBoosterEquip:
 		if !bound {
 			return errors.New("missing bound profile")
@@ -592,6 +728,7 @@ func (s *Service) handleGATE(
 		}
 		if res.ErrorMsg == "" {
 			s.notifyRoomProfileChanged(ctx, cs, boundProfile, false)
+			s.pushQuestChanged(ctx, cs, boundProfile)
 		}
 		return nil
 
@@ -600,7 +737,18 @@ func (s *Service) handleGATE(
 			return errors.New("missing bound profile")
 		}
 		frames := battle.BuyPvEStamina(ctx, s.pool, boundProfile, f.Payload, s.isProfileRestrictedForEconomy(boundProfile))
-		return s.sendFrames(cs, frames)
+		if err := s.sendFrames(cs, frames); err != nil {
+			return err
+		}
+		if len(frames) > 1 {
+			if vf := economy.BuildVIPChangeFrameForProfile(ctx, s.pool, s.catalog, s.clk, boundProfile); len(vf) > 0 {
+				_ = s.sendFrames(cs, vf)
+			}
+			_ = quest.RecordEvent(ctx, s.pool, s.catalog, s.clk, boundProfile, quest.Event{Kind: quest.CheckStaminaBuy, Delta: 1})
+			s.pushQuestChanged(ctx, cs, boundProfile)
+			s.notifyRoomProfileChanged(ctx, cs, boundProfile, true)
+		}
+		return nil
 
 	case modes.WorldBossMetaRequest:
 		if !bound {
@@ -662,39 +810,52 @@ func (s *Service) handleGATE(
 		}
 		tankID := 10000001
 		tankLvl := uint8(1)
+		tankStrength := 0
+		tankExt := 0
+		haloID := int(snap.Profile.HaloID)
+		skinFrameType := int(snap.Profile.SkinFrameType)
 		for _, tk := range snap.Tanks {
 			if tk.Uuid == snap.Profile.SelectedTankUuid {
 				tankID = int(tk.TankID)
 				tankLvl = uint8(tk.Level)
+				tankStrength = int(tk.StthLevel)
+				tankExt = int(tk.ExternalID)
+				haloID = int(tk.HaloID)
+				skinFrameType = int(tk.SkinFrameType)
 				break
 			}
 		}
+		if tankExt == 0 {
+			tankExt = s.lookupTankExternal(tankID, int(tankLvl))
+		}
+		peer := s.buildPeerProfile(ctx, boundProfile, snap)
+		peer.TankID = tankID
+		peer.TankLevel = int(tankLvl)
+		peer.TankStrength = tankStrength
+		peer.ExternalID = tankExt
+		peer.HaloID = haloID
+		peer.SkinFrameType = skinFrameType
+		guildBuild := buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
+		playerLoadout := s.buildPlayerLoadout(ctx, boundProfile, snap.Profile.SelectedTankUuid, tankID, int(snap.MilitaryStar))
 		matchID := fmt.Sprintf("wb-%d-%d", boundProfile, s.clk.NowMillis())
 		handle, _, err := s.battleMgr.StartWorldBossMatch(ctx, battle.WorldBossMatchRequest{
-			MatchID:      matchID,
-			ProfileID:    boundProfile,
-			UUID:         snap.Profile.CharUuid,
-			PlayerName:   snap.Profile.Name,
-			PlayerTankID: tankID,
-			PlayerLevel:  int(tankLvl),
-			TicketCost:   1,
+			MatchID:        matchID,
+			ProfileID:      boundProfile,
+			UUID:           snap.Profile.CharUuid,
+			PlayerName:     snap.Profile.Name,
+			PlayerTankID:   tankID,
+			PlayerTankExt:  tankExt,
+			PlayerLevel:    int(tankLvl),
+			PlayerStrength: tankStrength,
+			PlayerLoadout:  playerLoadout,
+			PlayerGuild:    guildBuild,
+			TicketCost:     1,
 		})
 		if err != nil {
 			return cs.Send(protocol.EncodeTip(350, "Boss đang nghỉ. Đợt tiếp theo mở sau tối đa 60 giây."))
 		}
-		pb := protocol.SerializePlayerBrief(protocol.PlayerBrief{
-			AcctID:     uint32(snap.Profile.ProfileID),
-			CharUUID:   snap.Profile.CharUuid,
-			Name:       snap.Profile.Name,
-			Level:      uint8(snap.Profile.Level),
-			Avatar:     uint32(snap.Profile.Avatar),
-			DecorateID: uint32(snap.Profile.DecorateID),
-		})
-		ob := protocol.SerializeOtherBrief(protocol.OtherBrief{
-			TankID:    uint32(tankID),
-			TankLevel: tankLvl,
-		})
-		cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, nil)
+		pb, ob := serializeMemberBriefs(rooms.MemberData{ProfileID: boundProfile, Profile: peer})
+		cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, peer.GuildBuffs)
 		return cs.Send(protocol.EncodeStartGame(handle.SceneID, uint32(modes.WorldBossMapID), 7, [][]byte{cb}, nil, 0))
 
 	case 304:
@@ -716,6 +877,11 @@ func (s *Service) handleGATE(
 			return cs.Send(protocol.EncodeTip(304, "Yêu cầu vào màn PvE không hợp lệ."))
 		}
 		reqMapID := int(binary.LittleEndian.Uint32(f.Payload[:4]))
+		s.logger.Info("C304 solo pve enter request",
+			slog.Int64("profile_id", boundProfile),
+			slog.Int("req_map_id", reqMapID),
+			slog.String("payload_hex", fmt.Sprintf("%x", f.Payload)),
+		)
 		return s.enterSoloPvE(ctx, cs, boundProfile, reqMapID, f.MsgID, true)
 
 	case 558:
@@ -726,7 +892,35 @@ func (s *Service) handleGATE(
 			return nil
 		}
 		mapID := binary.LittleEndian.Uint32(f.Payload[:4])
-		if _, _, err := modes.ResolvePvERequest(int(mapID)); err != nil {
+		if mapID == 0 {
+			return nil
+		}
+		canonical, diff, rErr := modes.ResolvePvERequest(int(mapID))
+		validCatalogPvE := false
+		var mapType string
+		var rowErr error
+		if rErr != nil && s.catalog != nil {
+			var row map[string]string
+			row, rowErr = s.catalog.TableRow("MapTemplate_table.xml", map[string]string{"nMapId": strconv.Itoa(int(mapID))})
+			if rowErr == nil {
+				mapType = row["iMapType"]
+				if mapType == "2" || mapType == "6" || mapType == "10" {
+					validCatalogPvE = true
+				}
+			}
+		}
+		s.logger.Info("C558 pve record query",
+			slog.Int64("profile_id", boundProfile),
+			slog.Uint64("map_id", uint64(mapID)),
+			slog.Int("canonical", canonical),
+			slog.Int("diff", diff),
+			slog.Any("resolve_err", rErr),
+			slog.Bool("valid_catalog_pve", validCatalogPvE),
+			slog.String("map_type", mapType),
+			slog.Any("row_err", rowErr),
+			slog.String("payload_hex", fmt.Sprintf("%x", f.Payload)),
+		)
+		if rErr != nil && !validCatalogPvE {
 			return cs.Send(protocol.EncodeTip(558, "Màn PvE không hợp lệ."))
 		}
 		w := protocol.NewWriter(15)
@@ -758,6 +952,38 @@ func (s *Service) handleGATE(
 		}
 		res := economy.HandleMailV1(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
 		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCMailSend, protocol.MsgCMailOperate, protocol.MsgCMailPickUpItem:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return s.handleFlashMailFrame(ctx, cs, boundProfile, f)
+
+	case protocol.MsgCQuestV1Request:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		res := quest.HandleQuestV1(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, inBattle)
+		return s.sendFrames(cs, res.Frames)
+
+	case protocol.MsgCCompleteQuest:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		qid, _, err := protocol.DecodeRequestCompleteQuest(f.Payload)
+		if err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu hoàn thành nhiệm vụ không hợp lệ."))
+		}
+		_, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile)
+		frames := quest.ClaimNativeQuest(ctx, s.pool, s.catalog, s.clk, boundProfile, int(qid), inBattle)
+		if err := s.sendFrames(cs, frames); err != nil {
+			return err
+		}
+		if qFrame, qErr := quest.NotifyQuestChangedFrame(ctx, s.pool, s.catalog, s.clk, boundProfile); qErr == nil && len(qFrame) > 0 {
+			_ = cs.Send(qFrame)
+		}
+		return nil
 
 	case protocol.MsgCGuildCreateTeam,
 		protocol.MsgCGuildCreate,
@@ -797,17 +1023,82 @@ func (s *Service) handleGATE(
 		}
 		return s.handleGuildFrame(ctx, cs, boundProfile, f)
 
+	case protocol.MsgCRequestAddFriend,
+		protocol.MsgCApproveFriendApply,
+		protocol.MsgCApproveAllFriendApply,
+		protocol.MsgCIgnoreFriendApply,
+		protocol.MsgCIgnoreAllFriendApply,
+		protocol.MsgCRequestFriendApplyList,
+		protocol.MsgCRequestRefreshFriendData,
+		protocol.MsgCDeleteSocialRelation,
+		protocol.MsgCRelationAdd,
+		protocol.MsgCRelationDelete:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return s.handleFriendFrame(ctx, cs, boundProfile, f)
+
+	case protocol.MsgCStageReapReward:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		if !s.isFinalSynced(cs) {
+			return nil
+		}
+		frames := economy.ClaimVIPStageReward(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, frames)
+
+	case protocol.MsgCDrawGoldenPool:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		if !s.isFinalSynced(cs) {
+			return nil
+		}
+		frames := economy.DrawGoldenPool(ctx, s.pool, s.catalog, s.clk, boundProfile, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, frames)
+
+	case protocol.MsgCSuperVipChargeInfo:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return cs.Send(protocol.EncodeSuperVipChargeInfoEmpty())
+
+	case protocol.MsgCDrawSuperVipChargeBack, protocol.MsgCVipDoubleAward:
+		return nil
+
+	case protocol.MsgCDrawGift:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		giftType, _, err := protocol.DecodeDrawGift(f.Payload)
+		if err != nil {
+			return nil
+		}
+		return cs.Send(protocol.EncodeDrawGiftResult(giftType, 8, "Chưa có phần thưởng này."))
+
+	case 781:
+		// Client polls MSG_REQUEST_DRAW_ONLINE_PEAK_AWARD every 1s; silence until implemented.
+		return nil
+
 	default:
+		if s.logger != nil {
+			s.logger.Debug("unhandled GATE frame",
+				slog.Int64("profile_id", boundProfile),
+				slog.Uint64("msg_id", uint64(f.MsgID)),
+				slog.Int("payload_len", len(f.Payload)),
+			)
+		}
 		return nil
 	}
 }
 
 func (s *Service) handleCHAT(
-	_ context.Context,
+	ctx context.Context,
 	cs *session.ClientSession,
 	username string,
 	boundProfile int64,
-	_ bool,
+	bound bool,
 	f protocol.Frame,
 ) error {
 	switch f.MsgID {
@@ -823,16 +1114,29 @@ func (s *Service) handleCHAT(
 		}
 		gt, ok := s.cache.GetGameToken(gameToken, s.clk.Now())
 		if !ok || gt.ProfileID != int64(ident32) || gt.Username != username {
+			_ = cs.Send(protocol.EncodeChatErrorInfo(protocol.ChatErrAuthInvalidKey, ""))
 			return &wsbridge.GuardError{
 				Code:    websocket.StatusPolicyViolation,
 				Message: "Phiên game không hợp lệ. Hãy đăng nhập lại.",
 			}
 		}
-		s.registerChatSession(int64(ident32), cs)
-		return cs.Send(protocol.EncodeChatConnected())
+		s.chatSvc.RegisterSession(int64(ident32), cs)
+		batch := append([]byte(nil), protocol.EncodeChatConnected()...)
+		if s.friendSvc != nil {
+			if frames, fErr := s.friendSvc.InitChatFrames(ctx, int64(ident32)); fErr == nil {
+				for _, fr := range frames {
+					batch = append(batch, fr...)
+				}
+			}
+		}
+		return cs.Send(batch)
 	case protocol.MsgCChatHeartbeat:
-		_ = boundProfile
 		return nil
+	case protocol.MsgCChatMessage:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		return s.chatSvc.HandleMessage(ctx, boundProfile, f.Payload)
 	default:
 		return nil
 	}
@@ -921,10 +1225,21 @@ func (s *Service) sendFrames(cs *session.ClientSession, frames [][]byte) error {
 }
 
 func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnapshot, error) {
+	nowUnix := s.clk.Now().Unix()
 	q := sqlcdb.New(s.pool)
 	profile, err := q.GetProfileByID(ctx, profileID)
 	if err != nil {
 		return LobbySnapshot{}, err
+	}
+	if s.catalog != nil {
+		if synced, sErr := economy.SyncProfileVIPState(ctx, s.pool, s.catalog, s.clk, profileID); sErr == nil {
+			profile = synced
+		} else {
+			effectiveVIP := vip.EffectiveLevel(profile.VipExpiresAt, 0, profile.VipPoints, nowUnix, s.catalog.VIPTiers())
+			if effectiveVIP != profile.VipLevel {
+				profile.VipLevel = effectiveVIP
+			}
+		}
 	}
 	tanks, err := q.ListGarageTanksByProfile(ctx, profileID)
 	if err != nil {
@@ -999,6 +1314,7 @@ func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnaps
 		MilitaryStar: uint32(economy.CountMilitaryStars(tanks)),
 		ELO:          elo,
 		ELOSection:   eloSection,
+		NowUnix:      nowUnix,
 	}, nil
 }
 
@@ -1027,39 +1343,44 @@ func validateEnterWorld(payload []byte, profile sqlcdb.Profile) error {
 	return nil
 }
 
-func (s *Service) registerChatSession(profileID int64, cs *session.ClientSession) {
-	s.connMu.Lock()
-	s.chatSessions[profileID] = cs
-	s.connMu.Unlock()
-
-	cleanup := func() {
-		s.connMu.Lock()
-		if s.chatSessions[profileID] == cs {
-			delete(s.chatSessions, profileID)
-		}
-		s.connMu.Unlock()
-	}
-	if s.cleanupReg != nil {
-		s.cleanupReg(cs, cleanup)
-	} else {
-		go func() {
-			<-cs.Context().Done()
-			cleanup()
-		}()
-	}
-}
-
 func (s *Service) onlineProfileSet() map[int64]bool {
 	s.connMu.Lock()
-	defer s.connMu.Unlock()
-	out := make(map[int64]bool, len(s.peerSessions)+len(s.chatSessions))
+	out := make(map[int64]bool, len(s.peerSessions))
 	for pid := range s.peerSessions {
 		out[pid] = true
 	}
-	for pid := range s.chatSessions {
-		out[pid] = true
+	s.connMu.Unlock()
+	if s.chatSvc != nil {
+		for _, pid := range s.chatSvc.OnlineProfileIDs() {
+			out[pid] = true
+		}
 	}
 	return out
+}
+
+func (s *Service) handleFlashMailFrame(ctx context.Context, cs *session.ClientSession, profileID int64, f protocol.Frame) error {
+	restricted := s.isProfileRestrictedForShop(profileID)
+	var res economy.FlashMailResult
+	switch f.MsgID {
+	case protocol.MsgCMailSend:
+		res = economy.HandleFlashMailSend(ctx, s.pool, s.catalog, s.clk, profileID, f.Payload, restricted)
+	case protocol.MsgCMailOperate:
+		res = economy.HandleFlashMailOperate(ctx, s.pool, s.catalog, s.clk, profileID, f.Payload, restricted)
+	case protocol.MsgCMailPickUpItem:
+		res = economy.HandleFlashMailPickUpItem(ctx, s.pool, s.catalog, s.clk, profileID, f.Payload, restricted)
+	}
+	if err := s.sendFrames(cs, res.Frames); err != nil {
+		return err
+	}
+	if res.NotifyProfileID > 0 && len(res.NotifyFrames) > 0 {
+		s.connMu.Lock()
+		peerCS := s.peerSessions[res.NotifyProfileID]
+		s.connMu.Unlock()
+		if peerCS != nil && peerCS != cs {
+			_ = s.sendFrames(peerCS, res.NotifyFrames)
+		}
+	}
+	return nil
 }
 
 func (s *Service) handleGuildFrame(ctx context.Context, cs *session.ClientSession, profileID int64, f protocol.Frame) error {
@@ -1294,8 +1615,17 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 	if _, err := modes.ProfileForRoom(s.catalog, canonical, diff, reqMapID, nil); err != nil {
 		return cs.Send(protocol.EncodeTip(uint32(reqMsgID), err.Error()))
 	}
-	if _, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile); inBattle {
-		return nil
+	if matchID, inBattle := s.battleMgr.ActiveMatchForProfile(boundProfile); inBattle {
+		if s.battleMgr.IsMatchFinishedForProfile(boundProfile) {
+			_, _ = s.battleMgr.LeaveMatch(boundProfile, false)
+		} else {
+			s.logger.Warn("enterSoloPvE blocked by active battle",
+				slog.Int64("profile_id", boundProfile),
+				slog.String("match_id", matchID),
+				slog.Int("req_map_id", reqMapID),
+			)
+			return nil
+		}
 	}
 	snap, err := s.loadSnapshot(ctx, boundProfile)
 	if err != nil {
@@ -1303,26 +1633,36 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 	}
 	tankID := 10000001
 	tankLvl := uint8(1)
+	tankStrength := 0
+	tankExt := 0
+	haloID := int(snap.Profile.HaloID)
+	skinFrameType := int(snap.Profile.SkinFrameType)
 	for _, tk := range snap.Tanks {
 		if tk.Uuid == snap.Profile.SelectedTankUuid {
 			tankID = int(tk.TankID)
 			tankLvl = uint8(tk.Level)
+			tankStrength = int(tk.StthLevel)
+			tankExt = int(tk.ExternalID)
+			haloID = int(tk.HaloID)
+			skinFrameType = int(tk.SkinFrameType)
 			break
 		}
 	}
-	pb := protocol.SerializePlayerBrief(protocol.PlayerBrief{
-		AcctID:     uint32(snap.Profile.ProfileID),
-		CharUUID:   snap.Profile.CharUuid,
-		Name:       snap.Profile.Name,
-		Level:      uint8(snap.Profile.Level),
-		Avatar:     uint32(snap.Profile.Avatar),
-		DecorateID: uint32(snap.Profile.DecorateID),
-	})
-	ob := protocol.SerializeOtherBrief(protocol.OtherBrief{
-		TankID:    uint32(tankID),
-		TankLevel: tankLvl,
-	})
-	cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, nil)
+	if tankExt == 0 {
+		tankExt = s.lookupTankExternal(tankID, int(tankLvl))
+	}
+	peer := s.buildPeerProfile(ctx, boundProfile, snap)
+	peer.TankID = tankID
+	peer.TankLevel = int(tankLvl)
+	peer.TankStrength = tankStrength
+	peer.ExternalID = tankExt
+	peer.HaloID = haloID
+	peer.SkinFrameType = skinFrameType
+	guildBuild := buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
+	playerLoadout := s.buildPlayerLoadout(ctx, boundProfile, snap.Profile.SelectedTankUuid, tankID, int(snap.MilitaryStar))
+	pb, ob := serializeMemberBriefs(rooms.MemberData{ProfileID: boundProfile, Profile: peer})
+	cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, peer.GuildBuffs)
+	rcb := protocol.SerializeRoomCharBrief(cb, 0, 0)
 	enterPkt := protocol.EncodeEnterRoomOK(protocol.EnterRoomOKParams{
 		RoomID:     1001,
 		CreateID:   uint32(snap.Profile.ProfileID),
@@ -1332,12 +1672,16 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 		Name:       fmt.Sprintf("PvE %d", canonical),
 		RoomType:   4,
 		Mode:       1,
-		RoomConfig: protocol.SerializeRoomConfig(uint32(canonical), 0, 0, 0, 0),
-		CharVec:    [][]byte{cb},
+		RoomConfig: protocol.SerializeRoomConfig(uint32(reqMapID), 0, 0, 0, 0),
+		CharVec:    [][]byte{rcb},
 	})
 	if !startNow {
+		s.clearPostBattleScene(boundProfile)
+		s.setSoloPvERoom(boundProfile, reqMapID)
 		return cs.Send(enterPkt)
 	}
+	s.clearPostBattleScene(boundProfile)
+	s.setSoloPvERoom(boundProfile, reqMapID)
 	matchID := fmt.Sprintf("pve-%d-%d-%d", boundProfile, canonical, s.clk.NowMillis())
 	handle, _, err := s.battleMgr.StartPvEMatch(ctx, battle.PvEMatchRequest{
 		MatchID:        matchID,
@@ -1346,7 +1690,11 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 		PlayerName:     snap.Profile.Name,
 		RequestedMapID: reqMapID,
 		PlayerTankID:   tankID,
+		PlayerTankExt:  tankExt,
 		PlayerLevel:    int(tankLvl),
+		PlayerStrength: tankStrength,
+		PlayerLoadout:  playerLoadout,
+		PlayerGuild:    guildBuild,
 	})
 	if err != nil {
 		msg := err.Error()
@@ -1361,4 +1709,84 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 	}
 	startPkt := protocol.EncodeStartGame(handle.SceneID, uint32(canonical), 4, [][]byte{cb}, nil, 0)
 	return s.sendFrames(cs, [][]byte{enterPkt, startPkt})
+}
+
+func (s *Service) questChangedBytes(ctx context.Context, profileID int64) []byte {
+	if s.pool == nil || s.catalog == nil || profileID <= 0 {
+		return nil
+	}
+	var out []byte
+	if frame, err := quest.NotifyQuestChangedFrame(ctx, s.pool, s.catalog, s.clk, profileID); err == nil && len(frame) > 0 {
+		out = append(out, frame...)
+	}
+	if nFrame, err := quest.BuildNativeQuestListFrame(ctx, s.pool, s.catalog, s.clk, profileID); err == nil && len(nFrame) > 0 {
+		out = append(out, nFrame...)
+	}
+	return out
+}
+
+func (s *Service) pushQuestChanged(ctx context.Context, cs *session.ClientSession, profileID int64) {
+	if cs == nil {
+		return
+	}
+	if data := s.questChangedBytes(ctx, profileID); len(data) > 0 {
+		_ = cs.Send(data)
+	}
+}
+
+func (s *Service) setSoloPvERoom(profileID int64, mapID int) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.soloPvERooms == nil {
+		s.soloPvERooms = make(map[int64]int)
+	}
+	s.soloPvERooms[profileID] = mapID
+}
+
+func (s *Service) getSoloPvERoom(profileID int64) (int, bool) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.soloPvERooms == nil {
+		return 0, false
+	}
+	m, ok := s.soloPvERooms[profileID]
+	return m, ok
+}
+
+func (s *Service) clearSoloPvERoom(profileID int64) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.soloPvERooms != nil {
+		delete(s.soloPvERooms, profileID)
+	}
+}
+
+type roomChatDirectory struct {
+	svc *Service
+	hub *rooms.Hub
+}
+
+func (d *roomChatDirectory) ChatRecipients(profileID int64, sameCampOnly bool) ([]int64, bool) {
+	if d.hub != nil {
+		if ids, ok := d.hub.ChatRecipients(profileID, sameCampOnly); ok {
+			return ids, true
+		}
+	}
+	if d.svc != nil {
+		if _, ok := d.svc.getSoloPvERoom(profileID); ok {
+			return []int64{profileID}, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) handleSoloPvERoomMap(_ context.Context, cs *session.ClientSession, profileID int64, curMapID int, payload []byte, _ uint16) error {
+	mapID := curMapID
+	if len(payload) >= 4 {
+		if req := int(binary.LittleEndian.Uint32(payload[:4])); req >= 200 {
+			mapID = req
+			s.setSoloPvERoom(profileID, mapID)
+		}
+	}
+	return cs.Send(protocol.EncodeRoomMap(uint32(mapID)))
 }

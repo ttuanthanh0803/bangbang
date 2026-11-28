@@ -123,6 +123,14 @@ func BuildEntrySnapshotWithRuntime(
 	elapsedSec := int64(0)
 	if a.MapID == 40002 && pk != nil && pk.End.Active {
 		elapsedSec = 1800 - max64(0, (pk.End.AtMS-nowMS)/1000)
+	} else if pk != nil && pk.PvE != nil && pk.Begin.Active {
+		diffMS := nowMS - pk.Begin.AtMS
+		if diffMS >= 0 {
+			elapsedSec = diffMS / 1000
+		} else {
+			// Match Python floor division (now - begin) // 1000 during the 3s PvE intro.
+			elapsedSec = (diffMS - 999) / 1000
+		}
 	} else if pk != nil && pk.Begin.Active && nowMS > pk.Begin.AtMS {
 		elapsedSec = (nowMS - pk.Begin.AtMS) / 1000
 	} else if nowMS > a.StartMS() {
@@ -214,7 +222,7 @@ func BuildEntrySnapshotWithRuntime(
 		}
 	}
 
-	if rt != nil {
+	if rt != nil || ChapterForMap(a.MapID) != 0 || a.MapID == 40002 {
 		packets = append(packets, StaticModePackets(a, rt, nowMS)...)
 	}
 
@@ -255,6 +263,18 @@ func BuildEntrySnapshotWithRuntime(
 	}
 	if rt != nil {
 		packets = append(packets, encodeIntroLocks(rt, nowMS)...)
+	} else if pk != nil && pk.PvE != nil && pk.PvE.IntroUntil.Active && nowMS < pk.PvE.IntroUntil.AtMS {
+		rem := uint32(pk.PvE.IntroUntil.AtMS - nowMS)
+		for _, tmpl := range [3]uint32{50353, 336302, 4083} {
+			packets = append(packets, arena.EncodeBuffAdd(
+				uint32(viewer.ID),
+				tmpl,
+				a.NewObjectID(arena.ObjectTypeBuff),
+				1,
+				uint32(viewer.ID),
+				rem,
+			))
+		}
 	}
 	return packets
 }

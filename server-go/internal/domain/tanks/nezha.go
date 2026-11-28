@@ -37,7 +37,7 @@ type nezhaFollow struct {
 // NezhaBehavior implements tank 10000082 (Nezha).
 type NezhaBehavior struct {
 	arena.BaseBehavior
-	arena          *arena.Arena
+	arena          *arena.Arena `arena:"non_deadline"`
 	self           *arena.TankActor
 	ready          *nezhaCast
 	form           *nezhaCast

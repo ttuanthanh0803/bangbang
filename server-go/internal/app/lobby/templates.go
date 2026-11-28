@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/ranked"
+	"github.com/bangbang/server-go/internal/domain/vip"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
@@ -28,6 +30,7 @@ type LobbySnapshot struct {
 	MilitaryStar   uint32
 	ELO            int
 	ELOSection     int
+	NowUnix        int64
 	C72ExtraFrames [][]byte
 }
 
@@ -63,7 +66,7 @@ func BuildS1016Frame(catalog *gamedata.Catalog, snap LobbySnapshot) ([]byte, err
 	for _, lf := range catalog.LobbyFrames() {
 		if lf.MessageID == protocol.MsgSCharacterData && len(lf.Frame) >= protocol.HeaderSize {
 			body := lf.Frame[protocol.HeaderSize:]
-			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix)
 			if err != nil {
 				return nil, err
 			}
@@ -91,7 +94,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 			w.WriteU32(snap.GameToken)
 			out = append(out, protocol.Frame{MsgID: mid, Payload: w.Bytes()})
 		case protocol.MsgSCharacterData:
-			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix)
 			if err != nil {
 				return nil, err
 			}
@@ -175,9 +178,12 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 	return protocol.EncodeBatch(out)
 }
 
-func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, stamina *sqlcdb.PveStamina) ([]byte, error) {
+func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, stamina *sqlcdb.PveStamina, nowUnix int64) ([]byte, error) {
 	if len(body) < 126 {
 		return nil, fmt.Errorf("S1016 template body too short: %d", len(body))
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
 	}
 	r := protocol.NewReader(body[126:])
 	if _, err := r.ReadPString(); err != nil {
@@ -197,12 +203,34 @@ func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, 
 	binary.LittleEndian.PutUint32(head[0:4], uint32(p.ProfileID))
 	head[4] = uint8(p.Sex)
 	head[5] = uint8(p.Level)
+	binary.LittleEndian.PutUint32(head[6:10], vip.ExpiryTimestampU32(p.VipExpiresAt))
+	binary.LittleEndian.PutUint32(head[10:14], uint32(p.Exp))
+	if p.VipPoints > 0 {
+		binary.LittleEndian.PutUint32(head[46:50], uint32(p.VipPoints))
+	} else {
+		binary.LittleEndian.PutUint32(head[46:50], 0)
+	}
+	if p.VipPointsToday > 0 {
+		todayPts := int(p.VipPointsToday)
+		if todayPts > 65535 {
+			todayPts = 65535
+		}
+		binary.LittleEndian.PutUint16(head[50:52], uint16(todayPts))
+	} else {
+		binary.LittleEndian.PutUint16(head[50:52], 0)
+	}
 	binary.LittleEndian.PutUint32(head[52:56], uint32(p.Avatar))
 	binary.LittleEndian.PutUint32(head[56:60], uint32(p.DecorateID))
+	binary.LittleEndian.PutUint32(head[68:72], 0)
 	const thewOffset = 76
 	if stamina != nil {
 		binary.LittleEndian.PutUint16(head[thewOffset:thewOffset+2], uint16(stamina.Thew))
 		binary.LittleEndian.PutUint16(head[thewOffset+2:thewOffset+4], uint16(stamina.ThewBuy))
+	}
+	if p.GoldenPool > 0 {
+		binary.LittleEndian.PutUint32(head[92:96], uint32(p.GoldenPool))
+	} else {
+		binary.LittleEndian.PutUint32(head[92:96], 0)
 	}
 	bonusSlots := int(p.InventorySlots) - 45
 	if bonusSlots < 0 {

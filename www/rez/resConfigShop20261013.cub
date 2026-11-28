@@ -2,7 +2,7 @@
 <config>
   <localDatas>
     <localData>
-      <moVersion>180302</moVersion>
+      <moVersion>261127</moVersion>
       <xmlPack>clientgoc_native_r182_20260903.dat</xmlPack>
       <xmlPackOverlay>96756c210e01d784e680d092ea89b91d.dat</xmlPackOverlay>
       <createCharVersion>1.0.19</createCharVersion>

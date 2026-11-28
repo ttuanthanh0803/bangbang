@@ -177,12 +177,15 @@ func TestBaymaxSpawnCooldownsMPAndSlot0StealthReject(t *testing.T) {
 		t.Fatalf("stunned C503 slot 0 must not fire fallback shot: pkts=%d stealth=%v", len(rejStun), p1.HasBuff(358902, now))
 	}
 
-	// Wait out stun and fire valid C510 slot 0: breaks stealth, emits single S1572(347100), damages enemy.
+	// Wait out stun and fire valid C510 slot 0: breaks 358902 stealth (keeps item stealth 30105), emits single S1572(347100), damages enemy.
 	fc.Advance(600 * time.Millisecond)
 	now = fc.NowMillis()
 	firePkts := ar.HandleInput(1, protocol.MsgCBattleAttack, encodeBaymaxC510(ar.SceneID, 444, 612, 564, 612), now)
-	if p1.HasBuff(358902, now) || p1.HasBuff(30105, now) {
-		t.Fatal("valid basic shot must break stealth")
+	if p1.HasBuff(358902, now) {
+		t.Fatal("valid basic shot must break 358902 stealth")
+	}
+	if !p1.HasBuff(30105, now) {
+		t.Fatal("valid basic shot must preserve item stealth 30105 until countdown expires")
 	}
 	fireCDs := collectBaymaxCDs(firePkts)
 	if len(fireCDs) != 1 || fireCDs[0].skillID != 347100 || fireCDs[0].slot != 0 {

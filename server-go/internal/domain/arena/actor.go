@@ -2,6 +2,7 @@ package arena
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -234,6 +235,9 @@ func NewTankActor(cfg TankActorConfig) *TankActor {
 			if MilitaryEquipped(cfg.ID, *cfg.Loadout) {
 				ApplyMilitaryFlatRow(dc, stats, cfg.Loadout.MilitaryAttrs)
 			}
+			if cfg.Loadout.Human {
+				ApplySkinStats(dc, stats, cfg.Loadout.SkinAttrs)
+			}
 		}
 		crystal = NewCrystalCombat(*cfg.Loadout, 0)
 	}
@@ -263,6 +267,9 @@ func NewTankActor(cfg TankActorConfig) *TankActor {
 	baseSpeed := statIntOrDefault(stats, "iSpeed", 180)
 	baseInterval := statIntOrDefault(stats, "iFireInterv", 1000)
 	basicSkill := cfg.BasicSkillID
+	if basicSkill == 0 {
+		basicSkill = int(statIntOrDefault(stats, "nBullet", 0))
+	}
 	if basicSkill == 0 {
 		basicSkill = int(statIntOrDefault(stats, "nCommonSkillId", 1000001))
 	}
@@ -1138,7 +1145,9 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 			if !b.xmlCached && a.Catalog != nil {
 				b.populateXMLCache(a)
 			}
-			if b.TemplateID == 310122 {
+			if b.TemplateID == 10200629 {
+				delta = pycompat.MustDecimal("1")
+			} else if b.TemplateID == 310122 {
 				delta = pycompat.MustDecimal("-0.4")
 			} else if b.TemplateID == 341212 {
 				stk := min(2, b.Stacks)
@@ -1353,7 +1362,6 @@ func (t *TankActor) CombatStat(a *Arena, key string, nowMS int64) *apd.Decimal {
 		Base:       base,
 		PercentAdd: pctAdds,
 		FlatPost:   flatPost,
-		LowerBound: lower,
 	})
 	if err != nil {
 		return base
@@ -1385,11 +1393,11 @@ func (t *TankActor) CombatStat(a *Arena, key string, nowMS int64) *apd.Decimal {
 			var weakened apd.Decimal
 			if err := a.DecCtx.Mul(&weakened, val, wf); err == nil {
 				val = &weakened
-				if lower != nil && val.Cmp(lower) < 0 {
-					val = lower
-				}
 			}
 		}
+	}
+	if lower != nil && val.Cmp(lower) < 0 {
+		val = lower
 	}
 	return val
 }
@@ -1824,7 +1832,7 @@ func (t *TankActor) activeShieldCeil(dc *pycompat.DecimalContext, nowMS int64) i
 
 // RestoreHP applies healing through combatmath.Heal, commits HP, and emits scene HP + S1605 combat text.
 func (t *TankActor) RestoreHP(a *Arena, raw *apd.Decimal, src *TankActor, nowMS int64) (combatmath.HealResult, error) {
-	if !t.Alive || t.InStasis(nowMS) {
+	if raw == nil || !t.Alive || t.InStasis(nowMS) {
 		return combatmath.HealResult{}, nil
 	}
 	if t.HasBuff(510610, nowMS) {
@@ -1969,12 +1977,6 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 		a.EmitPacket(EncodeBuffRemove(uint32(t.ID), b.InstID))
 		t.Buffs.Delete(b.InstID)
 	}
-	t.Shields = nil
-	t.AthenaShield = nil
-	a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, ValueEvent{
-		Owner: uint32(t.ID),
-		Value: 0,
-	})
 	if t.IsMapObject {
 		if a.MapObjects != nil && a.MapObjects.Installed {
 			HandleMapObjectDeath(a, a.MapObjects, t, killer, nowMS)
@@ -2002,6 +2004,12 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 			actor.Behavior.OnTargetDeath(a, actor, t, nowMS)
 		}
 	}
+	t.Shields = nil
+	t.AthenaShield = nil
+	a.QueueSceneUpdate().Shields = append(a.QueueSceneUpdate().Shields, ValueEvent{
+		Owner: uint32(t.ID),
+		Value: 0,
+	})
 	if a.onActorDeath != nil {
 		a.onActorDeath(a, t, killer, nowMS)
 	}
@@ -2044,7 +2052,7 @@ func (t *TankActor) Respawn(a *Arena, nowMS int64) {
 	t.RespawnAt.Clear()
 	t.PortalSafeUntil.Clear()
 	if a.IsPK && !t.IsNPC && !t.IsSummon {
-		t.PKSafeUntil.Set(nowMS + 2000)
+		t.PKSafeUntil.Set(nowMS + 3000)
 	} else {
 		t.PKSafeUntil.Clear()
 	}
@@ -2067,6 +2075,22 @@ func (t *TankActor) Respawn(a *Arena, nowMS int64) {
 	}
 	if a.onActorRespawn != nil {
 		a.onActorRespawn(a, t, nowMS)
+	}
+	if a.IsPK && !t.IsNPC && !t.IsSummon {
+		t.ApplyBuff(a, BuffSpec{
+			TemplateID:  1,
+			SourceID:    t.ID,
+			DurationMS:  3000,
+			HasDuration: true,
+		}, nowMS)
+	}
+	if t.Loadout != nil && t.Loadout.Human && LoadoutEligible(t.ID, *t.Loadout) && slices.Contains(t.Loadout.SkinBornBuffs, 10200629) {
+		t.ApplyBuff(a, BuffSpec{
+			TemplateID:  10200629,
+			SourceID:    t.ID,
+			DurationMS:  3000,
+			HasDuration: true,
+		}, nowMS)
 	}
 }
 
@@ -2318,7 +2342,7 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		if inst, ok := t.BuffByTemplate(340104, nowMS); ok && inst.SourceID == target.ID {
 			reductions = append(reductions, pycompat.MustDecimal("0.25"))
 		}
-		if !opts.Basic && target.HasBuff(378302, nowMS) {
+		if !opts.Basic && t.HasBuff(378302, nowMS) {
 			reductions = append(reductions, pycompat.MustDecimal("0.5"))
 		}
 		if inst, ok := t.BuffByTemplate(388411, nowMS); ok && inst.SourceID == target.ID {
@@ -2489,7 +2513,7 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 			IncomingBonus:             incomingBonus,
 			Reductions:                reductions,
 			Critical:                  opts.Critical,
-			CanCritical:               opts.CanCrit && school != combatmath.SchoolTrue,
+			CanCritical:               (opts.CanCrit || opts.Critical) && school != combatmath.SchoolTrue,
 			CriticalMultiplier:        opts.CriticalMultiplier,
 			Immune:                    target.DamageImmune(a, t, opts, nowMS),
 			InverseArmor:              opts.InverseArmor || (opts.Basic && t.HasBuff(379113, nowMS)),
@@ -2509,10 +2533,9 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		if !opts.Basic && target.HasBuff(416313, nowMS) {
 			res, _ := target.RestoreHP(a, amount, target, nowMS)
 			return HitOutcome{
-				Applied: true,
+				Applied: false,
 				Result: combatmath.HitResult{
-					PotentialDamage: amount,
-					HPAfter:         res.HPAfter,
+					HPAfter: res.HPAfter,
 				},
 			}, nil
 		}
@@ -2568,8 +2591,10 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	killed := res.Killed
 	if res.Killed {
 		if clampedHP, prevented := target.Behavior.PreventLethalHit(a, target, res, t, opts, nowMS); prevented {
-			hpAfter = clampedHP
-			killed = false
+			if clampedHP != nil {
+				target.CommitHP(a, clampedHP, t, false, nowMS)
+			}
+			return HitOutcome{}, nil
 		}
 	}
 	oldShields := target.Shields
@@ -2640,9 +2665,6 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	target.HasDamageCredit = false
 	target.DamageCreditID = 0
 	target.DamageCreditGen = 0
-	if out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && target.HasBuff(358902, nowMS) {
-		target.RemoveBuffByTemplate(a, 358902, nowMS)
-	}
 	if out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 && target.HasBuff(389202, nowMS) {
 		if inst, ok := target.BuffByTemplate(389202, nowMS); ok && inst.Started.Active && nowMS-inst.Started.AtMS >= 1000 {
 			target.RemoveBuffByTemplate(a, 389202, nowMS)
@@ -2686,6 +2708,9 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 	}
 	if opts.ResolvedDamage != nil {
 		return out, nil
+	}
+	if opts.AttackerAP == nil {
+		opts.AttackerAP = t.CombatStat(a, "iAttack", nowMS)
 	}
 	target.Behavior.OnDamage(a, target, t, out, opts, nowMS)
 	t.Behavior.OnDamageDealt(a, t, target, out, opts, nowMS)
@@ -3402,6 +3427,11 @@ func (t *TankActor) HandleInput(a *Arena, msgID uint16, payload []byte, nowMS in
 	}
 }
 
+func (t *TankActor) clearPKSafe(a *Arena, nowMS int64) {
+	t.PKSafeUntil.Clear()
+	t.RemoveBuffByTemplate(a, 1, nowMS)
+}
+
 func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 	prevCaster, prevSlot, prevDmgID := a.ActiveCaster, a.CurrentSlot, a.DamageContextID
 	a.ActiveCaster = t
@@ -3416,12 +3446,11 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 	stealthVersion := t.BuffVersion(510501)
 	if req.Slot == 4 {
 		if CastGuildSkill(a, t.Guild, t, req.Dest, req.TargetID, nowMS) {
-			t.PKSafeUntil.Clear()
+			t.clearPKSafe(a, nowMS)
 			if t.HasBuff(510501, nowMS) && t.BuffVersion(510501) == stealthVersion {
 				BreakGuildStealth(a, t, nowMS)
 			}
 			t.RemoveBuffByTemplate(a, 358902, nowMS)
-			t.RemoveBuffByTemplate(a, 30105, nowMS)
 			return true
 		}
 		return false
@@ -3437,7 +3466,7 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 	if t.Behavior.Cast(a, t, req, nowMS) {
 		castEmitted := len(a.packets) > beforePkts || a.sceneCounts() != beforeScene
 		if castEmitted {
-			t.PKSafeUntil.Clear()
+			t.clearPKSafe(a, nowMS)
 			if pkt := t.Behavior.CooldownPacket(a, t, req.Slot, nowMS); pkt != nil {
 				a.EmitPacket(*pkt)
 			}
@@ -3445,7 +3474,6 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 				BreakGuildStealth(a, t, nowMS)
 			}
 			t.RemoveBuffByTemplate(a, 358902, nowMS)
-			t.RemoveBuffByTemplate(a, 30105, nowMS)
 		}
 		return true
 	}
@@ -3457,7 +3485,7 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 		if sc, ok := t.Behavior.(interface{ HandlesSlot0Cast() bool }); ok && sc.HandlesSlot0Cast() {
 			return false
 		}
-		t.PKSafeUntil.Clear()
+		t.clearPKSafe(a, nowMS)
 		interval := t.FireIntervalMS(a, nowMS)
 		cdSlot.SkillID = t.BasicSkillID
 		cdSlot.End.Set(nowMS + interval)
@@ -3472,7 +3500,6 @@ func (t *TankActor) executeCast(a *Arena, req CastRequest, nowMS int64) bool {
 			BreakGuildStealth(a, t, nowMS)
 		}
 		t.RemoveBuffByTemplate(a, 358902, nowMS)
-		t.RemoveBuffByTemplate(a, 30105, nowMS)
 		return true
 	}
 	return false

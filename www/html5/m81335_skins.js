@@ -2,8 +2,8 @@ import {m81333ValueSha} from './m81333_skins.js';
 
 // Cosmetic presentation only, pinned to exact M34. This module has no network
 // mutation, player database, pricing, ownership, or native combat authority.
-export const M81335_SKINS_SHA256='387cdd7107272d7a14d79f45532553578d104c1f574a24c6091062c34813c9fc';
-const HYDRATED_SHA256='aaffb5badcdf8764332787984690a059d04aee2238fb8c7c058139dd336f20b5';
+export const M81335_SKINS_SHA256='96ea958ea903a8a7d5722fec083b809e3696be45864c1052b2de8b2d95b76e30';
+const HYDRATED_SHA256='5cee237862196dd14a22915f10269a7fe2e0aa38830f76be6e988331502de165';
 const SOURCE_SHA256='23d1b846b35367e5c91b25e048cabc72bccdf5ea5e397763be6f80868d646554';
 const TARGETS=[{"tankId":10000038,"externalId":10380,"itemId":2903813,"kind":"newGeometry"},{"tankId":10000040,"externalId":10400,"itemId":2904014,"kind":"newGeometry"},{"tankId":10000067,"externalId":10718,"itemId":2906714,"kind":"alias"},{"tankId":10000067,"externalId":10719,"itemId":2906715,"kind":"alias"},{"tankId":10000047,"externalId":10716,"itemId":2904714,"kind":"alias"},{"tankId":10000048,"externalId":10720,"itemId":2904813,"kind":"alias"},{"tankId":10000075,"externalId":10723,"itemId":2907515,"kind":"alias"},{"tankId":10000051,"externalId":10636,"itemId":2905122,"kind":"druid"},{"tankId":10000107,"externalId":866,"itemId":2970212,"kind":"hikari"},{"tankId":10000074,"externalId":3007415,"itemId":2907415,"kind":"fire"}];
 const COUNTS={"skills":25,"buffs":86,"exhibits":17,"sceneItems":5,"appearances":10,"aiNPCs":0,"aiArms":0,"mapNPCs":0};

@@ -2,12 +2,9 @@
 - /rez/serverList.cub
 + /rez/**
 + /assets/**
-+ /html5/assets/**
-+ /html5/assets_*/**
-+ /html5/vendor_m82/**
-+ /html5/*_catalog.json
 + /*.dat
 + /*.swf
 + /*.swz
 + /mdlist.xml
++ /crossdomain.xml
 - **

@@ -245,3 +245,59 @@ func CheckTrailingZeroPadding(payload []byte, consumed int) error {
 	}
 	return checkTrailerPadding(payload, consumed)
 }
+
+// Skin chip & claim result codes matching Sixcube NotifySkinChipResult / NotifyGetTankSkinResult.
+const (
+	BuySkinChipOK          uint32 = 1
+	BuySkinChipErr         uint32 = 5
+	BuySkinChipOwned       uint32 = 6
+	BuySkinChipLackCoin    uint32 = 7
+	BuySkinChipNotOpen     uint32 = 8
+	BuySkinChipCoinTypeErr uint32 = 9
+
+	GetTankSkinOK          uint32 = 1
+	GetTankSkinErr         uint32 = 5
+	GetTankSkinNotComplete uint32 = 6
+	GetTankSkinOwned       uint32 = 7
+)
+
+// TankSkinChipInfo represents one entry in S1163 NotifyTankSkinChipInfo.
+type TankSkinChipInfo struct {
+	SkinID   uint32
+	Schedule uint32
+}
+
+// EncodeTankSkinChipInfo builds S1163 (<H count + each (<I skinID + <I schedule)).
+func EncodeTankSkinChipInfo(chips []TankSkinChipInfo) []byte {
+	w := NewWriter(2 + len(chips)*8)
+	w.WriteU16(uint16(len(chips)))
+	for _, c := range chips {
+		w.WriteU32(c.SkinID)
+		w.WriteU32(c.Schedule)
+	}
+	return EncodeFrame(MsgSTankSkinChipInfo, w.Bytes())
+}
+
+// EncodeSkinChipResult builds S1164 (<I result + <I skinID + <I schedule).
+func EncodeSkinChipResult(result, skinID, schedule uint32) []byte {
+	w := NewWriter(12)
+	w.WriteU32(result)
+	w.WriteU32(skinID)
+	w.WriteU32(schedule)
+	return EncodeFrame(MsgSSkinChipResult, w.Bytes())
+}
+
+// EncodeGetTankSkinResult builds S1165 (<I result + <I skinID).
+func EncodeGetTankSkinResult(result, skinID uint32) []byte {
+	w := NewWriter(8)
+	w.WriteU32(result)
+	w.WriteU32(skinID)
+	return EncodeFrame(MsgSGetTankSkinResult, w.Bytes())
+}
+
+// EncodeRepeatGiveTankSkin builds S1185 (<I repeatItemID).
+func EncodeRepeatGiveTankSkin(itemID uint32) []byte {
+	w := NewWriter(4)
+	w.WriteU32(itemID)
+	return EncodeFrame(MsgSRepeatGiveTankSkin, w.Bytes())
+}

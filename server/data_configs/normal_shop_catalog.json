@@ -5664,6 +5664,3231 @@
       "autoUse": false,
       "available": true,
       "boxId": 2005025
+    },
+    {
+      "goodsId": 102003075,
+      "itemId": 2003075,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Lữ Bố",
+      "description": "Mở 1 trứng: 10% nhận Lữ Bố; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/16ecebb0aeb1694e8b55b46b0289f081.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "94fbb1ed1135a6996ef4715fb16dbfba41b896c193ee0daf741d808436b3587a"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2003075
+    },
+    {
+      "goodsId": 102003088,
+      "itemId": 2003088,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Gilgamesh",
+      "description": "Mở 1 trứng: 10% nhận Gilgamesh; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/0bcf07559fbb20cd7f6181d4eb7e9ef0.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "e80a8312ee7b0fbfa715a6912e7475e63e431a7c884a4627aefb782b43597232"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2003088
+    },
+    {
+      "goodsId": 102010002,
+      "itemId": 2010002,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Black Panther",
+      "description": "Mở 1 trứng: 10% nhận Black Panther; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3bbf08251ba493e42786bbda1bc16983.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "b2541196847e22d4c83ba5b0d2818fded1f43c08efc730db059136d7e2e1c21e"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2010002
+    },
+    {
+      "goodsId": 102010005,
+      "itemId": 2010005,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Ngưu Ma Vương",
+      "description": "Mở 1 trứng: 10% nhận Ngưu Ma Vương; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/034ec00f504dd4e9b7d32bf784c9ce31.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "924d8df862d864781c01b3e0570e2d59ffff38df7dc5790a561fd92ba85a9553"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2010005
+    },
+    {
+      "goodsId": 102710018,
+      "itemId": 2710018,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Thánh Gióng",
+      "description": "Mở 1 trứng: 10% nhận Thánh Gióng; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/de641d42d575fbe946706c1968e5b16f.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "4f975e17d4fdb9b860cb74715944846a3180843846a9ad54a551cb676521c2b4"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710018
+    },
+    {
+      "goodsId": 102710025,
+      "itemId": 2710025,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Sơn Tinh",
+      "description": "Mở 1 trứng: 10% nhận Sơn Tinh; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/ee1141b63c8127becf943f3980746d51.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "395d26c13aeca2f37bdeb6c21819a776d42482e2a470d9ee85aa2d4084128778"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710025
+    },
+    {
+      "goodsId": 102710026,
+      "itemId": 2710026,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Bí Ngô Vương",
+      "description": "Mở 1 trứng: 10% nhận Bí Ngô Vương; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/29447d5eea0c80575cba51df75229693.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "a585c23133301b8d2eb05cbd9c666fdbf785c2f4309d4645ccb0ceef8b33492b"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710026
+    },
+    {
+      "goodsId": 102710028,
+      "itemId": 2710028,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Ông già Noel",
+      "description": "Mở 1 trứng: 10% nhận Ông già Noel; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/6cd523a4ec25c9c0ac1a40c085177817.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "c8e1c8449e32ddff30548c9a66704bf4dc567245a9bee541c0d16e1c4ca0215a"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710028
+    },
+    {
+      "goodsId": 102710030,
+      "itemId": 2710030,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Quan Công",
+      "description": "Mở 1 trứng: 10% nhận Quan Công; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/c8a726ecf93a992918350cbf1f3204e8.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "a5ecb76a52987f9562e66a9ecc180bc2c64c789ddb94663f5eb81f0c35dc901f"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710030
+    },
+    {
+      "goodsId": 102710032,
+      "itemId": 2710032,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Medusa",
+      "description": "Mở 1 trứng: 10% nhận Medusa; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/4ebe710f5f5749d98ac2f62b8f1c616b.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "c90229dab94f2185d2770a80636d749a611aab152a99032355d5098a0e3d7240"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710032
+    },
+    {
+      "goodsId": 102710034,
+      "itemId": 2710034,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Minion",
+      "description": "Mở 1 trứng: 10% nhận Minion; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/731f0394c2cd4f11bdc197ec2fa8ae62.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "1200529fa6c617ddea923c6a61ccbcd4868a1133a2ea8586f976982dfa255444"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710034
+    },
+    {
+      "goodsId": 102710037,
+      "itemId": 2710037,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Thạch Sanh",
+      "description": "Mở 1 trứng: 10% nhận Thạch Sanh; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/e248d1eeadae9e4cf80bb528e759f2d5.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "51e3488cdab5362e8076c4829b26baf03a2f4a29ea16926669f1460a100399cc"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710037
+    },
+    {
+      "goodsId": 102710042,
+      "itemId": 2710042,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Triệu Vân",
+      "description": "Mở 1 trứng: 10% nhận Triệu Vân; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3ee6eedc0ec5852a674811317cf3d058.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "d60d275266b7aa8e3732246e1fa70d1f481eb8131f7593d059926a0c484c5961"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710042
+    },
+    {
+      "goodsId": 102710048,
+      "itemId": 2710048,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Baymax",
+      "description": "Mở 1 trứng: 10% nhận Baymax; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/677a8f3f96ed80675ceb586dba8e38f7.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "c6a700b445021aa913f1621d085bca7e954c2ab9ae412ada44706abdabdab654"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2710048
+    },
+    {
+      "goodsId": 108000100,
+      "itemId": 8000100,
+      "tab": 1,
+      "grantKind": "item",
+      "name": "Trứng Tank [Groot]",
+      "description": "Mở 1 trứng: 10% nhận Teddy Bear; 90% nhận một phần nguyên liệu nâng cấp tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/caa702cb1df9303735d1f63951d9fa55.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "4edb77ef0aebcb7b63d25e9edeb4cdb3d45230d0a0ce5a52dbf7580df23f2140"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 299,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 3,
+          "price": 299,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 8000100
+    },
+    {
+      "goodsId": 202000013,
+      "itemId": 10000039,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Thor",
+      "description": "Khi sấm sét kéo đến thích cầm búa vung ra khắp nơi, làm bị thương những người khác",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/a1649a6f843b057e6811071daa8fb02b.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "fc50f7b2cd4d66a7bf4a0179273da6efefaa0ab4e4175b921b6c1859fbaa253b"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000014,
+      "itemId": 10000040,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Người Sói",
+      "description": "Chớ có dùng Móng Thép gãi ngứa!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/64fb4afa91a538cccb8230fc7542b03f.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "e75fcac0de0e1fd5eaf9f749f47f230002b837d607fab64ba6035aab09b5f629"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000015,
+      "itemId": 10000041,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Legolas",
+      "description": "Vị hoàng từ sống trong rừng nhưng vẫn có khí chất cao quý!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/eb42b083c53c15877f408d37c41e001a.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "752d7ab42f41f037c3605266fee35fdccad077ba166a5aedd24b01d9d5a88912"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000016,
+      "itemId": 10000042,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Songoku",
+      "description": "Chiến sĩ siêu cấp Hành Tinh Saiya——Kakarot, ở trái đất hắn có tên giống Tôn Ngộ Không!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/9af9f06f135c3c895010fdfda3f82cd1.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "fd09b8e9f80ec8f0a63b50f996f48b9b3fc557ba45e8a332e379f872ffc0edb9"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000019,
+      "itemId": 10000044,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Naruto",
+      "description": "Naruto thôn Ninja kiệt xuất mở ước được làm một CEO thành công, giàu sang phú quý! Nếu không có ước mơ thì chẳng khác gì con cá mắc cạn?",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/5ad4565bf3072ebb4788d7cd118304e3.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "1fd33903329fa72f40d288bea630a78afab60d278ed9dde5b3d6a448bf7b37fd"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000020,
+      "itemId": 10000045,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Bọt Biển",
+      "description": "在我看来，扔肥皂与捡肥皂都是人生的一大乐趣。今天你捡肥皂了么？",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/6de240ad7fd5d288d88af3576ed7210a.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "e224209f64e19f6861b92438628acef3b479b37ad9781ccec8af2d8c2bbcea16"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000021,
+      "itemId": 10000046,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Luffy",
+      "description": "Đội mũ cỏ vươn ra biển lớn, nghe nói là kẻ mơ trở thành Vua Hải Tặc!!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/a692892a575419d7a49fe2ded83f66f1.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "30a80e865659e5dc9be99b4648714fc533c74a8e709458695a29e813db7f09ca"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 50000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000022,
+      "itemId": 10000047,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Pikachu",
+      "description": "Đao chém dây điện, tia lửa có tia chớp",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/cfb8becbfa1166dcf485bc4d3c2b0604.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "93339f84663552acce1202e696667ff30810a5e96aaf148428a49e60edd245a1"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000023,
+      "itemId": 10000048,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Sát thủ",
+      "description": "Ẩn thân, đột kích và kết liễu mục tiêu.",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/c3321a91e91b26dfe1cb4cf1cc5833cd.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "ea222755c86b1566332b66f9f516ab2f61ab6105538a437f259461d1adee37d0"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000024,
+      "itemId": 10000049,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Transformer",
+      "description": "Ta là con ong nhỏ, vo ve vo ve",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/009945e0c90f14468eb0d4757278d5a3.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "042f75ac6453b5a2205bdfb6471dd5c554fdc4685f4fc0509452b4e7edd19f1a"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000025,
+      "itemId": 10000050,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Thợ Săn Thời Gian",
+      "description": "Ta đưa bạn đi, nào",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/0586d19dcf773b0d29b63f97a45fcd67.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "cf848f77c1dda2c263eefb7a6f4ba84ef77c56bc9253d00538b68508124cfada"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000030,
+      "itemId": 10000055,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Kakashi",
+      "description": "Ta là sứ giả copy đâyyyyyyyy!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/a1598edbe702d23a003abf1d67f5fe58.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "0e2f468d8b52c84d149f1f31fde359514e86e701b65a038b64d143d09ec07a93"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000033,
+      "itemId": 10000057,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Dracula",
+      "description": "Ah, máu!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/10cc9149b800f3f2f5d556a0d1a715a3.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "9d66d555ae3f7eb430e0e5a980d5b98c296d4c60e7d471bf2e6f5d5da65f456c"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000035,
+      "itemId": 10000059,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Phượng Hoàng Lửa",
+      "description": "Phượng Hoàng niết bàn, dục hỏa trùng sinh",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/36d2d24fb84f82e7be4a27360ba73a79.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "3d36b38e72fe59cfbb575589c9262f2a4a0cf4120cdc2e8b30439bee6d1a0178"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000038,
+      "itemId": 10000062,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Optimus Prime",
+      "description": "Tự do là quyền chung của muôn loài",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/acf82d93bdcf3e001955b4191370839f.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "a560c6b957de3481dc3baf6b025fee098cd43d93fd8d7b259f37d57f83aa0a00"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000041,
+      "itemId": 10000064,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Ichigo",
+      "description": "Sức mạnh thay đổi vận mệnh!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/7f4c8f729ab276205558bdd9bcc16389.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "46b4e473958cba06fdebc3d28d321d6ee286d99a14c99e4eeee778a0689bdd59"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 50000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000042,
+      "itemId": 10000065,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Tiên Cá",
+      "description": "Bạn phân biệt được nước mắt và nước biển không?",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/74b8aec480dc306eaa194aa566aa8a24.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "87ede9b6b793097ecfdf1b01492e340f69c18d9134fa8c8528f8a588366f963a"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 50000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000043,
+      "itemId": 10000066,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Edwina Knight",
+      "description": "Cho dù cả thế giới chống lại ta, ta cũng không chùn bước.",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/40d8efe9e90c12ef93b25709ec264a7b.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "255eb42d09da787b9a3598dee2471e0051e8c573aaea797d67ba136e000b560e"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000049,
+      "itemId": 10000069,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Bò Cạp Độc",
+      "description": "Nọc bò cạp không tha cho bất kỳ ai.",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/04b931c8b544866b675ffcf1c6d13845.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "1d433c940463e830ac892800cd7264f883720671d8ba4264dd0c721a8e16925d"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000050,
+      "itemId": 10000070,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Deadpool",
+      "description": "Tử vong mới là cảnh tưởng đẹp nhất",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/2f93634a3175f795ba7c8bdc676fb9ec.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "4fbdf2df9dbf2a2d98e9c207bc2e71d3294f78d7172c5622ce56243b10553fb9"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 50000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000051,
+      "itemId": 10000071,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Joker",
+      "description": "猜一猜，你打的这个人是我么",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/c4be3754ee7d306b37e6fdea928e452a.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "19a76410e45b910f1ac763e22b7986d946f41b6e95adff61bfb626b1d61b98b7"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000054,
+      "itemId": 10000074,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Điêu Thuyền",
+      "description": "Tuyệt sắc.",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/8d60b79c4427a9851f1687c235f188bb.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "572c6e0ef87ae3030b3c6dac4363ab587581d8a33e8959c8ff547a0ad0ddec88"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 202000076,
+      "itemId": 10000072,
+      "tab": 2,
+      "grantKind": "tank",
+      "name": "Apocalypse",
+      "description": "Bắt đầu mới mang tên Khải Huyền!",
+      "icon": {
+        "url": "/rez/zh_CN/avatar/micro/1bda24f1bc5d330e723711a9f079690d.png",
+        "width": 24,
+        "height": 24,
+        "sha256": "d7d4a3b76562d7f137150c9bae0f0201adf3fdcce9643be4b9e0b105c1bbe6c4"
+      },
+      "containerType": 0,
+      "maxCount": 1,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 402100002,
+      "itemId": 2100002,
+      "tab": 4,
+      "grantKind": "item",
+      "name": "Loa Lớn",
+      "description": "发送全服喊话",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/eb768cc3d4bea65397e7c7b3468a73bc.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "73754cc0e9ff458a3b51b98faea8f7eac7f4b31fe63c507e39b1f16d179e1396"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 20,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 402600008,
+      "itemId": 2600008,
+      "tab": 4,
+      "grantKind": "item",
+      "name": "Thẻ Tháng Xu Khóa",
+      "description": "花费188点券就可以购买这张礼券月卡，30天内每天可以返还30礼券和1个神秘球，超级优惠哦",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/68a4e8d71fc3295cfaa0b2b7968de8c3.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "d47d48af67e61261bb0bcbe593247ad17c1176ee7aecd88e8415a60d3bee1b0a"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 200,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 402700002,
+      "itemId": 2700002,
+      "tab": 4,
+      "grantKind": "item",
+      "name": "Thẻ Cống Hiến Guild Bạc",
+      "description": "Sử dụng để tăng 100 quỹ Guild và 100 công trạng cá nhân.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/62490db83d9632667260d49c8e9536c8.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "3e44d2518e3cf3ea21e308e067e87cf3f652706e9e43acfaea6f2ff267929b8c"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 100,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 402700004,
+      "itemId": 2700004,
+      "tab": 4,
+      "grantKind": "item",
+      "name": "Thẻ Cống Hiến Guild Vàng",
+      "description": "Sử dụng để tăng 10000 quỹ Guild và 1000 công trạng cá nhân.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/65ee61fec655f33ec75c0d823c8f9a59.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "9d91b342c0c066e502ec108a54442bd6306911e72b49c349f86b5e4b4002653c"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 10000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000001,
+      "itemId": 3000001,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Mảnh Sắt",
+      "description": "Vật liệu cường hóa lv1",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/1a5e1cc83e921dc56b7625cd5a5cfb52.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "c03d5fab77bbfdd10a027cc77351fe7d414812a90b88590bb6351113c075152a"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000003,
+      "itemId": 3000003,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Mảnh Thép",
+      "description": "Vật liệu cường hóa lv2",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/9d4d816b683f70cf9da21fb8ee7ec7aa.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "5cc2c1a9daacba727945b504231ec4ba22656c72ba7fc078b0492570610eb086"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000004,
+      "itemId": 3000004,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Carbon",
+      "description": "Vật liệu cường hóa lv3",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/f1605720fa7920531280f93d45038151.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "f834404129ad657f59236af72e54f46a8563e2e3eb2a667b73c6f0767b4c81fe"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000005,
+      "itemId": 3000005,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Alumin",
+      "description": "Vật liệu cường hóa lv4",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/bde2ae7df41a94cf738cd6d525c99fe2.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "bc08887f11a72ad80cf775d69bb4b4458e7ae1cf6a7570de09ef988e4f548305"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 2000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000006,
+      "itemId": 3000006,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Volfram",
+      "description": "Vật liệu cường hóa lv5",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a6b341a2a2e3f24ce35177ffff7aba5b.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "f780691d2cac619deae5488d9a1614f533179f27f395261b9ea359e135a50de8"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 2500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000051,
+      "itemId": 3000051,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Topaz",
+      "description": "Vật liệu cường hóa Tank lv1",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/d9f4b278ee82a3dcb681e050043c1cf2.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "0f05a6aba1b9b2ed500f62299b114694b7a7c2eb1b1eee59870f7bc40befe884"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000052,
+      "itemId": 3000052,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Hồng bảo",
+      "description": "Vật liệu cường hóa Tank lv2",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a326ac56c7464e8c6e615fb8cdeda8ff.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "ed5091736bfe22007a6fc8ce075be195e4e6207540c02dbfc7e195ff3ad32001"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000053,
+      "itemId": 3000053,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Lục bảo",
+      "description": "Vật liệu cường hóa Tank lv3",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/d2279bafa5b0e7467e06902c470a71d2.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "b35ba0b500c69997d8e0412091da3cbf9bd882928b9d09811586efbf77e8ef48"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000054,
+      "itemId": 3000054,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tử bảo",
+      "description": "Vật liệu cường hóa Tank lv4",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/d7c93c9986fba97e28f0e5e84e5d5933.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "d1e7dbcc0591fd2b487db53a204e9d0a8012097ffe333a3a8ef2778250f8d189"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 2000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000055,
+      "itemId": 3000055,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Saphire",
+      "description": "Vật liệu cường hóa lv5.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3fc4b22140cccd6522bb10437e6cc8dd.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "cc7d98a492970940450f79d29b2ea28dcb7bf0e448a2891f0dfdf72f624d32eb"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 2500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000147,
+      "itemId": 3000147,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Thủy Tinh Moonlight",
+      "description": "Dùng để nâng cấp 7 tank cơ bản - Rớt trong giải so tài - xếp hạng Hoặc mua trong SHOP",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/31a122db9b3cdf9033e5193c064fa6af.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "1ebc5d3bfade8cfef1858476738f4fa6a496e4b49274d7f1fe15ba34abe53a75"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000148,
+      "itemId": 3000148,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Thạch anh mặt trời",
+      "description": "Dùng để nâng cấp các tank cao cấp - Rớt trong giải so tài - xếp hạng Hoặc mua trong SHOP",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/e09749aa8ffd05cca3c7d8a9b11e89db.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "12fa91ba649445d3a18d975031926c64d6bf5bc62c8f2af192ee21db10fb3924"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 2000,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 503000151,
+      "itemId": 3000151,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Phiếu đổi Skin Tank",
+      "description": "Dùng đổi skin tank !",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/bcda3ebb1c2c73deb059826a1b1dcc86.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "8075835fc6fd77af3e4c0d825c41d4898b71f5bbd640dd5c8701fe4f5a76faad"
+      },
+      "containerType": 3,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 2,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505610101,
+      "itemId": 5610101,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv1 - Tấn công vật lý",
+      "description": "Chỉ số: 0.5 Tấn công vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/d8ac7ea5f63898ee39497161e9e91470.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "3ef307ad93c9407c8fac9ff90f0d6834dab1dd638190fa85aab63470fec716c1"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 20,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505610105,
+      "itemId": 5610105,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv1 - Tấn công năng lượng",
+      "description": "Chỉ số: 0.5 Tấn công năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/33628a4e5e366fe68c52d5e11fe2162d.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "aac0ba164024a2ace1a4d2e5689065b5df14a38d4a9904020bb61f1422ee8e5c"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 20,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505610205,
+      "itemId": 5610205,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv1 - Giáp",
+      "description": "Chỉ số: 0.4 Giáp.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/62f756e447d1e4f8d30d99817f8361d5.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "55a0aa8c0306ece3947f1db202b751ca3ffb33da332b1ed6c20d945065ffe708"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 20,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505610309,
+      "itemId": 5610309,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv1 - HP",
+      "description": "Chỉ số: 6 HP.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/50a560ce19b61ebce80d400019006bba.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "baa4e12c6a4b3f337dd485561a77aeb48da2e29cb182d6172f72cb996f1e2f42"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 20,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620101,
+      "itemId": 5620101,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Tấn công vật lý",
+      "description": "Chỉ số: 0.75 Tấn công vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/8e5e46a9ab66c254bca00a6ad984edc4.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "2ef6f1f799ccf804dcefc35ea40340fb8cfc34e32fb1597917105450d6c85a27"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620102,
+      "itemId": 5620102,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Tốc độ bắn",
+      "description": "Chỉ số: 0.3% Tốc độ bắn.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/cea2b45c8822cb72185cf00b1adaefa8.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "6701797f1a8cd1b3dcb3ebcd236cf11e5094ca62e7b2ac338f6ec9ab1673b5e3"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620105,
+      "itemId": 5620105,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Tấn công năng lượng",
+      "description": "Chỉ số: 0.75 Tấn công năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/426456a286c833c525b3bcdfd53eeb77.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "c4f21134a4bd325d822645d95d138e35d2446b7ac6b72d064ceb2a112749d56e"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620205,
+      "itemId": 5620205,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Giáp",
+      "description": "Chỉ số: 0.6 Giáp.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/20d90b28333fea3603c6b15eed8cef0c.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "fa2332af8e6d983a29ba1f344cbce9857a796e28ffe3697fcc33e7a82828dad1"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620206,
+      "itemId": 5620206,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Tốc độ bắn",
+      "description": "Chỉ số: 0.3% Tốc độ bắn.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/7fcec0a08e875a286f8a449ce63a0d2d.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "340a4365009241c02aedab317cb52f3037ca89d5621356ab94b135ae6bbe363c"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620207,
+      "itemId": 5620207,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Giảm hồi chiêu kỹ năng",
+      "description": "Chỉ số: -0.3% Giảm hồi chiêu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/48ed311212722ad1c0495bb6646f6710.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "a924e96ae80af2c4310bf47b8643412ec3a436a8ce773d40e9d5ba223292d214"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620309,
+      "itemId": 5620309,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - HP",
+      "description": "Chỉ số: 9 HP.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/491a1bc8b4840418b763a8164de59788.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "4e56c99c0e48e8924a9b3a0446ff1f775f5729a8c6baba0f31b74187a636f50b"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620310,
+      "itemId": 5620310,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Xuyên giáp vật lý",
+      "description": "Chỉ số: 0.45 Xuyên giáp vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/9e8689ed708dbcc2c18668d7d033f5cd.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "39fd30299a8725e7878d2b56135ea16a920ecec4d67fca69989634d45b2be14b"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505620312,
+      "itemId": 5620312,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv2 - Xuyên giáp năng lượng",
+      "description": "Chỉ số: 0.45 Xuyên giáp năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/29238e65a37ed831470f6c2cc47ce477.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "09b3a4b36f879ef1469af68664e0580da1e9446842077edacb3cc6240fce7e5d"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 60,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630101,
+      "itemId": 5630101,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Tấn công vật lý",
+      "description": "Chỉ số: 1 Tấn công vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/abdea326f4b5a6587027e058172db00a.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "fb2825a85c42b3bb82333689f26f70da1c0edd540d3921e8de714e2b4c5cd1a4"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630102,
+      "itemId": 5630102,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Tốc độ di chuyển",
+      "description": "Chỉ số: 0.4% Tốc độ di chuyển.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/7441e96727e85ac8a51b636791bfb93a.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "95839da6436ce02f4316beaec1618b808eca33c64a06ff5b1b904afdcf235185"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630103,
+      "itemId": 5630103,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Hồi HP mỗi 5 giây",
+      "description": "Chỉ số: 2 Hồi HP mỗi 5 giây.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/94fc7c2311ffae4f04ba3cc3f203f574.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "436b8dae636fe0196b8f661aa8652bdc425c1e3b98f26c5381612030586e8c16"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630104,
+      "itemId": 5630104,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Hút máu kỹ năng",
+      "description": "Chỉ số: 0.4% Hút máu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/67b728fc8563ef34466c6e0241d02c31.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "8c34f100ce5fa950cc8d97c19bf128fbcc1ac581203c42f329db6cefc57b84d9"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630105,
+      "itemId": 5630105,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Tấn công năng lượng",
+      "description": "Chỉ số: 1 Tấn công năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/19430d4b029a3ed9329b70ddc20aef72.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "3828b8a25cf3b849d12ab08032ffc2e8d941a8bb2a92ca005f23581cb15bc61a"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630205,
+      "itemId": 5630205,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Giáp",
+      "description": "Chỉ số: 0.8 Giáp.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/2bd3c8377bdb1eda1ae9c5d15bc43be9.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "1123d936ea181da30048fb867f1529e9f9b0afefeb07360db8b313f47e1d0248"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630206,
+      "itemId": 5630206,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Tốc độ bắn",
+      "description": "Chỉ số: 0.4% Tốc độ bắn.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/d53d8f1ebdd49624ffab0eb210463cca.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "7c6075cd8e65d47b2fc030e07b2349db469d5257e3def1f4fe0d78f4e170573f"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630207,
+      "itemId": 5630207,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Giảm hồi chiêu kỹ năng",
+      "description": "Chỉ số: -0.4% Giảm hồi chiêu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a2fb0e47978d23d12a8e03cf120b581b.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "0fe171cb74d1c254b0c7a326bbb6e9ddf0295c76196e55c238dbbf65a9647afd"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630208,
+      "itemId": 5630208,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Hút máu bắn thường",
+      "description": "Chỉ số: 0.4% Hút máu bắn thường.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/f7f0a960763aa0bba26cbfe78c48b87d.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "04ce807f5804acbe73810b2f564a94fdb107b9e5be905dc7526ebb23d70b91ae"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630309,
+      "itemId": 5630309,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - HP",
+      "description": "Chỉ số: 12 HP.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a62f2d4c6084a42891525ae6c9651ce1.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "269964e8edcde574a65875742a16a242f2ca1c260a49e17726adfec4d7261c8a"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630310,
+      "itemId": 5630310,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Xuyên giáp vật lý",
+      "description": "Chỉ số: 0.6 Xuyên giáp vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a9e06aad0b452d276b231d9404f6e55a.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "f9a4d18cf9ec4a2a8a914920e973abe0aadf22bf8c82dcfcd1bc7c5c40c18c5d"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630311,
+      "itemId": 5630311,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Tỷ lệ bạo kích",
+      "description": "Chỉ số: 0.4% Tỷ lệ bạo kích.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/b4615a577e45a970802d2a833a4e5e75.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "ae96575d7698679d824ab06536ed60a170de015b5ab45bf282cba7a875e6d935"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505630312,
+      "itemId": 5630312,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv3 - Xuyên giáp năng lượng",
+      "description": "Chỉ số: 0.6 Xuyên giáp năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/7f674ab69cf520874cbf63778409583e.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "e52b1ac97e45a05e8bc672a402a07d6d5d9248e50b605cee6731af4f3b3d713e"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 170,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640101,
+      "itemId": 5640101,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Tấn công vật lý",
+      "description": "Chỉ số: 1.75 Tấn công vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/bb109a4cabee54c906999a84f8737908.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "35f17857d41c77b09b6df39ac801e123fb05b727d9a1624f0b0f1c1f0a0eaa7c"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640102,
+      "itemId": 5640102,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Tốc độ di chuyển",
+      "description": "Chỉ số: 0.7% Tốc độ di chuyển.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/9d5851b54fc1a373123be0d655242633.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "6977775777569de372adb3736ae5e8c64f604a5a43ec5cfde3356c1d41f1fa6a"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640103,
+      "itemId": 5640103,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Hồi HP mỗi 5 giây",
+      "description": "Chỉ số: 3.5 Hồi HP mỗi 5 giây.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/611ce1b548cf3819809da92a28e39fd2.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "3e4cb8307bfb8df72ada1f3785cf87ff4959faa143d14e1128f41139ff7c1d3c"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640104,
+      "itemId": 5640104,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Hút máu kỹ năng",
+      "description": "Chỉ số: 0.7% Hút máu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3e6be05c951ac048e7f1e505ff40afe0.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "e574c7ae75c4940988dc4b817e12a7902f50fe290cb6b667ccc38044601d026b"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640105,
+      "itemId": 5640105,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Tấn công năng lượng",
+      "description": "Chỉ số: 1.75 Tấn công năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/27d8b52bb90db6dacdee2a137746ecc3.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "512581efa978d3ef922100c4346643b5ba38419000291af6bb5f631cee59c0b7"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640205,
+      "itemId": 5640205,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Giáp",
+      "description": "Chỉ số: 1.4 Giáp.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/a5987bff39ba7cb5c90a528c2b5c3fc3.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "16b32904c0b41fe3553cc9eb3aadb5bf6375986d7308c09e7e955b82d5e38ada"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640206,
+      "itemId": 5640206,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Tốc độ bắn",
+      "description": "Chỉ số: 0.7% Tốc độ bắn.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3da3ef61302df7dd07ba8a58260c1592.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "5ce7a1b76cd5abdd15ce36a3ffd92fac1bff7e2b63f6743afc86f6f84fcf46ab"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640207,
+      "itemId": 5640207,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Giảm hồi chiêu kỹ năng",
+      "description": "Chỉ số: -0.7% Giảm hồi chiêu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/c68864333ddb26cdaae5704a33dfa4f9.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "118dd2e3e378e31d84c0ab02881757ede2df5de4424420144ca15b9f48d606af"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640208,
+      "itemId": 5640208,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Hút máu bắn thường",
+      "description": "Chỉ số: 0.7% Hút máu bắn thường.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/5c6c38c686b468723d96874badadba5b.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "f833408c588cf2d9a0aec3b122275b90b94a96b929c39efbcc3239742a6b60bd"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640309,
+      "itemId": 5640309,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - HP",
+      "description": "Chỉ số: 21 HP.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/4d1c22203cef41d4fa9bf30cd1a027bb.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "aec64c20a08efd9158bd090c10c53114ee99e2d7b66b6744643da957328fd5d4"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640310,
+      "itemId": 5640310,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Xuyên giáp vật lý",
+      "description": "Chỉ số: 1.05 Xuyên giáp vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/abdb1359583ffa85e66a232fcd7f197a.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "5e47c4a7cf31f394b878cffff1037414a18f65b147dd5be6d2b5460e3ab36a28"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640311,
+      "itemId": 5640311,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Tỷ lệ bạo kích",
+      "description": "Chỉ số: 0.7% Tỷ lệ bạo kích.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/15bc11ac10ea449ed4f2ac434fefe251.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "f0916cd0e82c64886eb85ca365085a7720f4272a2d1dd2ee975ca1a80ed01181"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505640312,
+      "itemId": 5640312,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv4 - Xuyên giáp năng lượng",
+      "description": "Chỉ số: 1.05 Xuyên giáp năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/00c08f8aa528232836eb9ef03ac02cfc.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "3776bd5f9726645ae3ae24c495b38b5c6129e9bded12eb8717495afeb55725b4"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650101,
+      "itemId": 5650101,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Tấn công vật lý",
+      "description": "Chỉ số: 2.5 Tấn công vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650102,
+      "itemId": 5650102,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Tốc độ di chuyển",
+      "description": "Chỉ số: 1% Tốc độ di chuyển.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/e746fa5d9cdd679e5d6167cd8a129de7.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "ad076c7a1f6f1c1f8ac8f3382f2614907675abc37dc45ed0c8d7b21176ef6828"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650103,
+      "itemId": 5650103,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Hồi HP mỗi 5 giây",
+      "description": "Chỉ số: 5 Hồi HP mỗi 5 giây.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650104,
+      "itemId": 5650104,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Hút máu kỹ năng",
+      "description": "Chỉ số: 1% Hút máu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650105,
+      "itemId": 5650105,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Tấn công năng lượng",
+      "description": "Chỉ số: 2.5 Tấn công năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650205,
+      "itemId": 5650205,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Giáp vật lý",
+      "description": "Chỉ số: 3 Giáp vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650206,
+      "itemId": 5650206,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Tốc độ bắn",
+      "description": "Chỉ số: 1% Tốc độ bắn.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650207,
+      "itemId": 5650207,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Giảm hồi chiêu kỹ năng",
+      "description": "Chỉ số: -1% Giảm hồi chiêu kỹ năng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/5ba82d5bef47eba7e197f7b9c15c173f.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "9267e59767477882dbf422e8d547e5c3edadc1bc5a57ae7a4c329e4d8ec9ef92"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650208,
+      "itemId": 5650208,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Hút máu bắn thường",
+      "description": "Chỉ số: 1% Hút máu bắn thường.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650209,
+      "itemId": 5650209,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Giáp năng lượng",
+      "description": "Chỉ số: 3 Giáp năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650309,
+      "itemId": 5650309,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - HP",
+      "description": "Chỉ số: 30 HP.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650310,
+      "itemId": 5650310,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Xuyên giáp vật lý",
+      "description": "Chỉ số: 1.5 Xuyên giáp vật lý.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/2d3ea79b65063606e9e25412a49d4693.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "31493cf442167ea77c26435dfac8e1f04614b69073b2c599b748f08acb68fc60"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650311,
+      "itemId": 5650311,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Tỷ lệ bạo kích",
+      "description": "Chỉ số: 1% Tỷ lệ bạo kích.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 505650312,
+      "itemId": 5650312,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Tinh thể Lv5 - Xuyên giáp năng lượng",
+      "description": "Chỉ số: 1.5 Xuyên giáp năng lượng.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/offline_empty_crystal.png",
+        "width": 1,
+        "height": 1,
+        "sha256": "43739c566e26fd7cb88f69d3864ea34740372f5ee99acac169e090beffbce5c6"
+      },
+      "containerType": 10,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": false,
+      "autoUse": false,
+      "available": true
+    },
+    {
+      "goodsId": 998005209,
+      "itemId": 2013013,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Gói Mảnh Sắt",
+      "description": "Mở nhận 100 Mảnh Sắt dùng để cường hóa Tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/9f5a6c56152f5938467a2c0eaf57055a.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "03b79d06779d5a2dbc95906a77fa9cc8f0f693b57509a79fef5b0d61b99233ca"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 50,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 50,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2013013
+    },
+    {
+      "goodsId": 998005210,
+      "itemId": 2013022,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Gói Hồng Bảo",
+      "description": "Mở nhận 50 Hồng Bảo dùng để cường hóa Tank.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/3e92742f6160c6709ba1691b0014ab26.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "124f869fbc5dbdd4f5501e8af54d1170a1a0bc9fbe73912650e682a75509dff4"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 50,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 50,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2013022
+    },
+    {
+      "goodsId": 998005211,
+      "itemId": 2009036,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Gói Thủy Tinh",
+      "description": "Mở nhận 1 Thủy Tinh Moonlight và 1 Thạch anh mặt trời.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/533f34de79f9c93aca7275f392fec780.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "22049c02f8526e33650ee003989c3e9076be1d7f840f2ff4d1b91c25e808c705"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 180,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 180,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2009036
+    },
+    {
+      "goodsId": 998005212,
+      "itemId": 2009310,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Rương Nguyên Liệu Cường Hóa 1",
+      "description": "Mở nhận 1.250 Hồng Bảo và 500 Mảnh Thép.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/0230c63a3ca3186482f5045c8e645827.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "2c453d15c38f03321c860d55d71470a9a25449896f04f348a0e5e58ba65b9d06"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 1500,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 1500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2009310
+    },
+    {
+      "goodsId": 998005213,
+      "itemId": 2009311,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Rương Nguyên Liệu Cường Hóa 2",
+      "description": "Mở nhận 3.750 Hồng Bảo và 1.250 Mảnh Thép.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/0230c63a3ca3186482f5045c8e645827.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "2c453d15c38f03321c860d55d71470a9a25449896f04f348a0e5e58ba65b9d06"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 4200,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 4200,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2009311
+    },
+    {
+      "goodsId": 998005214,
+      "itemId": 2009312,
+      "tab": 5,
+      "grantKind": "item",
+      "name": "Rương Nguyên Liệu Cường Hóa 3",
+      "description": "Mở nhận 6.500 Hồng Bảo và 2.500 Mảnh Thép.",
+      "icon": {
+        "url": "/rez/zh_CN/icon/item/0230c63a3ca3186482f5045c8e645827.png",
+        "width": 100,
+        "height": 100,
+        "sha256": "2c453d15c38f03321c860d55d71470a9a25449896f04f348a0e5e58ba65b9d06"
+      },
+      "containerType": 2,
+      "maxCount": 99,
+      "payments": [
+        {
+          "key": "primary",
+          "coinType": 3,
+          "price": 7500,
+          "quantity": 1
+        },
+        {
+          "key": "alternate",
+          "coinType": 1,
+          "price": 7500,
+          "quantity": 1
+        }
+      ],
+      "canUseGift": true,
+      "autoUse": false,
+      "available": true,
+      "boxId": 2009312
     }
   ],
   "boxes": {
@@ -6674,6 +9899,760 @@
       ],
       "duplicate_policy": "reject_owned_unique_main",
       "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2003075": {
+      "itemId": 2003075,
+      "name": "Trứng Lữ Bố",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000075,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2003088": {
+      "itemId": 2003088,
+      "name": "Trứng Gilgamesh",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000088,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2010002": {
+      "itemId": 2010002,
+      "name": "Trứng Black Panther",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000100,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2010005": {
+      "itemId": 2010005,
+      "name": "Trứng Ngưu Ma Vương",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000103,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710018": {
+      "itemId": 2710018,
+      "name": "Trứng Thánh Gióng",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000043,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710025": {
+      "itemId": 2710025,
+      "name": "Trứng Sơn Tinh",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000051,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710026": {
+      "itemId": 2710026,
+      "name": "Trứng Bí Ngô Vương",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000052,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710028": {
+      "itemId": 2710028,
+      "name": "Trứng Ông già Noel",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000054,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710030": {
+      "itemId": 2710030,
+      "name": "Trứng Quan Công",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000056,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710032": {
+      "itemId": 2710032,
+      "name": "Trứng Medusa",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000058,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710034": {
+      "itemId": 2710034,
+      "name": "Trứng Minion",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000060,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710037": {
+      "itemId": 2710037,
+      "name": "Trứng Thạch Sanh",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000063,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710042": {
+      "itemId": 2710042,
+      "name": "Trứng Triệu Vân",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000067,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2710048": {
+      "itemId": 2710048,
+      "name": "Trứng Baymax",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000073,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 69,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "8000100": {
+      "itemId": 8000100,
+      "name": "Trứng Tank [Groot]",
+      "mode": "random",
+      "main_percent": 10,
+      "material_percent": 90,
+      "main_rewards": [
+        {
+          "kind": "tank",
+          "id": 10000032,
+          "quantity": 1
+        }
+      ],
+      "material_rewards": [
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 5
+        },
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2003166": {
+      "itemId": 2003166,
+      "name": "Phiếu Trưởng Thành (2003166)",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 10
+        }
+      ],
+      "duplicate_policy": "stack_or_reject",
+      "nativeType": 27,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2013013": {
+      "itemId": 2013013,
+      "name": "Gói Mảnh Sắt",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000001,
+          "quantity": 100
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2013022": {
+      "itemId": 2013022,
+      "name": "Gói Hồng Bảo",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 50
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2009036": {
+      "itemId": 2009036,
+      "name": "Gói Thủy Tinh",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000147,
+          "quantity": 1
+        },
+        {
+          "kind": "item",
+          "id": 3000148,
+          "quantity": 1
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2009310": {
+      "itemId": 2009310,
+      "name": "Rương Nguyên Liệu Cường Hóa 1",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 1250
+        },
+        {
+          "kind": "item",
+          "id": 3000003,
+          "quantity": 500
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2009311": {
+      "itemId": 2009311,
+      "name": "Rương Nguyên Liệu Cường Hóa 2",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 3750
+        },
+        {
+          "kind": "item",
+          "id": 3000003,
+          "quantity": 1250
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
+      "container": 2,
+      "stack_max": 9999,
+      "autoUse": false
+    },
+    "2009312": {
+      "itemId": 2009312,
+      "name": "Rương Nguyên Liệu Cường Hóa 3",
+      "mode": "fixed",
+      "fixed_rewards": [
+        {
+          "kind": "item",
+          "id": 3000052,
+          "quantity": 6500
+        },
+        {
+          "kind": "item",
+          "id": 3000003,
+          "quantity": 2500
+        }
+      ],
+      "duplicate_policy": "reject_owned_unique_main",
+      "nativeType": 20,
       "container": 2,
       "stack_max": 9999,
       "autoUse": false
@@ -9504,7 +13483,1881 @@
       "container": 2,
       "stack_max": 9999,
       "nativeType": 27
+    },
+    "item:2003075": {
+      "key": "item:2003075",
+      "kind": "item",
+      "id": 2003075,
+      "category": "box",
+      "name": "Trứng Lữ Bố",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "tank:10000075": {
+      "key": "tank:10000075",
+      "kind": "tank",
+      "id": 10000075,
+      "category": "tank",
+      "name": "Lữ Bố",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2003088": {
+      "key": "item:2003088",
+      "kind": "item",
+      "id": 2003088,
+      "category": "box",
+      "name": "Trứng Gilgamesh",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "tank:10000088": {
+      "key": "tank:10000088",
+      "kind": "tank",
+      "id": 10000088,
+      "category": "tank",
+      "name": "Gilgamesh",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2010002": {
+      "key": "item:2010002",
+      "kind": "item",
+      "id": 2010002,
+      "category": "box",
+      "name": "Trứng Black Panther",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "tank:10000100": {
+      "key": "tank:10000100",
+      "kind": "tank",
+      "id": 10000100,
+      "category": "tank",
+      "name": "Black Panther",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2010005": {
+      "key": "item:2010005",
+      "kind": "item",
+      "id": 2010005,
+      "category": "box",
+      "name": "Trứng Ngưu Ma Vương",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "tank:10000103": {
+      "key": "tank:10000103",
+      "kind": "tank",
+      "id": 10000103,
+      "category": "tank",
+      "name": "Ngưu Ma Vương",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2710018": {
+      "key": "item:2710018",
+      "kind": "item",
+      "id": 2710018,
+      "category": "box",
+      "name": "Trứng Thánh Gióng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710025": {
+      "key": "item:2710025",
+      "kind": "item",
+      "id": 2710025,
+      "category": "box",
+      "name": "Trứng Sơn Tinh",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710026": {
+      "key": "item:2710026",
+      "kind": "item",
+      "id": 2710026,
+      "category": "box",
+      "name": "Trứng Bí Ngô Vương",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710028": {
+      "key": "item:2710028",
+      "kind": "item",
+      "id": 2710028,
+      "category": "box",
+      "name": "Trứng Ông già Noel",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710030": {
+      "key": "item:2710030",
+      "kind": "item",
+      "id": 2710030,
+      "category": "box",
+      "name": "Trứng Quan Công",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710032": {
+      "key": "item:2710032",
+      "kind": "item",
+      "id": 2710032,
+      "category": "box",
+      "name": "Trứng Medusa",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710034": {
+      "key": "item:2710034",
+      "kind": "item",
+      "id": 2710034,
+      "category": "box",
+      "name": "Trứng Minion",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710037": {
+      "key": "item:2710037",
+      "kind": "item",
+      "id": 2710037,
+      "category": "box",
+      "name": "Trứng Thạch Sanh",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710042": {
+      "key": "item:2710042",
+      "kind": "item",
+      "id": 2710042,
+      "category": "box",
+      "name": "Trứng Triệu Vân",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:2710048": {
+      "key": "item:2710048",
+      "kind": "item",
+      "id": 2710048,
+      "category": "box",
+      "name": "Trứng Baymax",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 69
+    },
+    "item:8000100": {
+      "key": "item:8000100",
+      "kind": "item",
+      "id": 8000100,
+      "category": "box",
+      "name": "Trứng Tank [Groot]",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "tank:10000039": {
+      "key": "tank:10000039",
+      "kind": "tank",
+      "id": 10000039,
+      "category": "tank",
+      "name": "Thor",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000040": {
+      "key": "tank:10000040",
+      "kind": "tank",
+      "id": 10000040,
+      "category": "tank",
+      "name": "Người Sói",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000041": {
+      "key": "tank:10000041",
+      "kind": "tank",
+      "id": 10000041,
+      "category": "tank",
+      "name": "Legolas",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000042": {
+      "key": "tank:10000042",
+      "kind": "tank",
+      "id": 10000042,
+      "category": "tank",
+      "name": "Songoku",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000044": {
+      "key": "tank:10000044",
+      "kind": "tank",
+      "id": 10000044,
+      "category": "tank",
+      "name": "Naruto",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000045": {
+      "key": "tank:10000045",
+      "kind": "tank",
+      "id": 10000045,
+      "category": "tank",
+      "name": "Bọt Biển",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000046": {
+      "key": "tank:10000046",
+      "kind": "tank",
+      "id": 10000046,
+      "category": "tank",
+      "name": "Luffy",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000047": {
+      "key": "tank:10000047",
+      "kind": "tank",
+      "id": 10000047,
+      "category": "tank",
+      "name": "Pikachu",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000048": {
+      "key": "tank:10000048",
+      "kind": "tank",
+      "id": 10000048,
+      "category": "tank",
+      "name": "Sát thủ",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000049": {
+      "key": "tank:10000049",
+      "kind": "tank",
+      "id": 10000049,
+      "category": "tank",
+      "name": "Transformer",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000050": {
+      "key": "tank:10000050",
+      "kind": "tank",
+      "id": 10000050,
+      "category": "tank",
+      "name": "Thợ Săn Thời Gian",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000055": {
+      "key": "tank:10000055",
+      "kind": "tank",
+      "id": 10000055,
+      "category": "tank",
+      "name": "Kakashi",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000057": {
+      "key": "tank:10000057",
+      "kind": "tank",
+      "id": 10000057,
+      "category": "tank",
+      "name": "Dracula",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000059": {
+      "key": "tank:10000059",
+      "kind": "tank",
+      "id": 10000059,
+      "category": "tank",
+      "name": "Phượng Hoàng Lửa",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000062": {
+      "key": "tank:10000062",
+      "kind": "tank",
+      "id": 10000062,
+      "category": "tank",
+      "name": "Optimus Prime",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000064": {
+      "key": "tank:10000064",
+      "kind": "tank",
+      "id": 10000064,
+      "category": "tank",
+      "name": "Ichigo",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000065": {
+      "key": "tank:10000065",
+      "kind": "tank",
+      "id": 10000065,
+      "category": "tank",
+      "name": "Tiên Cá",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000066": {
+      "key": "tank:10000066",
+      "kind": "tank",
+      "id": 10000066,
+      "category": "tank",
+      "name": "Edwina Knight",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000069": {
+      "key": "tank:10000069",
+      "kind": "tank",
+      "id": 10000069,
+      "category": "tank",
+      "name": "Bò Cạp Độc",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000070": {
+      "key": "tank:10000070",
+      "kind": "tank",
+      "id": 10000070,
+      "category": "tank",
+      "name": "Deadpool",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000071": {
+      "key": "tank:10000071",
+      "kind": "tank",
+      "id": 10000071,
+      "category": "tank",
+      "name": "Joker",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000074": {
+      "key": "tank:10000074",
+      "kind": "tank",
+      "id": 10000074,
+      "category": "tank",
+      "name": "Điêu Thuyền",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000072": {
+      "key": "tank:10000072",
+      "kind": "tank",
+      "id": 10000072,
+      "category": "tank",
+      "name": "Apocalypse",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2100002": {
+      "key": "item:2100002",
+      "kind": "item",
+      "id": 2100002,
+      "category": "item",
+      "name": "Loa Lớn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2600008": {
+      "key": "item:2600008",
+      "kind": "item",
+      "id": 2600008,
+      "category": "item",
+      "name": "Thẻ Tháng Xu Khóa",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2700002": {
+      "key": "item:2700002",
+      "kind": "item",
+      "id": 2700002,
+      "category": "item",
+      "name": "Thẻ Cống Hiến Guild Bạc",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2700004": {
+      "key": "item:2700004",
+      "kind": "item",
+      "id": 2700004,
+      "category": "item",
+      "name": "Thẻ Cống Hiến Guild Vàng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:3000003": {
+      "key": "item:3000003",
+      "kind": "item",
+      "id": 3000003,
+      "category": "material",
+      "name": "Mảnh Thép",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000004": {
+      "key": "item:3000004",
+      "kind": "item",
+      "id": 3000004,
+      "category": "material",
+      "name": "Carbon",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000005": {
+      "key": "item:3000005",
+      "kind": "item",
+      "id": 3000005,
+      "category": "material",
+      "name": "Alumin",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000006": {
+      "key": "item:3000006",
+      "kind": "item",
+      "id": 3000006,
+      "category": "material",
+      "name": "Volfram",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000051": {
+      "key": "item:3000051",
+      "kind": "item",
+      "id": 3000051,
+      "category": "material",
+      "name": "Topaz",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000053": {
+      "key": "item:3000053",
+      "kind": "item",
+      "id": 3000053,
+      "category": "material",
+      "name": "Lục bảo",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000054": {
+      "key": "item:3000054",
+      "kind": "item",
+      "id": 3000054,
+      "category": "material",
+      "name": "Tử bảo",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:3000055": {
+      "key": "item:3000055",
+      "kind": "item",
+      "id": 3000055,
+      "category": "material",
+      "name": "Saphire",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 3,
+      "stack_max": 9999
+    },
+    "item:5610101": {
+      "key": "item:5610101",
+      "kind": "item",
+      "id": 5610101,
+      "category": "item",
+      "name": "Tinh thể Lv1 - Tấn công vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5610105": {
+      "key": "item:5610105",
+      "kind": "item",
+      "id": 5610105,
+      "category": "item",
+      "name": "Tinh thể Lv1 - Tấn công năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5610205": {
+      "key": "item:5610205",
+      "kind": "item",
+      "id": 5610205,
+      "category": "item",
+      "name": "Tinh thể Lv1 - Giáp",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5610309": {
+      "key": "item:5610309",
+      "kind": "item",
+      "id": 5610309,
+      "category": "item",
+      "name": "Tinh thể Lv1 - HP",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620101": {
+      "key": "item:5620101",
+      "kind": "item",
+      "id": 5620101,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Tấn công vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620102": {
+      "key": "item:5620102",
+      "kind": "item",
+      "id": 5620102,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Tốc độ bắn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620105": {
+      "key": "item:5620105",
+      "kind": "item",
+      "id": 5620105,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Tấn công năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620205": {
+      "key": "item:5620205",
+      "kind": "item",
+      "id": 5620205,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Giáp",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620206": {
+      "key": "item:5620206",
+      "kind": "item",
+      "id": 5620206,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Tốc độ bắn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620207": {
+      "key": "item:5620207",
+      "kind": "item",
+      "id": 5620207,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Giảm hồi chiêu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620309": {
+      "key": "item:5620309",
+      "kind": "item",
+      "id": 5620309,
+      "category": "item",
+      "name": "Tinh thể Lv2 - HP",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620310": {
+      "key": "item:5620310",
+      "kind": "item",
+      "id": 5620310,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Xuyên giáp vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5620312": {
+      "key": "item:5620312",
+      "kind": "item",
+      "id": 5620312,
+      "category": "item",
+      "name": "Tinh thể Lv2 - Xuyên giáp năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630101": {
+      "key": "item:5630101",
+      "kind": "item",
+      "id": 5630101,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Tấn công vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630102": {
+      "key": "item:5630102",
+      "kind": "item",
+      "id": 5630102,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Tốc độ di chuyển",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630103": {
+      "key": "item:5630103",
+      "kind": "item",
+      "id": 5630103,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Hồi HP mỗi 5 giây",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630104": {
+      "key": "item:5630104",
+      "kind": "item",
+      "id": 5630104,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Hút máu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630105": {
+      "key": "item:5630105",
+      "kind": "item",
+      "id": 5630105,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Tấn công năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630205": {
+      "key": "item:5630205",
+      "kind": "item",
+      "id": 5630205,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Giáp",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630206": {
+      "key": "item:5630206",
+      "kind": "item",
+      "id": 5630206,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Tốc độ bắn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630207": {
+      "key": "item:5630207",
+      "kind": "item",
+      "id": 5630207,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Giảm hồi chiêu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630208": {
+      "key": "item:5630208",
+      "kind": "item",
+      "id": 5630208,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Hút máu bắn thường",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630309": {
+      "key": "item:5630309",
+      "kind": "item",
+      "id": 5630309,
+      "category": "item",
+      "name": "Tinh thể Lv3 - HP",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630310": {
+      "key": "item:5630310",
+      "kind": "item",
+      "id": 5630310,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Xuyên giáp vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630311": {
+      "key": "item:5630311",
+      "kind": "item",
+      "id": 5630311,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Tỷ lệ bạo kích",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5630312": {
+      "key": "item:5630312",
+      "kind": "item",
+      "id": 5630312,
+      "category": "item",
+      "name": "Tinh thể Lv3 - Xuyên giáp năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640101": {
+      "key": "item:5640101",
+      "kind": "item",
+      "id": 5640101,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Tấn công vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640102": {
+      "key": "item:5640102",
+      "kind": "item",
+      "id": 5640102,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Tốc độ di chuyển",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640103": {
+      "key": "item:5640103",
+      "kind": "item",
+      "id": 5640103,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Hồi HP mỗi 5 giây",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640104": {
+      "key": "item:5640104",
+      "kind": "item",
+      "id": 5640104,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Hút máu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640105": {
+      "key": "item:5640105",
+      "kind": "item",
+      "id": 5640105,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Tấn công năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640205": {
+      "key": "item:5640205",
+      "kind": "item",
+      "id": 5640205,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Giáp",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640206": {
+      "key": "item:5640206",
+      "kind": "item",
+      "id": 5640206,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Tốc độ bắn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640207": {
+      "key": "item:5640207",
+      "kind": "item",
+      "id": 5640207,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Giảm hồi chiêu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640208": {
+      "key": "item:5640208",
+      "kind": "item",
+      "id": 5640208,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Hút máu bắn thường",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640309": {
+      "key": "item:5640309",
+      "kind": "item",
+      "id": 5640309,
+      "category": "item",
+      "name": "Tinh thể Lv4 - HP",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640310": {
+      "key": "item:5640310",
+      "kind": "item",
+      "id": 5640310,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Xuyên giáp vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640311": {
+      "key": "item:5640311",
+      "kind": "item",
+      "id": 5640311,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Tỷ lệ bạo kích",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5640312": {
+      "key": "item:5640312",
+      "kind": "item",
+      "id": 5640312,
+      "category": "item",
+      "name": "Tinh thể Lv4 - Xuyên giáp năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650101": {
+      "key": "item:5650101",
+      "kind": "item",
+      "id": 5650101,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Tấn công vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650102": {
+      "key": "item:5650102",
+      "kind": "item",
+      "id": 5650102,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Tốc độ di chuyển",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650103": {
+      "key": "item:5650103",
+      "kind": "item",
+      "id": 5650103,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Hồi HP mỗi 5 giây",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650104": {
+      "key": "item:5650104",
+      "kind": "item",
+      "id": 5650104,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Hút máu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650105": {
+      "key": "item:5650105",
+      "kind": "item",
+      "id": 5650105,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Tấn công năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650205": {
+      "key": "item:5650205",
+      "kind": "item",
+      "id": 5650205,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Giáp vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650206": {
+      "key": "item:5650206",
+      "kind": "item",
+      "id": 5650206,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Tốc độ bắn",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650207": {
+      "key": "item:5650207",
+      "kind": "item",
+      "id": 5650207,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Giảm hồi chiêu kỹ năng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650208": {
+      "key": "item:5650208",
+      "kind": "item",
+      "id": 5650208,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Hút máu bắn thường",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650209": {
+      "key": "item:5650209",
+      "kind": "item",
+      "id": 5650209,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Giáp năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650309": {
+      "key": "item:5650309",
+      "kind": "item",
+      "id": 5650309,
+      "category": "item",
+      "name": "Tinh thể Lv5 - HP",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650310": {
+      "key": "item:5650310",
+      "kind": "item",
+      "id": 5650310,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Xuyên giáp vật lý",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650311": {
+      "key": "item:5650311",
+      "kind": "item",
+      "id": 5650311,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Tỷ lệ bạo kích",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "item:5650312": {
+      "key": "item:5650312",
+      "kind": "item",
+      "id": 5650312,
+      "category": "item",
+      "name": "Tinh thể Lv5 - Xuyên giáp năng lượng",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 10,
+      "stack_max": 9999
+    },
+    "tank:10000115": {
+      "key": "tank:10000115",
+      "kind": "tank",
+      "id": 10000115,
+      "category": "tank",
+      "name": "Daredevil",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000114": {
+      "key": "tank:10000114",
+      "kind": "tank",
+      "id": 10000114,
+      "category": "tank",
+      "name": "Night Wing",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000113": {
+      "key": "tank:10000113",
+      "kind": "tank",
+      "id": 10000113,
+      "category": "tank",
+      "name": "Nữ Thần Thời Gian",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000112": {
+      "key": "tank:10000112",
+      "kind": "tank",
+      "id": 10000112,
+      "category": "tank",
+      "name": "Chu Du",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000111": {
+      "key": "tank:10000111",
+      "kind": "tank",
+      "id": 10000111,
+      "category": "tank",
+      "name": "Tsubasa",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000110": {
+      "key": "tank:10000110",
+      "kind": "tank",
+      "id": 10000110,
+      "category": "tank",
+      "name": "Aquaman",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000109": {
+      "key": "tank:10000109",
+      "kind": "tank",
+      "id": 10000109,
+      "category": "tank",
+      "name": "Thạch Thần",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000108": {
+      "key": "tank:10000108",
+      "kind": "tank",
+      "id": 10000108,
+      "category": "tank",
+      "name": "Shadowblade",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000107": {
+      "key": "tank:10000107",
+      "kind": "tank",
+      "id": 10000107,
+      "category": "tank",
+      "name": "Hikari",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000106": {
+      "key": "tank:10000106",
+      "kind": "tank",
+      "id": 10000106,
+      "category": "tank",
+      "name": "Elsa",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000105": {
+      "key": "tank:10000105",
+      "kind": "tank",
+      "id": 10000105,
+      "category": "tank",
+      "name": "Hỏa Thần",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000104": {
+      "key": "tank:10000104",
+      "kind": "tank",
+      "id": 10000104,
+      "category": "tank",
+      "name": "Falcon",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000102": {
+      "key": "tank:10000102",
+      "kind": "tank",
+      "id": 10000102,
+      "category": "tank",
+      "name": "Saitama",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000101": {
+      "key": "tank:10000101",
+      "kind": "tank",
+      "id": 10000101,
+      "category": "tank",
+      "name": "Sniper",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000099": {
+      "key": "tank:10000099",
+      "kind": "tank",
+      "id": 10000099,
+      "category": "tank",
+      "name": "Hoa Mộc Lan",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000098": {
+      "key": "tank:10000098",
+      "kind": "tank",
+      "id": 10000098,
+      "category": "tank",
+      "name": "Tư Mã Ý",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000097": {
+      "key": "tank:10000097",
+      "kind": "tank",
+      "id": 10000097,
+      "category": "tank",
+      "name": "Magneto",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000096": {
+      "key": "tank:10000096",
+      "kind": "tank",
+      "id": 10000096,
+      "category": "tank",
+      "name": "Kirito",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000095": {
+      "key": "tank:10000095",
+      "kind": "tank",
+      "id": 10000095,
+      "category": "tank",
+      "name": "Kurumi",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000094": {
+      "key": "tank:10000094",
+      "kind": "tank",
+      "id": 10000094,
+      "category": "tank",
+      "name": "Lạc Long Quân",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000093": {
+      "key": "tank:10000093",
+      "kind": "tank",
+      "id": 10000093,
+      "category": "tank",
+      "name": "Sasuke",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000092": {
+      "key": "tank:10000092",
+      "kind": "tank",
+      "id": 10000092,
+      "category": "tank",
+      "name": "Hades",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000091": {
+      "key": "tank:10000091",
+      "kind": "tank",
+      "id": 10000091,
+      "category": "tank",
+      "name": "Tào Tháo",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000090": {
+      "key": "tank:10000090",
+      "kind": "tank",
+      "id": 10000090,
+      "category": "tank",
+      "name": "Natsu",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000089": {
+      "key": "tank:10000089",
+      "kind": "tank",
+      "id": 10000089,
+      "category": "tank",
+      "name": "Star Lord",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000087": {
+      "key": "tank:10000087",
+      "kind": "tank",
+      "id": 10000087,
+      "category": "tank",
+      "name": "Dương Tiễn",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000086": {
+      "key": "tank:10000086",
+      "kind": "tank",
+      "id": 10000086,
+      "category": "tank",
+      "name": "Cửu Vĩ Hồ",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000085": {
+      "key": "tank:10000085",
+      "kind": "tank",
+      "id": 10000085,
+      "category": "tank",
+      "name": "Athena",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000084": {
+      "key": "tank:10000084",
+      "kind": "tank",
+      "id": 10000084,
+      "category": "tank",
+      "name": "Gia Cát Lượng",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000083": {
+      "key": "tank:10000083",
+      "kind": "tank",
+      "id": 10000083,
+      "category": "tank",
+      "name": "Doctor Strange",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000082": {
+      "key": "tank:10000082",
+      "kind": "tank",
+      "id": 10000082,
+      "category": "tank",
+      "name": "Na Tra",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000081": {
+      "key": "tank:10000081",
+      "kind": "tank",
+      "id": 10000081,
+      "category": "tank",
+      "name": "Kiếm Thần",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000080": {
+      "key": "tank:10000080",
+      "kind": "tank",
+      "id": 10000080,
+      "category": "tank",
+      "name": "Doraemon",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000079": {
+      "key": "tank:10000079",
+      "kind": "tank",
+      "id": 10000079,
+      "category": "tank",
+      "name": "Thủy Tinh",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000078": {
+      "key": "tank:10000078",
+      "kind": "tank",
+      "id": 10000078,
+      "category": "tank",
+      "name": "Mikasa",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000077": {
+      "key": "tank:10000077",
+      "kind": "tank",
+      "id": 10000077,
+      "category": "tank",
+      "name": "Zoro",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000076": {
+      "key": "tank:10000076",
+      "kind": "tank",
+      "id": 10000076,
+      "category": "tank",
+      "name": "Kaneki - Ghoul",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000073": {
+      "key": "tank:10000073",
+      "kind": "tank",
+      "id": 10000073,
+      "category": "tank",
+      "name": "Baymax",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000067": {
+      "key": "tank:10000067",
+      "kind": "tank",
+      "id": 10000067,
+      "category": "tank",
+      "name": "Triệu Vân",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000063": {
+      "key": "tank:10000063",
+      "kind": "tank",
+      "id": 10000063,
+      "category": "tank",
+      "name": "Thạch Sanh",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000061": {
+      "key": "tank:10000061",
+      "kind": "tank",
+      "id": 10000061,
+      "category": "tank",
+      "name": "Thiên Thần",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000060": {
+      "key": "tank:10000060",
+      "kind": "tank",
+      "id": 10000060,
+      "category": "tank",
+      "name": "Minion",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000058": {
+      "key": "tank:10000058",
+      "kind": "tank",
+      "id": 10000058,
+      "category": "tank",
+      "name": "Medusa",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000056": {
+      "key": "tank:10000056",
+      "kind": "tank",
+      "id": 10000056,
+      "category": "tank",
+      "name": "Quan Công",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000054": {
+      "key": "tank:10000054",
+      "kind": "tank",
+      "id": 10000054,
+      "category": "tank",
+      "name": "Ông già Noel",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000053": {
+      "key": "tank:10000053",
+      "kind": "tank",
+      "id": 10000053,
+      "category": "tank",
+      "name": "Superman",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "tank:10000051": {
+      "key": "tank:10000051",
+      "kind": "tank",
+      "id": 10000051,
+      "category": "tank",
+      "name": "Sơn Tinh",
+      "max_quantity": 1,
+      "unique": true,
+      "level": 1,
+      "note": "Tank vĩnh viễn LV1; không tự trang bị hoặc nâng cấp."
+    },
+    "item:2003166": {
+      "key": "item:2003166",
+      "kind": "item",
+      "id": 2003166,
+      "category": "box",
+      "name": "Phiếu Trưởng Thành (2003166)",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999,
+      "nativeType": 27
+    },
+    "item:2013013": {
+      "key": "item:2013013",
+      "kind": "item",
+      "id": 2013013,
+      "category": "material",
+      "name": "Gói Mảnh Sắt",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2013022": {
+      "key": "item:2013022",
+      "kind": "item",
+      "id": 2013022,
+      "category": "material",
+      "name": "Gói Hồng Bảo",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2009036": {
+      "key": "item:2009036",
+      "kind": "item",
+      "id": 2009036,
+      "category": "material",
+      "name": "Gói Thủy Tinh",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2009310": {
+      "key": "item:2009310",
+      "kind": "item",
+      "id": 2009310,
+      "category": "material",
+      "name": "Rương Nguyên Liệu Cường Hóa 1",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2009311": {
+      "key": "item:2009311",
+      "kind": "item",
+      "id": 2009311,
+      "category": "material",
+      "name": "Rương Nguyên Liệu Cường Hóa 2",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
+    },
+    "item:2009312": {
+      "key": "item:2009312",
+      "kind": "item",
+      "id": 2009312,
+      "category": "material",
+      "name": "Rương Nguyên Liệu Cường Hóa 3",
+      "max_quantity": 1000000,
+      "unique": false,
+      "level": 0,
+      "container": 2,
+      "stack_max": 9999
     }
   },
-  "revision": "dc39dc77190e11116b44d482805fe5f9813478c6f0a6ea6210b8ab8127b2001e"
+  "revision": "b374f652b5fe936842708c53fefb0d2ffda70474ee8eaa858532125d210bebfc"
 }

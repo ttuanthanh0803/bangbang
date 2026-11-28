@@ -323,8 +323,8 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 			if err != nil {
 				t.Fatalf("ParseGaragePayload failed: %v", err)
 			}
-			if len(tanks) != 3 {
-				t.Fatalf("starter tank count = %d, want 3", len(tanks))
+			if len(tanks) != 4 {
+				t.Fatalf("starter tank count = %d, want 4", len(tanks))
 			}
 			selectedCount := 0
 			for _, tk := range tanks {
@@ -433,7 +433,7 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 		t.Fatal(err)
 	}
 	_ = obsResp.Body.Close()
-	if obsBody.State != 1 || obsBody.CharName != "new_hero" || obsBody.CharLevel != 1 || len(obsBody.CharTank) != 3 {
+	if obsBody.State != 1 || obsBody.CharName != "new_hero" || obsBody.CharLevel != 1 || len(obsBody.CharTank) != 4 {
 		t.Fatalf("unexpected observechar payload: %+v", obsBody)
 	}
 
@@ -470,7 +470,12 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 	if _, _, err := gateWS.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatalf("expected GATE immediate close 1008 on logout, got %v (status=%d)", err, websocket.CloseStatus(err))
 	}
-	if _, _, err := chatWS.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+	for {
+		if _, _, err = chatWS.Read(ctx); err != nil {
+			break
+		}
+	}
+	if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatalf("expected CHAT immediate close 1008 on logout, got %v (status=%d)", err, websocket.CloseStatus(err))
 	}
 }
@@ -890,6 +895,14 @@ func TestLobbySoloPvEC304EndToEnd(t *testing.T) {
 	roomType := startFrame.Payload[8]
 	if mapID != 201 || roomType != 4 {
 		t.Fatalf("expected S1705 mapID=201 roomType=4, got mapID=%d roomType=%d", mapID, roomType)
+	}
+	charCount := binary.LittleEndian.Uint16(startFrame.Payload[9:11])
+	if charCount != 1 || len(startFrame.Payload) < 15 {
+		t.Fatalf("expected 1 char brief in S1705, got count=%d len=%d", charCount, len(startFrame.Payload))
+	}
+	charAcctID := binary.LittleEndian.Uint32(startFrame.Payload[11:15])
+	if charAcctID != uint32(client.profileID) {
+		t.Fatalf("S1705 CharBrief AcctID = %d, want %d", charAcctID, client.profileID)
 	}
 
 	// 3. C552 SceneReady -> S1564 battle scene.

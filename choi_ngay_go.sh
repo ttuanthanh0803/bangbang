@@ -12,6 +12,7 @@ if [[ -f "$ROOT/.env.r2" ]]; then
 fi
 
 export BB_DATABASE_URL="${BB_DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/bangbang?sslmode=disable}"
+export BB_LOG_LEVEL="${BB_LOG_LEVEL:-debug}"
 if [[ -z "${BB_ASSET_R2_URL:-}" && -n "${R2_PUBLIC_URL:-}" ]]; then
   export BB_ASSET_R2_URL="$R2_PUBLIC_URL"
 fi

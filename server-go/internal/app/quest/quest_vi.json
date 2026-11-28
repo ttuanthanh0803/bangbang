@@ -1,0 +1,792 @@
+{
+  "1001": {
+    "n": "Về nhà",
+    "d": "Online trong 10 phút và hoàn thành NV",
+    "c": "Online 20 phút"
+  },
+  "1002": {
+    "n": "Cấp cứu chiến trường",
+    "d": "Tiêu tiền để hồi sinh 1 lần",
+    "c": "Mua mạng 1 lần"
+  },
+  "1003": {
+    "n": "Nạp Tinh Lực",
+    "d": "Khi không đủ thể lực sẽ hiện bảng thông báo mua 1 lần thể lực",
+    "c": "Mua thể lực 1 lần"
+  },
+  "1004": {
+    "n": "Mua shop",
+    "d": "Nhấp vào shop, chọn và mua 1 món.",
+    "c": "Mua hàng"
+  },
+  "1013": {
+    "n": "Phụ bản thường",
+    "d": "",
+    "c": ""
+  },
+  "1014": {
+    "n": "Cuồng nhân phụ bản",
+    "d": "",
+    "c": "Vượt ải phụ bản đông người 15 lần"
+  },
+  "1015": {
+    "n": "Khiêu chiến mỗi ngày",
+    "d": "",
+    "c": "Tham gia Khiêu Chiến Pet 10 lần"
+  },
+  "1017": {
+    "n": "Đại Chiến Trăm Người",
+    "d": "Tham gia đua hạng Team nhận điểm Vinh dự, nếu thắng có thể lên hạng.",
+    "c": "Tham gia xếp hạng Team 1 lần"
+  },
+  "8005": {
+    "n": "Luyện Nhiệt Huyết",
+    "d": "Tranh thủ thời gian để hạ địch, đội thắng sẽ nhận được rất nhiều phần thưởng",
+    "c": "Vượt ải hướng dẫn Nhiệt Huyết"
+  },
+  "4502": {
+    "n": "Tăng lv Tank",
+    "d": "Tăng lv Tank giúp tăng HP, tăng sát thương, thay đổi vẻ ngoài, còn chờ gì mà không tăng cấp!",
+    "c": "Up Tank đến lv 2"
+  },
+  "8007": {
+    "n": "Nhiệt huyết diệt địch",
+    "d": "",
+    "c": ""
+  },
+  "8009": {
+    "n": "Chiến Đấu Lần Nữa",
+    "d": "Tham gia 1 trận Đấu So Tài, hoàn thành So Tài lần 2.",
+    "c": "Hoàn thành 1 trận So Tài"
+  },
+  "8042": {
+    "n": "Mở chức năng Về Phòng Game",
+    "d": "Mở chức năng Về Phòng Game",
+    "c": "Mở chức năng Về Phòng Game"
+  },
+  "8008": {
+    "n": "Quà Newbie",
+    "d": "Xem Quà Nạp Lần Đầu, nhận Quà Newbie, vào game một tháng trước, login đều có quà.",
+    "c": "Nhận Quà Newbie"
+  },
+  "8600": {
+    "n": "Quà Newbie",
+    "d": "Xem Quà Nạp Lần Đầu, nhận Quà Newbie, vào game một tháng trước, login đều có quà.",
+    "c": "Nhận Quà Newbie"
+  },
+  "8060": {
+    "n": "Điểm Danh Mỗi Ngày",
+    "d": "Điểm Danh Mỗi Ngày",
+    "c": "Điểm Danh Mỗi Ngày"
+  },
+  "4701": {
+    "n": "Chúa Tể Chiến Tranh",
+    "d": "",
+    "c": ""
+  },
+  "4002": {
+    "n": "Hệ thống Tinh Thể",
+    "d": "Hướng dẫn trang bị Tinh Thể",
+    "c": "Trang bị Tinh Thể"
+  },
+  "4000": {
+    "n": "Bái sư học nghệ",
+    "d": "Một người thầy tốt sẽ giúp bạn trưởng thành, mau đi tìm cho mình một người thầy~",
+    "c": "Mở giao diện Sư Đồ"
+  },
+  "8021": {
+    "n": "Xem BXH",
+    "d": "Xem xếp hạng Bảng Anh Hùng của mình và cả những người có xếp hạng cao hơn nhé.",
+    "c": "Mở giao diện Bảng Anh Hùng"
+  },
+  "3701": {
+    "n": "Vào quân đoàn",
+    "d": "",
+    "c": ""
+  },
+  "3103": {
+    "n": "Đặc quyền VIP",
+    "d": "Nhấp biểu tượng “VIP” để vào giao diện.",
+    "c": "Xem đặc quyền VIP"
+  },
+  "8031": {
+    "n": "Vòng Quay Thần Bí",
+    "d": "Tìm hiểu Quà Trả Lễ nhận Bóng Thần Bí, tìm hiểu Bóng Thần Bí rút thưởng",
+    "c": "Mở giao diện Vòng Quay Thần Bí"
+  },
+  "8041": {
+    "n": "Mở chức năng",
+    "d": "Mở hết chức năng",
+    "c": "Mở chức năng"
+  },
+  "3708": {
+    "n": "Hướng dẫn Đấu Xếp Hạng 1 Phán đoán số lượng Tank",
+    "d": "Hướng dẫn Đấu Xếp Hạng 1 Phán đoán số lượng Tank",
+    "c": "Hướng dẫn Đấu Xếp Hạng 1 Phán đoán số lượng Tank"
+  },
+  "3709": {
+    "n": "Hướng dẫn Đấu Xếp Hạng 2 Vào Đấu Xếp Hạng",
+    "d": "Hướng dẫn Đấu Xếp Hạng 2 Vào Đấu Xếp Hạng",
+    "c": "Hướng dẫn Đấu Xếp Hạng 2 Vào Đấu Xếp Hạng"
+  },
+  "8003": {
+    "n": "Lính Đánh Thuê Gian ÁC",
+    "d": "Lính đánh thuê điên cuồng luôn dòm ngó gia viên chúng ta, hãy diệt chúng.",
+    "c": "Hạ Lính Đánh Thuê Gian Ác."
+  },
+  "8101": {
+    "n": "Tấn Công Sấm Sét ",
+    "d": "Nghiên cứu viên bị phần tử khủng bố bắt giữ, mau đi giải cứu! Vào Ải 1 PB Đòn Sấm Sét",
+    "c": "Vượt Ải 1  phụ bản khó thường Đòn Sấm Sét"
+  },
+  "4103": {
+    "n": "Trợ Thủ Trưởng Thành(3)",
+    "d": "Dùng VP EXP tăng trợ thủ lên lv3 để nhận thưởng",
+    "c": "Tăng Trợ Thủ lên lv3"
+  },
+  "8102": {
+    "n": "Trận Chiến Quyết Liệt",
+    "d": "Cây cầu này là con đường trọng yếu, phải bảo vệ nó. Vào ải 1 PB Trận Đánh Trận Chiến Quyết Liệt",
+    "c": "Đi phụ bản Trận Chiến Quyết LiệtThường 1 lần"
+  },
+  "8103": {
+    "n": "Mỏ Vàng",
+    "d": "Mỏ vàng này là nơi tập trung tài nguyên chủ yếu của lính đánh thuê, hãy đánh bại chúng! Vào ải 1 PB Mỏ Vàng",
+    "c": "Đi phụ bản Mỏ Vàng Thường"
+  },
+  "8104": {
+    "n": "Anh Hùng Cứu Mỹ Nhân",
+    "d": "Tiêu diệt địch, cứu mỹ nhân. Vào ải 1 PB Anh Hùng Cứu Mỹ Nhân",
+    "c": "Đi phụ bản Anh Hùng Cứu Mỹ Nhân, độ khó thường"
+  },
+  "8201": {
+    "n": "Rời Trại Tập Trung",
+    "d": "Vào ải 2 PB Rời Trại Tập Trung.",
+    "c": "Đi phụ bản Rời Trại Tập Trung Thường 1 lần"
+  },
+  "8211": {
+    "n": "Rời Trại Tập Trung (khó)",
+    "d": "Tổ đội 3 người đi PB khó Rời Trại Tập Trung",
+    "c": "Hoàn thành PB Rời Trại Tập Trung (Khó)."
+  },
+  "8212": {
+    "n": "Thoát Trong Gang Tấc (khó)",
+    "d": "Tổ đội 3 người đi PB khó Thoát Trong Gang Tấc",
+    "c": "Đi phụ bản Thoát Trong Gang Tấc Khó 1 lần"
+  },
+  "8213": {
+    "n": "Thoát Khỏi Hang Cọp (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Thoát Khỏi Hang Cọp",
+    "c": "Vượt Ải 1 phụ bản khó thường Thoát Khỏi Hang Cọp."
+  },
+  "8311": {
+    "n": "Tàu Ngầm Đáng Sợ(khó)",
+    "d": "Tổ đội 3 người đi PB khó Tàu Ngầm Đáng Sợ",
+    "c": "Đi phụ bản Tàu Ngầm Đáng Sợ Khó 1 lần"
+  },
+  "8312": {
+    "n": "Con Đường Anh Hùng (Khó)",
+    "d": "Tổ đội 3 người đi phụ bản Con Đường Anh Hùng",
+    "c": "1 lần vượt ải phụ bản khó Con Đường Anh Hùng"
+  },
+  "8313": {
+    "n": "Nhện VS  Tank (khó)",
+    "d": "Tổ đội 3 người đi PB khó Nhện VS Tank",
+    "c": "Đi phụ bản Nhện VS Tank Khó 1 lần"
+  },
+  "8411": {
+    "n": "Triệt Hạ Cường Địch(khó)",
+    "d": "Tổ đội 3 người đi PB khó Triệt Hạ Cường Địch",
+    "c": "Hoàn thành PB Triệt Hạ Cường Địch Khó 1 lần"
+  },
+  "8412": {
+    "n": "Bảo Vệ Cầu (khó)",
+    "d": "Tổ đội 3 người đi PB khó Bảo Vệ Cầu",
+    "c": "Hoàn thành phụ bản Bảo Vệ Cầu Khó 1 lần"
+  },
+  "8413": {
+    "n": "Xe Lửa Cuồng Bạo (khó)",
+    "d": "Tổ đội ba người đi phụ bản Xe Lửa Cuồng Bạo",
+    "c": "Hoàn thành PB “Xe Lửa Cuồng Bạo” Khó 1 lần"
+  },
+  "8511": {
+    "n": "Cuộc Chiến Bờ Biển (Khó)",
+    "d": "Tổ đội 3 người đi PB khó Cuộc Chiến Bờ Biển",
+    "c": "Hoàn thành PB “Cuộc Chiến Bờ Biển” Khó 1 lần."
+  },
+  "8512": {
+    "n": "Phá Hủy Đạn Đạo(khó)",
+    "d": "Tổ đội 3 người đi PB khó Phá Hủy Đạn Đạo",
+    "c": "Hoàn thành PB Phá Hủy Đạn Đạo Khó 1 lần"
+  },
+  "8513": {
+    "n": "Chiến Hạm Trọng Yếu(khó)",
+    "d": "Tổ đội 3 người đi PB khó Chiến Hạm Trọng Yếu",
+    "c": "Hoàn thành PB Chiến Hạm Trọng Yếu Khó 1 lần"
+  },
+  "4421": {
+    "n": "Phi Trường Gặp Nạn (khó)",
+    "d": "Tổ đội 3 người đi PB khó Phi Trường Gặp Nạn",
+    "c": "Hoàn thành PB Phi Trường Gặp Nạn Khó 1 lần"
+  },
+  "4422": {
+    "n": "Tập Kích Trạm Xe(khó)",
+    "d": "Tổ đội 3 người đi PB khó Tập Kích Trạm Xe",
+    "c": "Hoàn thành PB Tập Kích Trạm Xe Khó 1 lần"
+  },
+  "4423": {
+    "n": "Trận Đánh Giông Bão(khó)",
+    "d": "Tổ đội 3 người đi PB khó Trận Đánh Giông Bão",
+    "c": "Hoàn thành PB Trận Đánh Giông Bão Khó 1 lần"
+  },
+  "4424": {
+    "n": "Khu Rừng Dã Chiến(khó)",
+    "d": "Tổ đội 3 người đi PB khó Khu Rừng Dã Chiến",
+    "c": "Hoàn thành PB Khu Rừng Dã Chiến Khó 1 lần"
+  },
+  "4425": {
+    "n": "Vào Hang Cọp (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Vào Han Cọp",
+    "c": "Hoàn thành PB “Vào Hang Cọp” Khó 1 lần"
+  },
+  "4426": {
+    "n": "Tank Cuồng Bạo (khó)",
+    "d": "Tổ đội 3 người đi PB khó Tank Cuồng Bạo",
+    "c": "Hoàn thành PB Tank Cuồng Bạo Khó 1 lần"
+  },
+  "4427": {
+    "n": "Bị Xâm Nhập(khó)",
+    "d": "Tổ đội 3 người đi PB khó Bị Xâm Nhập",
+    "c": "Hoàn thành phụ bản Bị Xâm Nhập Khó 1 lần"
+  },
+  "4428": {
+    "n": "Ứng Cứu Sinh Tử (khó)",
+    "d": "Tổ đội 3 người đi PB khó Ứng Cứu Sinh Tử",
+    "c": "Hoàn thành PB Ứng Cứu Sinh Tử Khó 1 lần"
+  },
+  "4429": {
+    "n": "Đoạt Trạm Không Gian(khó)",
+    "d": "Tổ đội 3 người đi phụ bản Đoạt Trạm Không Gian",
+    "c": "Hoàn thành PB Đoạt Trạm Không Gian Khó 1 lần"
+  },
+  "4430": {
+    "n": "Vùng Phản Công(khó)",
+    "d": "Tổ đội 3 người đi PB khó Vùng Phản Công",
+    "c": "Hoàn thành PB Vùng Phản Công Khó 1 lần"
+  },
+  "4431": {
+    "n": "Đại Chiến Ngoài Hành Tinh (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Đại Chiến Ngoài Tinh",
+    "c": "Hoàn thành phụ bản “Đại Chiến Ngoài Hành Tinh” Khó 1 lần"
+  },
+  "4432": {
+    "n": "Lần Đầu Dẫn Binh(khó)",
+    "d": "Tổ đội 3 người đi PB khó Lần Đầu Dẫn Binh",
+    "c": "Hoàn thành PB Lần Đầu Dẫn Binh Khó 1 lần"
+  },
+  "4433": {
+    "n": "Giải Cứu Nữ Vương(khó)",
+    "d": "Tổ đội 3 người đi PB khó Giải Cứu Nữ Vương",
+    "c": "Hoàn thành PB Giải Cứu Nữ Vương Khó 1 lần"
+  },
+  "4434": {
+    "n": "Tốc Độ Tử Thần(khó)",
+    "d": "Tổ đội 3 người đi PB khó Tốc Độ Tử Thần",
+    "c": "Hoàn thành PB Tốc Độ Tử Thần (Khó)"
+  },
+  "4435": {
+    "n": "Chiến Binh Sith (khó)",
+    "d": "Tổ đội 3 người đi PB khó Chiến Binh Sith",
+    "c": "Hoàn thành PB Chiến Binh Sith Khó 1 lần"
+  },
+  "4436": {
+    "n": "Nhà Tù Thép(khó)",
+    "d": "Tổ đội 3 người đi PB khó Nhà Tù Thép",
+    "c": "Hoàn thành PB Nhà Tù Thép Khó 1 lần"
+  },
+  "4437": {
+    "n": "Nhân Bản Vô Tính(khó)",
+    "d": "Tổ đội 3 người đi phụ bản Nhân Bản Vô Tính",
+    "c": "Hoàn thành PB Nhân Bản Vô Tính Khó 1 lần"
+  },
+  "4438": {
+    "n": "Bá Tước Bóng Đêm(khó)",
+    "d": "Tổ đội 3 người đi PB khó Bá Tước Bóng Đêm",
+    "c": "Hoàn thành phụ bản Bá Tước Bóng Đêm Khó 1 lần"
+  },
+  "4439": {
+    "n": "Resident Evil (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Resident Evil",
+    "c": "Hoàn thành PB Resident Evil Khó 1 lần"
+  },
+  "4440": {
+    "n": "Tìm Kiếm Bệnh Dịch (khó)",
+    "d": "Tổ đội 3 người đi PB khó Tìm Kiếm Bệnh Dịch",
+    "c": "Hoàn thành PB Tìm Kiếm Bệnh Dịch Khó 1 lần"
+  },
+  "4441": {
+    "n": "Lính Sinh Hóa (khó)",
+    "d": "Tổ đội 3 người đi PB khó Lính Sinh Hóa",
+    "c": "Hoàn thành PB Lính Sinh Hóa Khó 1 lần"
+  },
+  "4442": {
+    "n": "Thành Phố Chết(khó)",
+    "d": "Đi PB Thành Phố Chết(khó), tối ưu đi 3 Tank.",
+    "c": "Hoàn thành PB Thành Phố Chết (Khó)"
+  },
+  "4443": {
+    "n": "RedBee (khó)",
+    "d": "Tổ đội 3 người đi PB khó Redbee",
+    "c": "Hoàn thành PB Redbee Khó 1 lần"
+  },
+  "4444": {
+    "n": "Sống Hay Chết (khó)",
+    "d": "Tổ đội 3 người đi PB khó Sống Hay Chết",
+    "c": "Hoàn thành PB Sống Hay Chết (Khó)"
+  },
+  "4445": {
+    "n": "Sa Mạc Tử Thần(khó)",
+    "d": "Tổ đội 3 người đi PB khó Sa Mạc Tử Thần",
+    "c": "Hoàn thành PB Sa Mạc Tử Thần(Khó)"
+  },
+  "4446": {
+    "n": "Căn Cứ Sa Mạc (khó)",
+    "d": "Tổ đội 3 người đi PB khó Căn Cứ Sa Mạc",
+    "c": "Hoàn thành PB Căn Cứ Sa Mạc Khó 1 lần"
+  },
+  "4447": {
+    "n": "Bình Minh Đỏ (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Bình Minh Đỏ (khó).",
+    "c": "Hoàn thành PB “Bình Minh Đỏ” Khó 1 lần"
+  },
+  "4448": {
+    "n": "Trở Về(khó)",
+    "d": "Tổ đội 3 người đi PB khó Trở Về",
+    "c": "Hoàn thành PB Trở Về (Khó)"
+  },
+  "4449": {
+    "n": "Bóng Tối Căn Cứ (khó)",
+    "d": "Tổ đội 3 người đi PB khó Bóng Tối Căn Cứ",
+    "c": "Hoàn thành PB Bóng Tối Căn Cứ Khó 1 lần"
+  },
+  "4450": {
+    "n": "Nguồn Gốc Hủy Diệt (khó)",
+    "d": "Tổ đội 3 người đi phụ bản Nguồn Gốc Hủy Diệt..",
+    "c": "Hoàn thành PB Nguồn Gốc Hủy Diệt Khó 1 lần"
+  },
+  "4451": {
+    "n": "Mê Cung Kinh Hồn (khó)",
+    "d": "Tổ đội 3 người đi PB khó Mê Cung Kinh Hồn",
+    "c": "Hoàn thành PB Mê Cung Kinh Hồn Khó 1 lần"
+  },
+  "4301": {
+    "n": "Trợ thủ tăng sao(1)",
+    "d": "Dùng VP tăng sao để tăng lên lv1 cho trợ thủ",
+    "c": "Tăng trợ thủ lên 1 sao"
+  },
+  "8202": {
+    "n": "Thoát Trong Gang Tấc",
+    "d": "Vào ải 2 PB Thoát Trong Gang Tấc",
+    "c": "Vượt Ải 1  phụ bản khó thường Thoát Trong Gang Tấc"
+  },
+  "8203": {
+    "n": "Thoát khỏi hang cọp",
+    "d": "Đi ải 2 PB Thoát Khỏi Hang Cọp.",
+    "c": "Vượt phụ bản thường Thoát Khỏi Hang Cọp"
+  },
+  "4603": {
+    "n": "Thu Tank",
+    "d": "Cao thủ là người điều khiển được nhiều Tank, hãy thử sức nhé!",
+    "c": "Có 3 chiếc Tank"
+  },
+  "8301": {
+    "n": "Tàu Ngầm Đáng Sợ",
+    "d": "Vào ải 2 PB ",
+    "c": "Vượt phụ bản thường Tàu Ngầm Đáng Sợ"
+  },
+  "8302": {
+    "n": "Con Đường Anh Hùng",
+    "d": "Vượt ải 2 phụ bản Con Đường Anh Hùng.",
+    "c": "Vượt phụ bản thường Con Đường Anh Hùng"
+  },
+  "8011": {
+    "n": "Chuyển đổi Trợ Thủ",
+    "d": "",
+    "c": ""
+  },
+  "8303": {
+    "n": "Nhện VS Tank",
+    "d": "Vào ải 2 PB Nhện VS Tank",
+    "c": "Vượt phụ bản thường Nhện VS Tank"
+  },
+  "3702": {
+    "n": "Luyện Ngục Hồn",
+    "d": "Tổ đội 5 người đi PB thường Luyện Ngục Hồn.",
+    "c": "Hoàn thành Thường-Luyện Ngục Hồn"
+  },
+  "3703": {
+    "n": "Luyện Ngục Hồn (khó)",
+    "d": "Tổ đội 5 người đi PB Luyện Ngục Hồn (khó)",
+    "c": "Hoàn thành Khó-Luyện Ngục Hồn"
+  },
+  "3704": {
+    "n": "Vực Sâu Hành Tinh",
+    "d": "Tổ đội 5 người đi PB thường Vực Sâu Hành Tinh",
+    "c": "Vượt Vực Sâu Hành Tinh thường"
+  },
+  "3705": {
+    "n": "Vực Sâu Hành Tinh (khó)",
+    "d": "Tổ đội 5 người đi PB Vực Sâu Hành Tinh (khó)",
+    "c": "Hoàn thành Khó-Vực Sâu Hành Tinh"
+  },
+  "3706": {
+    "n": "Dominions",
+    "d": "Tổ đội 5 người đi PB thường Quốc Gia Thần Thánh",
+    "c": "Hoàn thành Thường-Quốc Gia Thần Thánh"
+  },
+  "3707": {
+    "n": "Quốc Gia Thần Thánh (khó)",
+    "d": "Tổ đội 5 người đi PB Quốc Gia Thần Thánh (khó)",
+    "c": "Hoàn thành Khó-Quốc Gia Thần Thánh"
+  },
+  "8401": {
+    "n": "Triệt Hạ Cường Địch",
+    "d": "Vào ải 3 PB Triệt Hạ Cường Địch",
+    "c": "Vượt phụ bản thường Triệt Hạ Cường Địch"
+  },
+  "8402": {
+    "n": "Bảo Vệ Cầu",
+    "d": "Vào ải 3 PB Bảo Vệ Cầu",
+    "c": "Đi phụ bản Bảo Vệ Cầu Thường"
+  },
+  "8403": {
+    "n": "Xe Lửa Cuồng Bạo",
+    "d": "Xe lửa đáng sợ đang đến đấy, nhiệm vụ của bạn là phá hủy nó! Vào chương 1 phụ bản chọn Ải 3 Xe Lửa Cuồng Bạo.",
+    "c": "Vượt phụ bản thường Xe Lửa Cuồng Bạo"
+  },
+  "8501": {
+    "n": "Cuộc Chiến Bờ Biển",
+    "d": "Vào ải 3 PB Cuộc Chiến Bờ Biển",
+    "c": "Vượt phụ bản Cuộc Chiến Bờ Biển-Thường"
+  },
+  "8502": {
+    "n": "Phá Hủy Đạn Đạo",
+    "d": "Vào ải 3 PB Phá Hủy Đạn Đạo",
+    "c": "Vượt phụ bản thường Phá Hủy Đạn Đạo"
+  },
+  "8503": {
+    "n": "Chiến Hạm Trọng Yếu",
+    "d": "Quét sạch hang ổ của địch! Vào Ải 3 Chiến Hạm Trọng Yếu",
+    "c": "Vượt phụ bản thường Chiến Hạm Trọng Yếu"
+  },
+  "3321": {
+    "n": "Phi Trường Gặp Nạn",
+    "d": "Đi ải 4 PB Phi Trường Gặp Nạn",
+    "c": "Vượt phụ bản thường Phi Trường Gặp Nạn"
+  },
+  "3322": {
+    "n": "Tập Kích Trạm Xe",
+    "d": "Mau đến ải 4 phụ bản Tập Kích Trạm Xe!!",
+    "c": "Vượt phụ bản thường Tập Kích Trạm Xe"
+  },
+  "3323": {
+    "n": "Trận Đánh Giông Bão",
+    "d": "Vào ải 4 PB Trận Đánh Giông Bão",
+    "c": "Đi phụ bản Trận Đánh Giông Bão Thường 1 lần"
+  },
+  "3324": {
+    "n": "Khu Rừng Dã Chiến",
+    "d": "Vượt ải 4 phụ bản Khu Rừng Dã Chiến",
+    "c": "Đi phụ bản Khu Rừng Dã Chiến Thường 1 lần"
+  },
+  "3325": {
+    "n": "Vào Hang Cọp",
+    "d": "Vào ải 4 của Vào Hang Cọp",
+    "c": "Đi phụ bản “Vào Hang Cọp” Thường 1 lần"
+  },
+  "3326": {
+    "n": "Tank Cuồng Bạo",
+    "d": "Vào ải 4 của Tank Cuồng Bạo",
+    "c": "Vượt phụ bản thường Tank Cuồng Bạo"
+  },
+  "3327": {
+    "n": "Bị Xâm Nhập",
+    "d": "Vượt ải 5 PB Bị Xâm Nhập",
+    "c": "Đi phụ bản Bị Xâm Nhập Thường 1 lần"
+  },
+  "3328": {
+    "n": "Ứng Cứu Sinh Tử",
+    "d": "Vượt ải 5 PB Ứng Cứu Sinh Tử",
+    "c": "Đi phụ bản Ứng Cứu Sinh Tử Thường 1 lần"
+  },
+  "3329": {
+    "n": "Đoạt Trạm Không Gian",
+    "d": "Vào ải 5 PB Đoạt Trạm Không Gian",
+    "c": "Đi phụ bản Đoạt Trạm Không Gian Thường 1 lần"
+  },
+  "3330": {
+    "n": "Vùng Phản Công",
+    "d": "Đã cứu được các nhà khoa học, mau chuẩn bị phản công, nhất định phải cho chúng bài học nhớ đời, vào ải 5 Vùng Phản Công đi.",
+    "c": "Đi phụ bản Vùng Phản Công Thường 1 lần"
+  },
+  "3331": {
+    "n": "Đại Chiến Ngoài Hành Tinh",
+    "d": "Đã cứu được các nhà khoa học, mau chuẩn bị phản công, cho chúng bài học nhớ đời, vào Đại Chiến Ngoài Hành Tinh đi.",
+    "c": "Đi phụ bản “Đại Chiến Ngoài Hành Tinh” Thường 1 lần"
+  },
+  "3332": {
+    "n": "Lần Đầu Dẫn Binh",
+    "d": "Vào ải 5 PB Lần Đầu Dẫn Binh",
+    "c": "Đi phụ bản Lần Đầu Dẫn Binh Thường 1 lần"
+  },
+  "3333": {
+    "n": "Giải Cứu Nữ Vương",
+    "d": "Nữ Vương Amidala và sứ đoàn hòa bình đang bị tấn công, mau đến cứu, vào ải 6 PB Giải Cứu Nữ Vương!",
+    "c": "Đi phụ bản Giải Cứu Nữ Vương Thường 1 lần"
+  },
+  "3334": {
+    "n": "Tốc Độ Tử Thần",
+    "d": "Vào ải 6 của Tốc Độ Tử Thần",
+    "c": "Đi phụ bản Tốc Độ Tử Thần(Thường)"
+  },
+  "3335": {
+    "n": "Chiến binh Sith",
+    "d": "Vào ải 5 PB Chiến Binh Sith",
+    "c": "Vượt phụ bản thường Chiến Binh Sith"
+  },
+  "3336": {
+    "n": "Nhà Tù Thép",
+    "d": "Đi ải 6 của PB Nhà Tù Thép",
+    "c": "Vượt phụ bản thường Nhà Tù Thép"
+  },
+  "3337": {
+    "n": "Nhân Bản Vô Tính",
+    "d": "Đi phụ bản Nhân Bản Vô Tính, ải 6.",
+    "c": "Vượt phụ bản Nhân Bản Vô Tính Thường 1 lần"
+  },
+  "3338": {
+    "n": "Bá Tước Bóng Đêm",
+    "d": "Vào ải 6 PB Bá Tước Bóng Đêm",
+    "c": "Đi phụ bản Bá Tước Bóng Đêm Thường 1 lần"
+  },
+  "3339": {
+    "n": "Resident Evil",
+    "d": "Đi phụ bản Resident Evil, ải 7.",
+    "c": "Đi phụ bản Resident Evil Thường 1 lần"
+  },
+  "3340": {
+    "n": "Tìm Kiếm Bệnh Dịch",
+    "d": "Vào ải 7 PB Tìm Kiếm Bệnh Dịch",
+    "c": "Vượt Ải bản khó thường Tìm Kiếm Bệnh Dịch"
+  },
+  "3341": {
+    "n": "Lính Sinh Hóa",
+    "d": "Vào ải 7 PB Lính Sinh Hóa",
+    "c": "Đi phụ bản Lính Sinh Hóa Thường 1 lần"
+  },
+  "3342": {
+    "n": "Thành Phố Chết",
+    "d": "Vào ải 7 của Thành Phố Chết",
+    "c": "Đi phụ bản Thành Phố Chết (Thường)"
+  },
+  "3343": {
+    "n": "Redbee",
+    "d": "Vào ải 7 của Redbee",
+    "c": "Vượt phụ bản thường RedBee"
+  },
+  "3344": {
+    "n": "Sống Hay Chết",
+    "d": "Vào ải 7 PB Sống Hay Chết",
+    "c": "Đi phụ bản Sống Hay Chết(Thường)"
+  },
+  "3345": {
+    "n": "Sa Mạc Tử Thần",
+    "d": "Vào ải 8 của Sa Mạc Tử Thần",
+    "c": "Đi phụ bản Sa Mạc Tử Thần (Thường)"
+  },
+  "3346": {
+    "n": "Căn Cứ Sa Mạc",
+    "d": "Vào ải 8 của Căn Cứ Sa Mạc",
+    "c": "Vượt phụ bản thường Căn Cứ Sa Mạc"
+  },
+  "3347": {
+    "n": "Bình Minh Đỏ",
+    "d": "Vào ải 8 của Bình Minh Đỏ",
+    "c": "Đi phụ bản “Bình Minh Đỏ” Thường 1 lần"
+  },
+  "3348": {
+    "n": "Trở Về",
+    "d": "Vào ải 8 của PB Trở Về",
+    "c": "Đi phụ bản Trở Về(Thường)"
+  },
+  "3349": {
+    "n": "Bóng Tối Căn Cứ",
+    "d": "Vào ải 8 của Bóng Tối Căn Cứ",
+    "c": "Đi phụ bản Bóng Tối Căn Cứ (Thường)"
+  },
+  "3350": {
+    "n": "Nguồn Gốc Hủy Diệt",
+    "d": "Vào ải 8 của Nguồn Gốc Hủy Diệt",
+    "c": "Đi phụ bản Nguồn Gốc Hủy Diệt Thường 1 lần"
+  },
+  "3351": {
+    "n": "Mê Cung Kinh Hồn",
+    "d": "Vào ải 9 của Mê Cung Kinh Hồn",
+    "c": "Vượt phụ bản thường Mê Cung Kinh Hồn"
+  },
+  "3201": {
+    "n": "Vua Tỉ Thí",
+    "d": "Kỹ thuật tốt, phối hợp tốt, là bí quyết chiến thắng!",
+    "c": "Hạ 3 Tank trong Giải Đấu"
+  },
+  "3202": {
+    "n": "Luyện Căn Cứ",
+    "d": "Chế độ cần sự kiên nhẫn nhất trong PVP: Cứ địa, tấn công cứ địa của địch, bên nào bị hủy trước thì thua.",
+    "c": "Vượt ải Tập Huấn Căn Cứ"
+  },
+  "3203": {
+    "n": "Luyện Cứ Điểm",
+    "d": "",
+    "c": ""
+  },
+  "3605": {
+    "n": "Sơ nhập chiến trường",
+    "d": "Đấu 10 trận so tài",
+    "c": "Đấu 10 trận so tài"
+  },
+  "3606": {
+    "n": "Có Chút Thành Tích",
+    "d": "Thắng 10 trận Giải So Tài",
+    "c": "Thắng 10 trận Giải So Tài"
+  },
+  "3607": {
+    "n": "Kinh Nghiệm Sa Trường",
+    "d": "Đấu 30 trận Giải So Tài",
+    "c": "Đấu 30 trận Giải So Tài"
+  },
+  "3608": {
+    "n": "Bất bại sa trường",
+    "d": "Thắng 30  trận Giải So Tài",
+    "c": "Thắng 30  trận Giải So Tài"
+  },
+  "3610": {
+    "n": "First Blood",
+    "d": "",
+    "c": ""
+  },
+  "3611": {
+    "n": "Double Kill",
+    "d": "",
+    "c": ""
+  },
+  "3612": {
+    "n": "Triple Kill",
+    "d": "",
+    "c": ""
+  },
+  "3615": {
+    "n": "Killing Spree",
+    "d": "",
+    "c": ""
+  },
+  "3616": {
+    "n": "Dominating",
+    "d": "",
+    "c": ""
+  },
+  "3617": {
+    "n": "Mega Kill",
+    "d": "",
+    "c": ""
+  },
+  "3618": {
+    "n": "Unstoppable",
+    "d": "",
+    "c": ""
+  },
+  "3619": {
+    "n": "Wicked Sick",
+    "d": "",
+    "c": ""
+  },
+  "3620": {
+    "n": "Monster Kill",
+    "d": "",
+    "c": ""
+  },
+  "3621": {
+    "n": "Godlike",
+    "d": "",
+    "c": ""
+  },
+  "3622": {
+    "n": "Legendary",
+    "d": "",
+    "c": ""
+  },
+  "3624": {
+    "n": "Thách Thức Mới",
+    "d": "Tăng đến Lv7. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv7"
+  },
+  "3625": {
+    "n": "Kiến Thức Mới",
+    "d": "Tăng đến Lv8. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv8"
+  },
+  "3626": {
+    "n": "Nghiên Cứu Mới",
+    "d": "Tăng đến Lv9. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv9"
+  },
+  "3627": {
+    "n": "Thông Thạo",
+    "d": "Tăng đến Lv10. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv10"
+  },
+  "3628": {
+    "n": "Môi Trường Mới",
+    "d": "Tăng đến Lv11. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv11"
+  },
+  "3629": {
+    "n": "Thành Tựu Mới",
+    "d": "Tăng đến Lv12. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv12"
+  },
+  "3630": {
+    "n": "Tôi Luyện",
+    "d": "Tăng đến Lv13. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv13"
+  },
+  "3631": {
+    "n": "Anh Hùng Mới",
+    "d": "Tăng đến Lv14. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv14"
+  },
+  "3632": {
+    "n": "Người Hùng",
+    "d": "Tăng đến Lv15. Đấu So Tài, qua ải Phụ Bản nhận được EXP.",
+    "c": "Tham gia Đấu So Tài, Phụ Bản tăng lên Lv15"
+  },
+  "9007": {
+    "n": "Tìm Hiểu Giải Khiêu Chiến",
+    "d": "Đánh 1 trận Giải Khiêu Chiến",
+    "c": "Tham gia Giải Khiêu Chiến 1 lần"
+  },
+  "9008": {
+    "n": "Niềm Vui Chiến Đấu (1)",
+    "d": "",
+    "c": ""
+  },
+  "9009": {
+    "n": "Niềm Vui Chiến Đấu (2)",
+    "d": "",
+    "c": ""
+  },
+  "28020": {
+    "n": "",
+    "d": "Đạt Lv15",
+    "c": "Đạt Lv15"
+  }
+}

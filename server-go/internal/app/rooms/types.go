@@ -15,6 +15,7 @@ const (
 	RequestCacheSize      = 64
 	DefaultInviteTTL      = 60 * time.Second
 	DefaultRankWait       = 5 * time.Second
+	DefaultPvPWait        = 1 * time.Second
 	DefaultSelectTimeout  = 60 * time.Second
 	DefaultLoadingTimeout = 20 * time.Second
 	DefaultReconnectGrace = 120 * time.Second
@@ -80,6 +81,13 @@ type PeerProfile struct {
 	ELOSection       int
 	PreELOSection    int
 	BoosterAttack    int
+	BTItemID         int
+	BTRank           int
+	BTLevel          int
+	BTUpLevel        int
+	BTUpCost         int
+	BTRankCost       int
+	BTAtk            int
 	TankID           int
 	TankLevel        int
 	TankStrength     int
@@ -90,6 +98,7 @@ type PeerProfile struct {
 	MatchTankUUID    string
 	GuildBuffs       []uint32
 	CommandSkill     uint32
+	BattleMode       uint32
 	Status           string // "lobby" or "busy" (legacy solo)
 }
 
@@ -156,17 +165,23 @@ type BotSpec struct {
 
 // RoomConfig parameterizes map, mode, room_type, and per-camp bot AI policies.
 type RoomConfig struct {
-	Name        string
-	MapID       int
-	Mode        int
-	ModeKey     string
-	RoomType    int // 2=casual shared, 9=ranked
-	Ranked      bool
-	Camp        int // Owner initial camp (1 or 2)
-	BotAICamps  map[int]string
-	BotGuild    bool
-	BotCrystals bool
-	BotMilitary bool
+	Name           string
+	MapID          int
+	Mode           int
+	ModeKey        string
+	RoomType       int // 1=ROOM_FREELY (Đấu Tự Do), 2=ROOM_PVP (Đấu Ngẫu Nhiên / legacy rooms-v1), 9=ROOM_LADDER_PVP (Đấu Rank)
+	MaxPlayers     int // 10 for ROOM_FREELY / battle, 5 for ROOM_PVP 1-team party waiting room
+	MinPlayers     int // 2 for ROOM_FREELY, 1 for ROOM_PVP party waiting room
+	Password       uint32
+	RandomMap      bool // true when MapID==0 ("Bản đồ ngẫu nhiên") in waiting room
+	PartyRoom      bool // true for 5-player ROOM_PVP party waiting rooms
+	EphemeralMatch bool // true for solo-queued ROOM_PVP matches that detach after C613
+	Ranked         bool
+	Camp           int // Owner initial camp (1 or 2)
+	BotAICamps     map[int]string
+	BotGuild       bool
+	BotCrystals    bool
+	BotMilitary    bool
 }
 
 // SeatView represents one of the 10 room seats (0..4 camp 1, 5..9 camp 2) in public JSON snapshots.
@@ -195,9 +210,12 @@ type RoomView struct {
 	Ranked     bool              `json:"ranked"`
 	MapID      int               `json:"map_id"`
 	Mode       int               `json:"mode"`
-	Name       string            `json:"name"`
-	RoomType   int               `json:"room_type"`
-	BotAICamps map[string]string `json:"bot_ai_camps"`
+	Name        string            `json:"name"`
+	RoomType    int               `json:"room_type"`
+	MaxPlayers  int               `json:"max_players"`
+	MinPlayers  int               `json:"min_players"`
+	HasPassword bool              `json:"has_password"`
+	BotAICamps  map[string]string `json:"bot_ai_camps"`
 	Seats      []SeatView        `json:"seats"`
 	HumanCount int               `json:"human_count"`
 	BotCount   int               `json:"bot_count"`
@@ -205,15 +223,16 @@ type RoomView struct {
 
 // MemberData captures one human seat together with frozen PeerProfile and runtime object ID.
 type MemberData struct {
-	ProfileID int64
-	AccountID int64
-	ObjectID  int
-	Camp      int
-	Slot      int
-	Ready     bool
-	Connected bool
-	Public    PeerPublic
-	Profile   PeerProfile
+	ProfileID      int64
+	AccountID      int64
+	ObjectID       int
+	Camp           int
+	Slot           int
+	Ready          bool
+	Connected      bool
+	EphemeralGuest bool
+	Public         PeerPublic
+	Profile        PeerProfile
 }
 
 // RoomData provides the full authoritative server view of a room across waiting, selecting, loading, and battle.
@@ -221,6 +240,8 @@ type RoomData struct {
 	View                 RoomView
 	Config               RoomConfig
 	Members              []MemberData
+	Observers            []MemberData
+	MaxObservers         int
 	Bots                 []BotSpec
 	RuntimeIDs           map[int64]int
 	LockedIDs            []int64
@@ -282,6 +303,17 @@ type RankReservation struct {
 	AccountIDs    []int64
 	CoordinatorID int64
 	Solo          bool
+}
+
+// PvPReservation represents an atomic claim of 1 or 2 ROOM_PVP entries (solo or party).
+type PvPReservation struct {
+	ReservationID string
+	AccountIDs    []int64
+	Team1IDs      []int64
+	Team2IDs      []int64
+	HostRoomID    uint32
+	CoordinatorID int64
+	ModeMask      uint32
 }
 
 // LoadedRate captures one participant's initial S1709 load bar percentage.

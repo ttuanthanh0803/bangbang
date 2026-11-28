@@ -119,12 +119,6 @@ func (t *DarkKnightBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, b
 	}
 }
 
-func (t *DarkKnightBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
-	if hit.Applied && hit.Result.HPLoss != nil && hit.Result.HPLoss.Sign() > 0 {
-		self.RemoveBuffByTemplate(a, 305202, nowMS)
-	}
-}
-
 func (t *DarkKnightBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if t.channel != nil {
 		t.channel = nil
@@ -249,9 +243,6 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 	pen := pycompat.DecimalFromInt(0)
 	if self.HasBuff(305201, nowMS) {
 		pen = pycompat.MustDecimal("0.25")
-	}
-	if slot != 1 {
-		self.RemoveBuffByTemplate(a, 305202, nowMS)
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	ownerID := self.ID

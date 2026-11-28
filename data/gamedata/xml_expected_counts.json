@@ -196,7 +196,7 @@
   },
   "ItemTemplate_table.xml": {
     "row_count": 4219,
-    "sha256": "71779312e0663871f24bb892ee84163dc0d201a517e41c9aa1be7c85ad83c62d",
+    "sha256": "384f9769ab060fd43511baf21eef891e3b0cf7376cc6c5f07f1936369e6e66b9",
     "sql_table": "client_ItemTemplate_table"
   },
   "LimitAwardTemplate_table.xml": {

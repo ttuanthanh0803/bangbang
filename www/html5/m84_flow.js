@@ -265,7 +265,7 @@ export function buildNativeRoom(ui){
   ui.content.append(ui.roomPolicies.root,ui.roomCount);
   ui.roomCards=at(element('section',null,'m84-room-roster'),0,0,808,399);ui.roomCards.setAttribute('aria-label','Đội hình hai phe');ui.content.append(ui.roomCards);
   ui.roomMap=at(assetImage(ui.assets.m3.maps[String(ui.state?.flow?.mapId)]?.preview,mapName(ui.state?.flow?.mapId)),509,433,168,100);ui.content.append(ui.roomMap,art(ui,'startgame_background_t',498,424));
-  ui.readyButton=button(ui,'ready_button_t','Sẵn sàng',()=>ui.run(()=>{const self=ui.state.flow.roster.find(c=>c.accountId===ui.state.accountId);return ui.client.setReady(!self?.ready);}),688,440,{testId:'m8-ready'});
+  ui.readyButton=button(ui,'ready_button_t','Sẵn sàng',()=>ui.run(()=>{const managed=sharedWaitingRoom(ui.state),self=managed?managed.seats.find(c=>c.account_id===ui.state.accountId):ui.state.flow.roster.find(c=>c.accountId===ui.state.accountId);return ui.client.setReady(!self?.ready);}),688,440,{testId:'m8-ready'});
   ui.startButton=button(ui,'startgame_button_t','Vào game',()=>ui.run(()=>ui.client.startMatch()),688,440,{testId:'m8-start'});
   ui.ownerCancel=button(ui,'button_2_s_blue','Hủy sẵn sàng',()=>ui.run(()=>ui.client.setReady(false)),687,528,{testId:'m81-owner-cancel-ready'});
   ui.ownerCancel.append(label('Hủy sẵn sàng',0,2,86,22,'m84-cancel-label'));
@@ -302,8 +302,8 @@ export function updateNativeRoom(ui){
   ui.roomCards.dataset.camp=String(selfCamp);
   const ready=get(ui,self?.ready?'cancelready_button_t':'ready_button_t');ui.readyButton.firstChild.src=ready.url;
   ui.readyButton.setAttribute('aria-label',self?.ready?'Hủy sẵn sàng':'Sẵn sàng');
-  ui.readyButton.hidden=owner&&!!self?.ready;ui.startButton.hidden=!owner||!self?.ready;
-  ui.ownerCancel.hidden=!owner||!self?.ready;ui.ownerCancel.disabled=busy;
-  ui.roomClose.disabled=busy;ui.readyButton.disabled=busy;ui.startButton.disabled=busy||!self?.ready||!owner||!!managed&&!roomCanStart(managed);
+  ui.readyButton.hidden=owner;ui.startButton.hidden=!owner;
+  ui.ownerCancel.hidden=true;ui.ownerCancel.disabled=true;
+  ui.roomClose.disabled=busy;ui.readyButton.disabled=busy||owner;ui.startButton.disabled=busy||!owner||!!managed&&!roomCanStart(managed);
   ui.startButton.title=managed&&!roomCanStart(managed)?'Mỗi phe cần có người hoặc bot; mọi người chơi cần sẵn sàng.':'Bắt đầu chọn tank';
 }

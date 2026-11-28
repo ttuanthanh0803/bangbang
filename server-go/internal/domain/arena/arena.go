@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"log/slog"
 	"math"
 	"math/rand"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -383,6 +386,13 @@ func (a *Arena) RegisterDeadline(deadlines ...*Deadline) {
 
 // AddActor inserts an actor into deterministic actor order and triggers OnSpawn.
 func (a *Arena) AddActor(actor *TankActor, nowMS int64) {
+	if actor != nil && !actor.IsNPC && actor.TankID > 0 && a.Catalog != nil && (actor.BasicSkillID == 0 || actor.BasicSkillID == 1000001) {
+		if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(actor.TankID)}); err == nil {
+			if nb, convErr := strconv.Atoi(row["nBullet"]); convErr == nil && nb > 0 {
+				actor.BasicSkillID = nb
+			}
+		}
+	}
 	a.registerActor(actor)
 	if actor != nil {
 		if actor.Crystal != nil && !actor.Crystal.HealAt.Active {
@@ -696,6 +706,10 @@ func (a *Arena) FreePositionWithExtra(pos geometry.Point, nowMS int64, extra []g
 
 // EmitPacket queues a non-scene Packet to be flushed at the end of the current Step/HandleInput.
 func (a *Arena) EmitPacket(pkt Packet) {
+	if !a.scene.IsEmpty() {
+		a.packets = append(a.packets, EncodeSceneUpdate(a.scene))
+		a.scene = SceneUpdate{}
+	}
 	a.packets = append(a.packets, pkt)
 }
 
@@ -913,15 +927,15 @@ func (a *Arena) sceneCounts() [9]int {
 }
 
 func (a *Arena) flushPackets() []Packet {
-	var out []Packet
 	if !a.scene.IsEmpty() {
-		out = append(out, EncodeSceneUpdate(a.scene))
+		a.packets = append(a.packets, EncodeSceneUpdate(a.scene))
 		a.scene = SceneUpdate{}
 	}
-	if len(a.packets) > 0 {
-		out = append(out, a.packets...)
-		a.packets = nil
+	if len(a.packets) == 0 {
+		return nil
 	}
+	out := a.packets
+	a.packets = nil
 	return out
 }
 
@@ -1024,6 +1038,7 @@ func (a *Arena) evaluateMatchEnd(nowMS int64) {
 	}
 	if a.matchEndHook != nil {
 		if winner, done := a.matchEndHook(a, nowMS); done {
+			slog.Debug("arena matchEndHook finished match", slog.String("match_id", a.MatchID), slog.Int("winner", winner))
 			a.finishMatch(winner, nowMS, false)
 			return
 		}
@@ -1042,9 +1057,13 @@ func (a *Arena) evaluateMatchEnd(nowMS int64) {
 		case campKills[2] >= a.KillTarget:
 			winnerCamp = 2
 		}
+		if winnerCamp != 0 {
+			slog.Debug("arena kill target reached", slog.String("match_id", a.MatchID), slog.Int("winner_camp", winnerCamp))
+		}
 	}
 	if winnerCamp == 0 && a.matchEndDeadline.Due(nowMS) {
 		winnerCamp = a.leadingCampByKills()
+		slog.Debug("arena matchEndDeadline reached", slog.String("match_id", a.MatchID), slog.Int("leading_camp", winnerCamp))
 	}
 	if winnerCamp != 0 || a.matchEndDeadline.Due(nowMS) {
 		a.finishMatch(winnerCamp, nowMS, false)
@@ -1071,6 +1090,13 @@ func (a *Arena) finishMatch(winnerCamp int, nowMS int64, panicked bool) {
 	if a.finished {
 		return
 	}
+	slog.Info("arena finishMatch",
+		slog.String("match_id", a.MatchID),
+		slog.Int("winner_camp", winnerCamp),
+		slog.Bool("panicked", panicked),
+		slog.Bool("abandoned", a.abandoned),
+		slog.Int64("duration_ms", nowMS-a.startMS),
+	)
 	a.finished = true
 	a.finishedFlag.Store(true)
 	actors := a.actors.Values()
@@ -1275,6 +1301,12 @@ func (a *Arena) Start(ctx context.Context) (stop func()) {
 			if r := recover(); r != nil {
 				stack := debug.Stack()
 				nowMS := a.Clock.NowMillis()
+				log.Printf("❌ [ARENA PANIC] Match %s panicked: %v\n%s", a.MatchID, r, string(stack))
+				slog.Error("arena goroutine panicked",
+					slog.String("match_id", a.MatchID),
+					slog.Any("error", r),
+					slog.String("stack", string(stack)),
+				)
 				if a.onPanic != nil {
 					a.onPanic(a.MatchID, r, stack)
 				}
@@ -1285,9 +1317,11 @@ func (a *Arena) Start(ctx context.Context) (stop func()) {
 		for !a.finished {
 			select {
 			case <-ctx.Done():
+				slog.Debug("arena stopped by context cancellation", slog.String("match_id", a.MatchID), slog.Any("err", ctx.Err()))
 				a.finishMatch(a.leadingCampByKills(), a.Clock.NowMillis(), false)
 				return
 			case <-a.stopCh:
+				slog.Debug("arena stopped by stopCh", slog.String("match_id", a.MatchID))
 				a.finishMatch(a.leadingCampByKills(), a.Clock.NowMillis(), false)
 				return
 			case fn := <-a.controlCh:

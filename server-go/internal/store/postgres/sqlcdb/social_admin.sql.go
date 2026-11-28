@@ -164,6 +164,21 @@ func (q *Queries) DeleteAllGuildApplications(ctx context.Context, guildID int64)
 	return err
 }
 
+const deleteGarageTankByUUID = `-- name: DeleteGarageTankByUUID :exec
+DELETE FROM garage_tanks
+WHERE profile_id = $1 AND uuid = $2
+`
+
+type DeleteGarageTankByUUIDParams struct {
+	ProfileID int64  `json:"profile_id"`
+	Uuid      string `json:"uuid"`
+}
+
+func (q *Queries) DeleteGarageTankByUUID(ctx context.Context, arg DeleteGarageTankByUUIDParams) error {
+	_, err := q.db.Exec(ctx, deleteGarageTankByUUID, arg.ProfileID, arg.Uuid)
+	return err
+}
+
 const deleteGuild = `-- name: DeleteGuild :exec
 DELETE FROM guilds WHERE id = $1
 `
@@ -407,7 +422,7 @@ func (q *Queries) GetGuildTeamByID(ctx context.Context, id int64) (GuildTeam, er
 }
 
 const getMailByIDForUpdate = `-- name: GetMailByIDForUpdate :one
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails WHERE id = $1 AND profile_id = $2 FOR UPDATE
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails WHERE id = $1 AND profile_id = $2 FOR UPDATE
 `
 
 type GetMailByIDForUpdateParams struct {
@@ -429,6 +444,13 @@ func (q *Queries) GetMailByIDForUpdate(ctx context.Context, arg GetMailByIDForUp
 		&i.ReadAtSec,
 		&i.ClaimedAtSec,
 		&i.ClaimReceiptJson,
+		&i.SenderProfileID,
+		&i.SenderName,
+		&i.MailType,
+		&i.SendMode,
+		&i.CashNum,
+		&i.ItemsJson,
+		&i.TankJson,
 	)
 	return i, err
 }
@@ -495,8 +517,58 @@ func (q *Queries) GetMailSendReceiptByRequestID(ctx context.Context, requestID s
 	return i, err
 }
 
+const getProfileByNameInsensitive = `-- name: GetProfileByNameInsensitive :one
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool FROM profiles
+WHERE LOWER(name) = LOWER($1)
+LIMIT 1
+`
+
+func (q *Queries) GetProfileByNameInsensitive(ctx context.Context, lower string) (Profile, error) {
+	row := q.db.QueryRow(ctx, getProfileByNameInsensitive, lower)
+	var i Profile
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Username,
+		&i.CharUuid,
+		&i.Name,
+		&i.Level,
+		&i.Sex,
+		&i.VipLevel,
+		&i.Avatar,
+		&i.DecorateID,
+		&i.InventorySlots,
+		&i.SelectedTankUuid,
+		&i.TankID,
+		&i.TankLevel,
+		&i.TankStrength,
+		&i.TankExt,
+		&i.HaloID,
+		&i.SkinFrameType,
+		&i.Gold,
+		&i.Silver,
+		&i.Voucher,
+		&i.Honor,
+		&i.Crystal,
+		&i.PresentPoint,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
+	)
+	return i, err
+}
+
 const getProfileByNameOrUUID = `-- name: GetProfileByNameOrUUID :one
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at FROM profiles
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool FROM profiles
 WHERE char_uuid = $1 OR name = $1
 LIMIT 1
 `
@@ -531,6 +603,17 @@ func (q *Queries) GetProfileByNameOrUUID(ctx context.Context, charUuid string) (
 		&i.PresentPoint,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
 	)
 	return i, err
 }
@@ -597,6 +680,54 @@ func (q *Queries) InsertMailSendReceipt(ctx context.Context, arg InsertMailSendR
 	return err
 }
 
+const insertPlayerMail = `-- name: InsertPlayerMail :exec
+INSERT INTO mails (
+    id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec,
+    sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    $8, $9, $10, $11, $12, $13, $14
+)
+`
+
+type InsertPlayerMailParams struct {
+	ID              string `json:"id"`
+	ProfileID       int64  `json:"profile_id"`
+	RecipientJson   []byte `json:"recipient_json"`
+	Subject         string `json:"subject"`
+	Body            string `json:"body"`
+	RewardsJson     []byte `json:"rewards_json"`
+	CreatedAtSec    int64  `json:"created_at_sec"`
+	SenderProfileID int64  `json:"sender_profile_id"`
+	SenderName      string `json:"sender_name"`
+	MailType        int32  `json:"mail_type"`
+	SendMode        int32  `json:"send_mode"`
+	CashNum         int32  `json:"cash_num"`
+	ItemsJson       []byte `json:"items_json"`
+	TankJson        []byte `json:"tank_json"`
+}
+
+// Player-to-player / Flash Mail queries
+func (q *Queries) InsertPlayerMail(ctx context.Context, arg InsertPlayerMailParams) error {
+	_, err := q.db.Exec(ctx, insertPlayerMail,
+		arg.ID,
+		arg.ProfileID,
+		arg.RecipientJson,
+		arg.Subject,
+		arg.Body,
+		arg.RewardsJson,
+		arg.CreatedAtSec,
+		arg.SenderProfileID,
+		arg.SenderName,
+		arg.MailType,
+		arg.SendMode,
+		arg.CashNum,
+		arg.ItemsJson,
+		arg.TankJson,
+	)
+	return err
+}
+
 const listAllGuildTeams = `-- name: ListAllGuildTeams :many
 SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit FROM guild_teams ORDER BY id ASC
 `
@@ -632,7 +763,7 @@ func (q *Queries) ListAllGuildTeams(ctx context.Context) ([]GuildTeam, error) {
 }
 
 const listClaimedExpiredMails = `-- name: ListClaimedExpiredMails :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE claimed_at_sec IS NOT NULL AND claimed_at_sec <= $1
 `
 
@@ -656,6 +787,13 @@ func (q *Queries) ListClaimedExpiredMails(ctx context.Context, claimedAtSec pgty
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -668,7 +806,7 @@ func (q *Queries) ListClaimedExpiredMails(ctx context.Context, claimedAtSec pgty
 }
 
 const listClaimedExpiredMailsByProfile = `-- name: ListClaimedExpiredMailsByProfile :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE profile_id = $1 AND claimed_at_sec IS NOT NULL AND claimed_at_sec <= $2
 `
 
@@ -697,6 +835,13 @@ func (q *Queries) ListClaimedExpiredMailsByProfile(ctx context.Context, arg List
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -709,7 +854,7 @@ func (q *Queries) ListClaimedExpiredMailsByProfile(ctx context.Context, arg List
 }
 
 const listClaimedReadMailsByProfile = `-- name: ListClaimedReadMailsByProfile :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE profile_id = $1 AND read_at_sec IS NOT NULL AND claimed_at_sec IS NOT NULL
 `
 
@@ -733,6 +878,13 @@ func (q *Queries) ListClaimedReadMailsByProfile(ctx context.Context, profileID i
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -917,7 +1069,7 @@ func (q *Queries) ListGuilds(ctx context.Context) ([]Guild, error) {
 }
 
 const listMailsByProfile = `-- name: ListMailsByProfile :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE profile_id = $1
 ORDER BY created_at_sec DESC, id DESC
 LIMIT $2 OFFSET $3
@@ -949,6 +1101,13 @@ func (q *Queries) ListMailsByProfile(ctx context.Context, arg ListMailsByProfile
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -961,7 +1120,7 @@ func (q *Queries) ListMailsByProfile(ctx context.Context, arg ListMailsByProfile
 }
 
 const listOldestClaimedMailsByProfile = `-- name: ListOldestClaimedMailsByProfile :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE profile_id = $1 AND claimed_at_sec IS NOT NULL
 ORDER BY claimed_at_sec ASC, created_at_sec ASC, id ASC
 LIMIT $2
@@ -992,6 +1151,13 @@ func (q *Queries) ListOldestClaimedMailsByProfile(ctx context.Context, arg ListO
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1016,7 +1182,7 @@ func (q *Queries) ListUnclaimedReadCountByProfile(ctx context.Context, profileID
 }
 
 const listUnreadMailsByProfile = `-- name: ListUnreadMailsByProfile :many
-SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json FROM mails
+SELECT id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec, read_at_sec, claimed_at_sec, claim_receipt_json, sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json FROM mails
 WHERE profile_id = $1 AND read_at_sec IS NULL
 ORDER BY created_at_sec DESC, id DESC
 LIMIT $2 OFFSET $3
@@ -1048,6 +1214,13 @@ func (q *Queries) ListUnreadMailsByProfile(ctx context.Context, arg ListUnreadMa
 			&i.ReadAtSec,
 			&i.ClaimedAtSec,
 			&i.ClaimReceiptJson,
+			&i.SenderProfileID,
+			&i.SenderName,
+			&i.MailType,
+			&i.SendMode,
+			&i.CashNum,
+			&i.ItemsJson,
+			&i.TankJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1099,6 +1272,43 @@ type MarkMailReadParams struct {
 
 func (q *Queries) MarkMailRead(ctx context.Context, arg MarkMailReadParams) error {
 	_, err := q.db.Exec(ctx, markMailRead, arg.ID, arg.ProfileID, arg.ReadAtSec)
+	return err
+}
+
+const returnMailToSender = `-- name: ReturnMailToSender :exec
+UPDATE mails
+SET profile_id = $3,
+    recipient_json = $4,
+    sender_profile_id = $5,
+    sender_name = $6,
+    mail_type = $7,
+    send_mode = $8,
+    read_at_sec = NULL
+WHERE id = $1 AND profile_id = $2
+`
+
+type ReturnMailToSenderParams struct {
+	ID              string `json:"id"`
+	ProfileID       int64  `json:"profile_id"`
+	ProfileID_2     int64  `json:"profile_id_2"`
+	RecipientJson   []byte `json:"recipient_json"`
+	SenderProfileID int64  `json:"sender_profile_id"`
+	SenderName      string `json:"sender_name"`
+	MailType        int32  `json:"mail_type"`
+	SendMode        int32  `json:"send_mode"`
+}
+
+func (q *Queries) ReturnMailToSender(ctx context.Context, arg ReturnMailToSenderParams) error {
+	_, err := q.db.Exec(ctx, returnMailToSender,
+		arg.ID,
+		arg.ProfileID,
+		arg.ProfileID_2,
+		arg.RecipientJson,
+		arg.SenderProfileID,
+		arg.SenderName,
+		arg.MailType,
+		arg.SendMode,
+	)
 	return err
 }
 
@@ -1212,6 +1422,45 @@ func (q *Queries) UpdateGuildTeam(ctx context.Context, arg UpdateGuildTeamParams
 		arg.Coin,
 		arg.Glory,
 		arg.Merit,
+	)
+	return err
+}
+
+const updateMailAttachments = `-- name: UpdateMailAttachments :exec
+UPDATE mails
+SET cash_num = $3,
+    items_json = $4,
+    tank_json = $5,
+    send_mode = $6,
+    rewards_json = $7,
+    claimed_at_sec = $8,
+    read_at_sec = COALESCE(read_at_sec, $9)
+WHERE id = $1 AND profile_id = $2
+`
+
+type UpdateMailAttachmentsParams struct {
+	ID           string      `json:"id"`
+	ProfileID    int64       `json:"profile_id"`
+	CashNum      int32       `json:"cash_num"`
+	ItemsJson    []byte      `json:"items_json"`
+	TankJson     []byte      `json:"tank_json"`
+	SendMode     int32       `json:"send_mode"`
+	RewardsJson  []byte      `json:"rewards_json"`
+	ClaimedAtSec pgtype.Int8 `json:"claimed_at_sec"`
+	ReadAtSec    pgtype.Int8 `json:"read_at_sec"`
+}
+
+func (q *Queries) UpdateMailAttachments(ctx context.Context, arg UpdateMailAttachmentsParams) error {
+	_, err := q.db.Exec(ctx, updateMailAttachments,
+		arg.ID,
+		arg.ProfileID,
+		arg.CashNum,
+		arg.ItemsJson,
+		arg.TankJson,
+		arg.SendMode,
+		arg.RewardsJson,
+		arg.ClaimedAtSec,
+		arg.ReadAtSec,
 	)
 	return err
 }

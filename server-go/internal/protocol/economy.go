@@ -182,6 +182,38 @@ func DecodeCleanUpCont(payload []byte) (uint32, error) {
 	return container, nil
 }
 
+// DecodeSplitItem parses C162 RequestSplitItem (<IH + <h*count: container, slots).
+func DecodeSplitItem(payload []byte) (uint32, []int16, error) {
+	if len(payload) < 6 {
+		return 0, nil, errors.New("Yêu cầu tách vật phẩm không hợp lệ.")
+	}
+	r := NewReader(payload)
+	container, err := r.ReadU32()
+	if err != nil {
+		return 0, nil, errors.New("Yêu cầu tách vật phẩm không hợp lệ.")
+	}
+	count, err := r.ReadU16()
+	if err != nil || count == 0 || count > 135 {
+		return 0, nil, errors.New("Yêu cầu tách vật phẩm không hợp lệ.")
+	}
+	need := 6 + 2*int(count)
+	if len(payload) < need {
+		return 0, nil, errors.New("Yêu cầu tách vật phẩm không hợp lệ.")
+	}
+	if err := checkTrailerPadding(payload, need); err != nil {
+		return 0, nil, err
+	}
+	slots := make([]int16, 0, count)
+	for i := 0; i < int(count); i++ {
+		slotNo, err := r.ReadI16()
+		if err != nil {
+			return 0, nil, errors.New("Yêu cầu tách vật phẩm không hợp lệ.")
+		}
+		slots = append(slots, slotNo)
+	}
+	return container, slots, nil
+}
+
 // DecodeCosmeticBuy validates C250 payload matching server/app/economy/cosmetic_shop.py::_buy.
 func DecodeCosmeticBuy(payload []byte) (uint32, error) {
 	pkt, err := DecodeBuyPacket(payload)

@@ -114,9 +114,11 @@ class ThachSanhActions(TankActions):
                 hit = actor_contact(start, end, target, previous, now)
                 if hit is not None:
                     contacts.append((hit, target.id))
-        wall = self.arena.geometry.wall_contact(
-            start, end
-        )  # User: even Space arrows stop at inner walls.
+        wall = (
+            None
+            if flight['template'] == 338311
+            else self.arena.geometry.wall_contact(start, end)
+        )
         packets = []
         for hit, ident in sorted(contacts):
             if wall is not None and hit >= wall:

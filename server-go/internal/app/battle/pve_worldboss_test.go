@@ -5,13 +5,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bangbang/server-go/internal/app/battle"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
@@ -109,6 +112,23 @@ func TestPvEADR0004CrashRefundAndAtomicSettlement(t *testing.T) {
 	}
 	if out.AlreadyCommitted || out.ThewAfter != 90 || out.GoldAfter != 115 || out.SilverAfter != 700 || out.ClearsAfter != 1 {
 		t.Fatalf("unexpected PvE settle outcome: %+v", out)
+	}
+	invItems, invErr := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if invErr != nil {
+		t.Fatalf("ListInventoryItemsByProfile: %v", invErr)
+	}
+	hasCont3 := false
+	hasPet4300000 := false
+	for _, it := range invItems {
+		if it.Container == 3 && it.TemplateID == 3700002 && it.Count == 2 {
+			hasCont3 = true
+		}
+		if it.Container == 5 && it.TemplateID == modes.PvERewardSecondPetID {
+			hasPet4300000 = true
+		}
+	}
+	if !hasCont3 || !hasPet4300000 || len(out.SyncFrames) != 2 {
+		t.Fatalf("expected PvE reward items delivered (cont3=%v pet=%v syncFrames=%d)", hasCont3, hasPet4300000, len(out.SyncFrames))
 	}
 
 	// Replay idempotency under concurrency.
@@ -451,4 +471,226 @@ func TestStartWorldBossMatchLiveArena(t *testing.T) {
 	}
 	handle.Arena.ForceFinish(0, false)
 	<-handle.Done()
+}
+
+func TestStartPvEMatchSnapshotObjectsSkillsAndIntro(t *testing.T) {
+	t.Parallel()
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	nowMS := int64(1_700_000_000_000)
+	clk := clock.NewFake(time.UnixMilli(nowMS))
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+	})
+	handle, entry, err := mgr.StartPvEMatch(context.Background(), battle.PvEMatchRequest{
+		MatchID:        "pve-201-check",
+		ProfileID:      888,
+		PlayerName:     "PvETester",
+		RequestedMapID: 201,
+		PlayerTankID:   10000001, // Ironman
+		PlayerLevel:    5,
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch: %v", err)
+	}
+	defer func() {
+		handle.Arena.ForceFinish(0, false)
+		<-handle.Done()
+	}()
+
+	if entry.State == nil || !entry.State.IntroUntil.Active {
+		t.Fatalf("expected active PvE IntroUntil")
+	}
+
+	// 1. Snapshot includes S1586 (enterSec = now/1000 + 3), S1556 map objects, and 3 S1558 intro locks.
+	snapFrames, ok := mgr.SoloInitialSnapshotFor(888, handle.SceneID)
+	if !ok || len(snapFrames) == 0 {
+		t.Fatalf("expected non-empty SoloInitialSnapshotFor")
+	}
+	var got1586, count1556, count1558 int
+	var enterSec uint32
+	for _, fr := range snapFrames {
+		mid := binary.LittleEndian.Uint16(fr[2:4])
+		switch mid {
+		case protocol.MsgSBattleEnter:
+			got1586++
+			enterSec = binary.LittleEndian.Uint32(fr[8:12])
+		case protocol.MsgSBattleSpawnObj:
+			count1556++
+		case protocol.MsgSBattleBuffAdd:
+			count1558++
+		}
+	}
+	if got1586 != 1 || enterSec != uint32(nowMS/1000+3) {
+		t.Fatalf("S1586 count=%d enterSec=%d, want 1 and %d", got1586, enterSec, nowMS/1000+3)
+	}
+	if count1556 == 0 {
+		t.Fatalf("expected S1556 static map objects in PvE snapshot, got 0")
+	}
+	if count1558 < 3 {
+		t.Fatalf("expected at least 3 S1558 intro lock buffs in PvE snapshot, got %d", count1558)
+	}
+
+	// 2. Player actor uses real tank behavior (not BaseBehavior) and can cast skills after intro.
+	clk.Advance(3500 * time.Millisecond)
+	var skillPkts []arena.Packet
+	if !handle.Arena.Do(func(a *arena.Arena) {
+		actor, exists := a.Actor(1)
+		if !exists || actor == nil {
+			t.Fatalf("missing player actor")
+		}
+		if _, isBase := actor.Behavior.(*arena.BaseBehavior); isBase {
+			t.Fatalf("expected real tank behavior on PvE player, got *arena.BaseBehavior")
+		}
+		if !actor.Human {
+			t.Fatalf("expected Human=true on PvE player")
+		}
+		skillPkts = a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+			Slot: 1,
+			DX:   int16(actor.Position.X + 100),
+			DY:   int16(actor.Position.Y),
+		}), a.Clock.NowMillis())
+	}) {
+		t.Fatalf("Arena.Do failed")
+	}
+	if len(skillPkts) == 0 {
+		t.Fatalf("expected skill cast packets from PvE player after intro, got 0")
+	}
+}
+
+func TestStartPvEMatchAppliesBoosterStats(t *testing.T) {
+	t.Parallel()
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	baseStats, err := cat.TankStats(10000001, 5, 0)
+	if err != nil {
+		t.Fatalf("TankStats: %v", err)
+	}
+	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+	})
+	booster := &economy.BoosterAttrs{
+		HP:          500,
+		Attack:      120,
+		Armor:       45,
+		Penetration: 30,
+	}
+	handle, _, err := mgr.StartPvEMatch(context.Background(), battle.PvEMatchRequest{
+		MatchID:        "pve-booster-check",
+		ProfileID:      889,
+		PlayerName:     "PvEBoosterTester",
+		RequestedMapID: 201,
+		PlayerTankID:   10000001,
+		PlayerLevel:    5,
+		PlayerBooster:  booster,
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch: %v", err)
+	}
+	defer func() {
+		handle.Arena.ForceFinish(0, false)
+		<-handle.Done()
+	}()
+
+	var gotHP, wantHP string
+	var gotAtk, gotArmor, gotPen string
+	if !handle.Arena.Do(func(a *arena.Arena) {
+		actor, ok := a.Actor(1)
+		if !ok || actor == nil {
+			t.Fatalf("missing player actor")
+		}
+		gotHP = actor.MaxHP.Text('f')
+		gotAtk = actor.Stats["iAttack"]
+		gotArmor = actor.Stats["iArmor"]
+		gotPen = actor.Stats["iCentesis"]
+	}) {
+		t.Fatalf("Arena.Do failed")
+	}
+
+	var baseHPVal, baseAtkVal, baseArmorVal, basePenVal int
+	_, _ = fmt.Sscanf(baseStats["iHp"], "%d", &baseHPVal)
+	_, _ = fmt.Sscanf(baseStats["iAttack"], "%d", &baseAtkVal)
+	_, _ = fmt.Sscanf(baseStats["iArmor"], "%d", &baseArmorVal)
+	_, _ = fmt.Sscanf(baseStats["iCentesis"], "%d", &basePenVal)
+	wantHP = fmt.Sprintf("%d", baseHPVal+500)
+	if gotHP != wantHP {
+		t.Fatalf("player MaxHP = %s, want %s", gotHP, wantHP)
+	}
+	if gotAtk != fmt.Sprintf("%d", baseAtkVal+120) {
+		t.Fatalf("player iAttack = %s, want %d", gotAtk, baseAtkVal+120)
+	}
+	if gotArmor != fmt.Sprintf("%d", baseArmorVal+45) {
+		t.Fatalf("player iArmor = %s, want %d", gotArmor, baseArmorVal+45)
+	}
+	if gotPen != fmt.Sprintf("%d", basePenVal+30) {
+		t.Fatalf("player iCentesis = %s, want %d", gotPen, basePenVal+30)
+	}
+}
+
+func TestStartPvEMatchSettlementGradesWithBoosterAndTargetTime(t *testing.T) {
+	t.Parallel()
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	var mu sync.Mutex
+	var settleGrades [5]uint8
+	var saw1708 bool
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(_ int64, _ uint32, frames [][]byte) {
+			for _, fr := range frames {
+				if len(fr) >= 4 && binary.LittleEndian.Uint16(fr[2:4]) == protocol.MsgSBattleSettlement && len(fr) >= 155 {
+					mu.Lock()
+					saw1708 = true
+					// PvE S1708 payload has 21-byte header + 126-byte row; grades are at row[121:126].
+					copy(settleGrades[:], fr[8+21+121:8+21+126])
+					mu.Unlock()
+				}
+			}
+		},
+	})
+	handle, entry, err := mgr.StartPvEMatch(context.Background(), battle.PvEMatchRequest{
+		MatchID:        "pve-grade-check",
+		ProfileID:      890,
+		PlayerName:     "PvEGradeTester",
+		RequestedMapID: 201,
+		PlayerTankID:   10000001,
+		PlayerLevel:    5,
+		PlayerBooster:  &economy.BoosterAttrs{Score: 9000},
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch: %v", err)
+	}
+	entry.State.Damage = 1000
+	entry.State.DamageTotal = 1000
+	clk.Advance(10 * time.Second)
+	handle.Arena.ForceFinish(1, false)
+	<-handle.Done()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !saw1708 {
+		t.Fatalf("expected S1708 settlement packet")
+	}
+	// total=7 (SSS), harm=5, dead=5, time=5, helper=7
+	want := [5]uint8{7, 5, 5, 5, 7}
+	if settleGrades != want {
+		t.Fatalf("PvE settlement grades = %v, want %v", settleGrades, want)
+	}
 }

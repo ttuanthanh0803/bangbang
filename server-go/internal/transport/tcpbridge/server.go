@@ -280,12 +280,23 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 			}
 			gt, ok := s.cache.GetGameToken(gameToken, s.clk.Now())
 			if !ok || gt.ProfileID != int64(ident32) {
-				_ = cs.Send(protocol.EncodeAuthError(1, "Phiên game không hợp lệ. Hãy đăng nhập lại."))
+				var errFrame []byte
+				if role == protocol.RoleCHAT {
+					errFrame = protocol.EncodeChatErrorInfo(protocol.ChatErrAuthInvalidKey, "")
+				} else {
+					errFrame = protocol.EncodeAuthError(1, "Phiên game không hợp lệ. Hãy đăng nhập lại.")
+				}
+				_ = rawConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				_, _ = rawConn.Write(errFrame)
 				return websocket.StatusPolicyViolation, "Invalid game token", errors.New("invalid game token")
 			}
 			username = gt.Username
 			boundProfile = gt.ProfileID
 			bound = true
+		}
+
+		if role == protocol.RoleCHAT && !bound && f.MsgID != protocol.MsgCBind {
+			return websocket.StatusPolicyViolation, "CHAT must bind a valid account session first", errors.New("unbound CHAT frame")
 		}
 
 		if role == protocol.RoleGATE && !bound &&

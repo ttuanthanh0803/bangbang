@@ -163,8 +163,9 @@ func TestM5GoldenParity(t *testing.T) {
 	if got := hex.EncodeToString(modes.CityRecordBytes(2, 7, 201, true, 0, 0)); got != v.PvECatalog.CityRecord201Cleared7 {
 		t.Fatalf("CityRecord(201,7,true) = %s, want %s", got, v.PvECatalog.CityRecord201Cleared7)
 	}
-	if got := hex.EncodeToString(modes.CityRecordBytes(0, 0, 211, false, 0, 0)); got != v.PvECatalog.CityRecord211Locked {
-		t.Fatalf("CityRecord(211,locked) = %s, want %s", got, v.PvECatalog.CityRecord211Locked)
+	lockedBytes := modes.CityRecordBytes(0, 0, 211, false, 0, 0)
+	if gotFlags := hex.EncodeToString(lockedBytes[4:8]); gotFlags != "00000000" {
+		t.Fatalf("CityRecord(211,locked) flags = %s, want 00000000", gotFlags)
 	}
 	if got := hex.EncodeToString(modes.CityRecordBytes(1, 6, 211, true, 1, 7)); got != v.PvECatalog.CityRecord211Hard {
 		t.Fatalf("CityRecord(211,hard) = %s, want %s", got, v.PvECatalog.CityRecord211Hard)

@@ -341,15 +341,26 @@ func TestBaseRobotAndTowerAndMascotAndSpiderAndTornadoBehaviors(t *testing.T) {
 	a170.AddActor(tAct, now170)
 	runner := addTestTank(a170, 20, 1, geometry.IntPoint{X: 720, Y: 700}, "2000", now170)
 	a170.ShiftAll(1000)
+	_ = a170.FlushPackets()
 	clk170.Advance(3500 * time.Millisecond)
 	tBeh.Advance(a170, tAct, clk170.NowMillis())
 	if !tState.Warned || tState.Alive {
 		t.Fatalf("expected Tornado warned=true alive=false before shifted SpawnDueAt, got warned=%v alive=%v", tState.Warned, tState.Alive)
 	}
+	for _, pkt := range a170.FlushPackets() {
+		if pkt.MsgID == protocol.MsgSTip {
+			t.Fatalf("expected no MsgSTip notice on Tornado pre-spawn warning, got %+v", pkt)
+		}
+	}
 	clk170.Advance(3000 * time.Millisecond)
 	tBeh.Advance(a170, tAct, clk170.NowMillis())
 	if !tState.Alive || !tAct.HasBuff(10400192, clk170.NowMillis()) {
 		t.Fatal("expected Tornado alive with buff 10400192")
+	}
+	for _, pkt := range a170.FlushPackets() {
+		if pkt.MsgID == protocol.MsgSTip {
+			t.Fatalf("expected no MsgSTip notice on Tornado spawn, got %+v", pkt)
+		}
 	}
 	if !runner.HasBuff(10400191, clk170.NowMillis()) || !runner.HasBuff(10400196, clk170.NowMillis()) {
 		t.Fatal("expected Tornado to apply 10400191 and 10400196 to nearby tank")
@@ -419,5 +430,262 @@ func TestBaseRobotAndTowerAndMascotAndSpiderAndTornadoBehaviors(t *testing.T) {
 	pt, ok := modes.PortalLanding(a21, ally21, geometry.IntPoint{X: 800, Y: 800}, clk21.NowMillis())
 	if !ok || pt.X == 0 {
 		t.Fatalf("expected PortalLanding to find clear cell near (800,800), got %v ok=%v", pt, ok)
+	}
+}
+
+func TestEscortBaseProgressSync(t *testing.T) {
+	a, clk := newModeTestArena(t, 70)
+	now := clk.NowMillis()
+	a.Map.Data.BombCarts = []geometry.MapBombCart{
+		{
+			Template: 1601,
+			Camp:     1,
+			Position: geometry.IntPoint{X: 100, Y: 200},
+			Route:    []geometry.IntPoint{{X: 100, Y: 200}, {X: 300, Y: 200}},
+		},
+		{
+			Template: 1601,
+			Camp:     2,
+			Position: geometry.IntPoint{X: 1100, Y: 500},
+			Route:    []geometry.IntPoint{{X: 1100, Y: 500}, {X: 100, Y: 500}},
+		},
+	}
+	a.Map.Data.NPCs = []geometry.MapNPC{
+		{Instance: 106, Template: 4103, X: 800, Y: 400, Camp: 1, HP: -1},
+		{Instance: 105, Template: 4104, X: 400, Y: 400, Camp: 2, HP: -1},
+	}
+
+	pk := modes.NewPKState(a, now)
+	rt := &modes.PKRuntime{}
+	mc := modes.InstallModeActors(a, pk, rt, now)
+
+	// 1. Initial S1556 for 4103 (camp 1) and 4104 (camp 2) has hp=115, maxHp=115 (100%).
+	initPkts := modes.StaticModePackets(a, rt, now)
+	baseCount := 0
+	for _, p := range initPkts {
+		if p.MsgID != protocol.MsgSBattleSpawnObj {
+			continue
+		}
+		obj, err := arena.DecodeSpawnObject(p.Payload)
+		if err != nil {
+			t.Fatalf("DecodeSpawnObject: %v", err)
+		}
+		if obj.TemplateID == 4103 || obj.TemplateID == 4104 {
+			baseCount++
+			if obj.HP != 115 || obj.MaxHP != 115 {
+				t.Fatalf("initial base %d: got hp=%d maxHp=%d, want 115 / 115", obj.TemplateID, obj.HP, obj.MaxHP)
+			}
+		}
+	}
+	if baseCount != 2 {
+		t.Fatalf("expected 2 Map 70 base objects (4103/4104), got %d", baseCount)
+	}
+
+	// 2. Escort Camp 1's cart 200px to the destination (at speed 50 -> 4s).
+	var cart1Act *arena.TankActor
+	for _, act := range mc.BombCartActors {
+		if act.Camp == 1 {
+			cart1Act = act
+			break
+		}
+	}
+	if cart1Act == nil {
+		t.Fatal("missing camp 1 BombCartActor")
+	}
+	herder := addTestTank(a, 1, 1, cart1Act.Position, "2000", now)
+
+	a.FlushPackets()
+	for i := 0; i < 45; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if a.Finished() {
+		t.Fatal("match must not finish after first bomb cart explosion (enemy base still at 50%)")
+	}
+	emitted := a.FlushPackets()
+	got50Pct := false
+	gotCartZeroHP := false
+	gotExplosionSkill := false
+	gotCartRemoved := false
+	for _, p := range emitted {
+		if p.MsgID != protocol.MsgSBattleScene {
+			continue
+		}
+		sc, err := arena.DecodeSceneUpdate(p.Payload)
+		if err != nil {
+			t.Fatalf("DecodeSceneUpdate: %v", err)
+		}
+		for _, hv := range sc.HP {
+			if hv.Owner == mc.EscortBaseIDs[2] && hv.Value == 58 {
+				got50Pct = true
+			}
+			if hv.Owner == uint32(cart1Act.ID) && hv.Value == 0 {
+				gotCartZeroHP = true
+			}
+		}
+		for _, sk := range sc.Skills {
+			if sk.SkillID == 1000062 && sk.Owner == uint32(cart1Act.ID) {
+				gotExplosionSkill = true
+			}
+		}
+		for _, rid := range sc.Removed {
+			if rid == uint32(cart1Act.ID) {
+				gotCartRemoved = true
+			}
+		}
+	}
+	if !got50Pct || !gotCartZeroHP || !gotExplosionSkill || !gotCartRemoved {
+		t.Fatalf("1st cart explosion: got50Pct=%v gotCartZeroHP=%v gotExplosionSkill=%v gotCartRemoved=%v",
+			got50Pct, gotCartZeroHP, gotExplosionSkill, gotCartRemoved)
+	}
+	if rt.Escort.BasePct[2] != 50 || rt.Escort.BasePct[1] != 100 {
+		t.Fatalf("unexpected BasePct after 1st explosion: %+v", rt.Escort.BasePct)
+	}
+
+	// Verify reconnect S1556 reflects 50% (58) for 4104 and 100% (115) for 4103.
+	tNow := clk.NowMillis()
+	rePkts := modes.StaticModePackets(a, rt, tNow)
+	for _, p := range rePkts {
+		if p.MsgID != protocol.MsgSBattleSpawnObj {
+			continue
+		}
+		obj, _ := arena.DecodeSpawnObject(p.Payload)
+		if obj.TemplateID == 4104 && obj.HP != 58 {
+			t.Fatalf("reconnect S1556 for 4104: got hp=%d, want 58", obj.HP)
+		}
+		if obj.TemplateID == 4103 && obj.HP != 115 {
+			t.Fatalf("reconnect S1556 for 4103: got hp=%d, want 115", obj.HP)
+		}
+	}
+	if w := pk.ResolveWinner(a, rt.Escort, tNow); w != 1 {
+		t.Fatalf("ResolveWinner with camp 2 base at 50%% = %d, want 1", w)
+	}
+
+	// 3. Wait 10s for cart 1 respawn, move herder back to spawn, and escort 2nd cart to destination.
+	for i := 0; i < 105; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if !cart1Act.Alive {
+		t.Fatal("expected camp 1 cart to respawn after 10s")
+	}
+	herder.Position = cart1Act.Position
+	herder.Motion = nil
+
+	a.FlushPackets()
+	for i := 0; i < 45; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+		if a.Finished() {
+			break
+		}
+	}
+	if !a.Finished() || pk.Winner != 1 {
+		t.Fatalf("expected match finished with camp 1 winning after 2nd bomb cart, finished=%v winner=%d", a.Finished(), pk.Winner)
+	}
+	afterSecond := a.FlushPackets()
+	gotZero := false
+	for _, p := range afterSecond {
+		if p.MsgID != protocol.MsgSBattleScene {
+			continue
+		}
+		sc, _ := arena.DecodeSceneUpdate(p.Payload)
+		for _, hv := range sc.HP {
+			if hv.Owner == mc.EscortBaseIDs[2] && hv.Value == 0 {
+				gotZero = true
+			}
+		}
+	}
+	if !gotZero {
+		t.Fatal("expected S1564 HP=0 for 4104 on 2nd cart explosion")
+	}
+}
+
+func TestEscortCheckpointRespawn(t *testing.T) {
+	a, clk := newModeTestArena(t, 70)
+	now := clk.NowMillis()
+	spawnPt := geometry.IntPoint{X: 100, Y: 200}
+	towerPt := geometry.IntPoint{X: 200, Y: 200}
+	destPt := geometry.IntPoint{X: 200, Y: 100}
+	a.Map.Data.BombCarts = []geometry.MapBombCart{
+		{
+			Template: 1601,
+			Camp:     1,
+			Position: spawnPt,
+			Route:    []geometry.IntPoint{spawnPt, towerPt, destPt},
+		},
+		{
+			Template: 1601,
+			Camp:     2,
+			Position: geometry.IntPoint{X: 900, Y: 500},
+			Route:    []geometry.IntPoint{{X: 900, Y: 500}, {X: 500, Y: 500}, {X: 500, Y: 600}},
+		},
+	}
+	a.Map.Data.NPCs = []geometry.MapNPC{
+		{Instance: 106, Template: 4103, X: 800, Y: 400, Camp: 1, HP: -1},
+		{Instance: 105, Template: 4104, X: 200, Y: 100, Camp: 2, HP: -1},
+	}
+
+	pk := modes.NewPKState(a, now)
+	rt := &modes.PKRuntime{}
+	mc := modes.InstallModeActors(a, pk, rt, now)
+
+	var cart1Act *arena.TankActor
+	for _, act := range mc.BombCartActors {
+		if act.Camp == 1 {
+			cart1Act = act
+			break
+		}
+	}
+	if cart1Act == nil {
+		t.Fatal("missing camp 1 BombCartActor")
+	}
+	herder := addTestTank(a, 1, 1, spawnPt, "2000", now)
+	enemy := addTestTank(a, 2, 2, geometry.IntPoint{X: 900, Y: 900}, "2000", now)
+
+	// Stage 1: move 50px (still before towerPt), then destroy cart -> must respawn at spawnPt.
+	for i := 0; i < 10; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	cart1Act.CommitHP(a, pycompat.DecimalFromInt(0), enemy, false, clk.NowMillis())
+	for i := 0; i < 105; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if !cart1Act.Alive || cart1Act.Position != spawnPt {
+		t.Fatalf("Stage 1 respawn: alive=%v pos=%v, want spawnPt=%v", cart1Act.Alive, cart1Act.Position, spawnPt)
+	}
+
+	// Push past towerPt (100px at speed 50 -> 2s), then destroy cart in Stage 2 -> must respawn at towerPt!
+	herder.Position = spawnPt
+	for i := 0; i < 25; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	cart1Act.CommitHP(a, pycompat.DecimalFromInt(0), enemy, false, clk.NowMillis())
+	for i := 0; i < 105; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if !cart1Act.Alive || cart1Act.Position != towerPt {
+		t.Fatalf("Stage 2 respawn after destruction: alive=%v pos=%v, want towerPt=%v", cart1Act.Alive, cart1Act.Position, towerPt)
+	}
+
+	// Push from towerPt to destPt (100px -> 2s) -> 1st explosion drops enemy base to 50%, cart respawns at towerPt!
+	herder.Position = towerPt
+	for i := 0; i < 25; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if rt.Escort.BasePct[2] != 50 || a.Finished() {
+		t.Fatalf("after 1st explosion: BasePct[2]=%d finished=%v, want 50 / false", rt.Escort.BasePct[2], a.Finished())
+	}
+	for i := 0; i < 105; i++ {
+		clk.Advance(100 * time.Millisecond)
+		mc.Tick(a, clk.NowMillis())
+	}
+	if !cart1Act.Alive || cart1Act.Position != towerPt {
+		t.Fatalf("respawn after 1st base explosion: alive=%v pos=%v, want towerPt=%v", cart1Act.Alive, cart1Act.Position, towerPt)
 	}
 }

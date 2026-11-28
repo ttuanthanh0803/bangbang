@@ -121,3 +121,11 @@ ORDER BY damage DESC, attained_ms ASC, profile_id ASC;
 UPDATE world_boss_contributions
 SET reward_delivered = TRUE
 WHERE round_id = $1 AND profile_id = $2 AND reward_delivered = FALSE;
+
+-- name: UpdateProfileLevelAndExp :one
+UPDATE profiles
+SET level = $2,
+    exp = $3,
+    updated_at = NOW()
+WHERE profile_id = $1
+RETURNING *;

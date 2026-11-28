@@ -74,6 +74,8 @@ type MapBaseWave struct {
 	Camp            int
 	BeginSeconds    int64
 	IntervalSeconds int64
+	Paths           []MapRoboPath
+	Logic           []MapRoboLogic
 }
 
 // MapTornado captures an authored Quicksand tornado hazard (Map 170).
@@ -195,19 +197,51 @@ type BattleMap struct {
 	walkCache        map[Point]bool
 }
 
+type rawRoboPathJSON struct {
+	Ends   [2]int   `json:"ends"`
+	Points [][2]int `json:"points"`
+}
+
+type rawRoboLogicJSON struct {
+	ID   int   `json:"id"`
+	Next []int `json:"next"`
+}
+
 type rawRoboJSON struct {
-	Point    int    `json:"point"`
-	Template int    `json:"template"`
-	Position [2]int `json:"position"`
-	Camp     int    `json:"camp"`
-	Paths    []struct {
-		Ends   [2]int   `json:"ends"`
-		Points [][2]int `json:"points"`
-	} `json:"paths"`
-	Logic []struct {
-		ID   int   `json:"id"`
-		Next []int `json:"next"`
-	} `json:"logic"`
+	Point    int                `json:"point"`
+	Template int                `json:"template"`
+	Position [2]int             `json:"position"`
+	Camp     int                `json:"camp"`
+	Paths    []rawRoboPathJSON  `json:"paths"`
+	Logic    []rawRoboLogicJSON `json:"logic"`
+}
+
+func convertRawRoboPaths(raw []rawRoboPathJSON) []MapRoboPath {
+	if len(raw) == 0 {
+		return nil
+	}
+	paths := make([]MapRoboPath, 0, len(raw))
+	for _, p := range raw {
+		pts := make([]IntPoint, len(p.Points))
+		for i, pt := range p.Points {
+			pts[i] = IntPoint{X: pt[0], Y: pt[1]}
+		}
+		paths = append(paths, MapRoboPath{Ends: p.Ends, Points: pts})
+	}
+	return paths
+}
+
+func convertRawRoboLogic(raw []rawRoboLogicJSON) []MapRoboLogic {
+	if len(raw) == 0 {
+		return nil
+	}
+	logic := make([]MapRoboLogic, 0, len(raw))
+	for _, l := range raw {
+		next := make([]int, len(l.Next))
+		copy(next, l.Next)
+		logic = append(logic, MapRoboLogic{ID: l.ID, Next: next})
+	}
+	return logic
 }
 
 func convertRawRobos(raw []rawRoboJSON) []MapRobo {
@@ -216,27 +250,13 @@ func convertRawRobos(raw []rawRoboJSON) []MapRobo {
 	}
 	out := make([]MapRobo, 0, len(raw))
 	for _, r := range raw {
-		paths := make([]MapRoboPath, 0, len(r.Paths))
-		for _, p := range r.Paths {
-			pts := make([]IntPoint, len(p.Points))
-			for i, pt := range p.Points {
-				pts[i] = IntPoint{X: pt[0], Y: pt[1]}
-			}
-			paths = append(paths, MapRoboPath{Ends: p.Ends, Points: pts})
-		}
-		logic := make([]MapRoboLogic, 0, len(r.Logic))
-		for _, l := range r.Logic {
-			next := make([]int, len(l.Next))
-			copy(next, l.Next)
-			logic = append(logic, MapRoboLogic{ID: l.ID, Next: next})
-		}
 		out = append(out, MapRobo{
 			Point:    r.Point,
 			Template: r.Template,
 			Position: IntPoint{X: r.Position[0], Y: r.Position[1]},
 			Camp:     r.Camp,
-			Paths:    paths,
-			Logic:    logic,
+			Paths:    convertRawRoboPaths(r.Paths),
+			Logic:    convertRawRoboLogic(r.Logic),
 		})
 	}
 	return out
@@ -277,12 +297,14 @@ type rawBattleMapJSON struct {
 		Score     int    `json:"score"`
 	} `json:"flags"`
 	BaseWaves []struct {
-		Point           int    `json:"point"`
-		Template        int    `json:"template"`
-		Position        [2]int `json:"position"`
-		Camp            int    `json:"camp"`
-		BeginSeconds    int64  `json:"begin_seconds"`
-		IntervalSeconds int64  `json:"interval_seconds"`
+		Point           int                `json:"point"`
+		Template        int                `json:"template"`
+		Position        [2]int             `json:"position"`
+		Camp            int                `json:"camp"`
+		BeginSeconds    int64              `json:"begin_seconds"`
+		IntervalSeconds int64              `json:"interval_seconds"`
+		Paths           []rawRoboPathJSON  `json:"paths"`
+		Logic           []rawRoboLogicJSON `json:"logic"`
 	} `json:"base_waves"`
 	Tornadoes []struct {
 		Point    int      `json:"point"`
@@ -520,6 +542,8 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 			Camp:            bw.Camp,
 			BeginSeconds:    bw.BeginSeconds,
 			IntervalSeconds: bw.IntervalSeconds,
+			Paths:           convertRawRoboPaths(bw.Paths),
+			Logic:           convertRawRoboLogic(bw.Logic),
 		})
 	}
 	for _, tor := range raw.Tornadoes {

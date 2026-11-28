@@ -44,6 +44,9 @@ func (h *Hub) BeginSelection(profileID int64, generation string) (RoomData, erro
 	if room.phase != PhaseWaiting {
 		return RoomData{}, newRoomError("room_started", "Phòng đang chọn xe hoặc đang trong trận.")
 	}
+	if room.config.PartyRoom {
+		return RoomData{}, newRoomError("pvp_match_required", "Hãy bấm Bắt đầu để ghép trận ngẫu nhiên.")
+	}
 	if err := h.startSelectionLocked(room, profileID); err != nil {
 		return RoomData{}, err
 	}
@@ -65,13 +68,18 @@ func (h *Hub) startSelectionLocked(room *roomRecord, actorID int64) error {
 			break
 		}
 	}
-	if !hasCamp1 || !hasCamp2 {
+	if !hasCamp1 || (!hasCamp2 && room.config.RoomType != 3) {
 		return newRoomError("empty_team", "Mỗi phe cần ít nhất một người hoặc bot để bắt đầu.")
 	}
 	for _, s := range humans {
-		if !s.connected || !s.ready {
+		if !s.connected || (s.accountID != room.ownerID && !s.ready) {
 			return newRoomError("players_not_ready", "Hãy chờ tất cả người chơi sẵn sàng.")
 		}
+	}
+	if room.config.RoomType != 3 && (room.config.RandomMap || room.config.MapID == 0) {
+		rolled := PickRandomPvPMap(0)
+		room.config.MapID = rolled.MapID
+		room.config.ModeKey = rolled.ModeKey
 	}
 	now := h.clk.Now()
 	room.phase = PhaseSelecting

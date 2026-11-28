@@ -16,18 +16,24 @@ const (
 	MailV1MaxReplyBytes = 60000
 )
 
-// GuildBuddyWire describes a guild member or applicant in S1508 / S1816.
+// GuildBuddyWire describes a guild member, applicant, or friend in S1508 / S1816 / S10001 / S10005 / S10006 / S1903.
 type GuildBuddyWire struct {
-	ProfileID  uint32
-	CharUUID   string
-	Name       string
-	Level      uint8
-	Sex        uint8
-	Connected  bool
-	VIPLevel   uint8
-	LastSeen   uint32
-	Avatar     uint32
-	DecorateID uint32
+	ProfileID     uint32
+	CharUUID      string
+	Name          string
+	Level         uint8
+	Sex           uint8
+	Connected     bool
+	State         uint8
+	RoomType      uint8
+	VIPLevel      uint8
+	ELOSectionID  uint8
+	ELO           int16
+	LastSeen      uint32
+	Avatar        uint32
+	DecorateID    uint32
+	HonorID       uint32
+	BoosterAttack uint32
 }
 
 // GuildInfoWire describes a guild header in S1800.
@@ -83,7 +89,8 @@ type GuildSkillSlotWire struct {
 	Level uint32
 }
 
-func writeGuildBuddy(w *Writer, b GuildBuddyWire) {
+// WriteBuddyBrief writes a BUDDY_BRIEF record to w.
+func WriteBuddyBrief(w *Writer, b GuildBuddyWire) {
 	w.WriteU32(b.ProfileID)
 	w.WritePString(b.CharUUID)
 	w.WritePString(b.Name)
@@ -95,18 +102,22 @@ func writeGuildBuddy(w *Writer, b GuildBuddyWire) {
 	} else {
 		w.WriteU8(0)
 	}
-	w.WriteU8(0)
-	w.WriteU8(0)
+	w.WriteU8(b.State)
+	w.WriteU8(b.RoomType)
 	w.WriteU8(b.VIPLevel)
 	w.WriteU8(0)
-	w.WriteU8(0)
-	w.WriteI16(0)
+	w.WriteU8(b.ELOSectionID)
+	w.WriteI16(b.ELO)
 	w.WriteU32(0)
 	w.WriteU32(b.LastSeen)
 	w.WriteU32(b.Avatar)
 	w.WriteU32(b.DecorateID)
-	w.WriteU32(0)
-	w.WriteU32(0)
+	w.WriteU32(b.HonorID)
+	w.WriteU32(b.BoosterAttack)
+}
+
+func writeGuildBuddy(w *Writer, b GuildBuddyWire) {
+	WriteBuddyBrief(w, b)
 }
 
 // EncodeGuildBuddyList builds S1508 (guild member buddy list).

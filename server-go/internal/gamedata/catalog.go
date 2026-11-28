@@ -456,6 +456,29 @@ func (c *Catalog) FindTankCardItem(tankID int) (int, string, bool) {
 	return 0, "", false
 }
 
+// FindTankShardItem finds the nType=26, nContType=3 Mảnh Tank item corresponding to tankID.
+func (c *Catalog) FindTankShardItem(tankID int) (int, string, bool) {
+	if c == nil || tankID <= 0 {
+		return 0, "", false
+	}
+	t, ok := c.Table("ItemTemplate_table.xml")
+	if !ok {
+		return 0, "", false
+	}
+	candidates := t.candidates("iReuseB", strconv.Itoa(tankID))
+	for _, r := range candidates {
+		if r["nType"] != "26" || r["nContType"] != "3" {
+			continue
+		}
+		iid, err := strconv.Atoi(r["nItemId"])
+		if err != nil || iid <= 0 {
+			continue
+		}
+		return iid, r["szName"], true
+	}
+	return 0, "", false
+}
+
 // TankStats computes base tank stats with optional strengthen bonus, matching combat_data.py::tank_stats.
 func (c *Catalog) TankStats(tankID, level, strength int) (Row, error) {
 	tid := strconv.Itoa(tankID)

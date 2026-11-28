@@ -161,6 +161,10 @@ func (h *Hub) EndBattle(roomID uint32) (*RoomView, error) {
 	room.readyHumans = nil
 
 	for _, s := range humanSeats(room) {
+		if s.ephemeralGuest {
+			h.detachEphemeralSeatLocked(s, room)
+			continue
+		}
 		if !s.connected {
 			h.leaveLocked(s.accountID, room, "disconnected", s.accountID)
 			if h.rooms[roomID] == nil {
@@ -170,6 +174,7 @@ func (h *Hub) EndBattle(roomID uint32) (*RoomView, error) {
 			h.restorePeerPrimaryLocked(s.accountID)
 		}
 	}
+	h.restoreRoomAfterMatchLocked(room)
 	h.changedLocked(room, "battle_ended", 0, true)
 	h.broadcastRoomLocked(room, PeerEvent{Kind: "battle_ended", RoomID: roomID})
 	view := h.publicRoomLocked(room)

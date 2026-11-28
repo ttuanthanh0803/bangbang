@@ -1,6 +1,7 @@
 package bots_test
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/tanks"
+	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
@@ -126,4 +128,189 @@ func TestController4v4LegacyVsEliteM2(t *testing.T) {
 	}
 	fc.Advance(5000 * time.Millisecond)
 	_ = ar.Step(fc.NowMillis())
+}
+
+func TestFastfoodMascotPatrolHealAndSnapshot(t *testing.T) {
+	cat := loadCatalogForBots(t)
+	bm, err := geometry.LoadBattleMap(cat, 17)
+	if err != nil {
+		t.Fatalf("LoadBattleMap(17): %v", err)
+	}
+	fc := clock.NewFake(time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID:       "fastfood-mascot-test",
+		SceneID:       1,
+		Mode:          "pk_fastfood",
+		MapID:         17,
+		IsPK:          true,
+		Map:           bm,
+		Catalog:       cat,
+		Clock:         fc,
+		KillTarget:    15,
+		MaxDurationMS: 600_000,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+
+	nowMS := fc.NowMillis()
+	arena.InstallMapObjects(ar, nowMS)
+	pk := modes.NewPKState(ar, nowMS)
+	rt := modes.InstallPKRuntime(ar, pk, nowMS)
+	mc := modes.InstallModeActors(ar, pk, rt, nowMS)
+	if len(mc.MascotActors) != 2 {
+		t.Fatalf("expected 2 mascot actors on map 17, got %d", len(mc.MascotActors))
+	}
+
+	// Entry snapshot must include S1556 spawn packets for both mascots.
+	staticPkts := modes.StaticModePackets(ar, rt, nowMS)
+	spawnedIDs := make(map[int]bool)
+	for _, p := range staticPkts {
+		if p.MsgID == protocol.MsgSBattleSpawnObj && len(p.Payload) >= 8 {
+			id := int(binary.LittleEndian.Uint32(p.Payload[4:8]))
+			spawnedIDs[id] = true
+		}
+	}
+	for _, m := range mc.MascotActors {
+		if !spawnedIDs[m.ID] {
+			t.Fatalf("expected StaticModePackets to include mascot %d", m.ID)
+		}
+	}
+
+	// Place an injured Camp 1 human tank near Camp 1 mascot's patrol lane (612, 612)
+	// and an enemy Camp 2 human tank nearby to verify mascot never attacks enemies.
+	allyStats, _ := cat.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": "10000001"})
+	ally := arena.NewTankActor(arena.TankActorConfig{
+		ID:        1,
+		AcctID:    1001,
+		Name:      "Ally",
+		TankID:    10000001,
+		TankLevel: 1,
+		Camp:      1,
+		Human:     true,
+		Position:  geometry.IntPoint{X: 612, Y: 612},
+		Stats:     allyStats,
+	})
+	enemy := arena.NewTankActor(arena.TankActorConfig{
+		ID:        2,
+		AcctID:    1002,
+		Name:      "Enemy",
+		TankID:    10000001,
+		TankLevel: 1,
+		Camp:      2,
+		Human:     true,
+		Position:  geometry.IntPoint{X: 660, Y: 612},
+		Stats:     allyStats,
+	})
+	ar.AddActor(ally, nowMS)
+	ar.AddActor(enemy, nowMS)
+	ally.HP = pycompat.DecimalFromInt(500)
+	enemyBeforeHP := enemy.HP.String()
+
+	ctrl := bots.NewController(ar, bots.PolicyLegacy, nil)
+	ar.SetTickHook(func(a *arena.Arena, ts int64) {
+		mc.Tick(a, ts)
+		ctrl.Tick(a, ts)
+	})
+
+	// Advance 12s (past 5s intro and past 10s first heal tick).
+	for i := 0; i < 240; i++ {
+		fc.Advance(50 * time.Millisecond)
+		_ = ar.Step(fc.NowMillis())
+	}
+
+	curMS := fc.NowMillis()
+	for _, m := range mc.MascotActors {
+		pos := m.PositionAt(curMS)
+		spawn := geometry.Point{X: float64(m.Spawn.X), Y: float64(m.Spawn.Y)}
+		if geometry.Dist(pos, spawn) < 20 {
+			t.Fatalf("expected mascot %d (camp %d) to patrol away from spawn %v, still at %v", m.ID, m.Camp, spawn, pos)
+		}
+	}
+	if ally.HP.Cmp(pycompat.DecimalFromInt(500)) <= 0 {
+		t.Fatalf("expected injured ally to be healed by Camp 1 mascot, HP stayed %s", ally.HP.String())
+	}
+	if enemy.HP.String() != enemyBeforeHP {
+		t.Fatalf("expected mascot never to attack enemy, enemy HP changed %s -> %s", enemyBeforeHP, enemy.HP.String())
+	}
+}
+
+func TestBaseRobotWavePatrolAndSnapshotM50(t *testing.T) {
+	cat := loadCatalogForBots(t)
+	bm, err := geometry.LoadBattleMap(cat, 50)
+	if err != nil {
+		t.Fatalf("LoadBattleMap(50): %v", err)
+	}
+	if len(bm.Data.BaseWaves) == 0 || len(bm.Data.BaseWaves[0].Paths) == 0 || len(bm.Data.BaseWaves[0].Logic) == 0 {
+		t.Fatalf("expected Map 50 BaseWaves to parse Paths and Logic")
+	}
+	fc := clock.NewFake(time.Date(2026, 11, 27, 19, 30, 0, 0, time.UTC))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID:       "base-robot-patrol-test",
+		SceneID:       1,
+		Mode:          "pk_base",
+		MapID:         50,
+		IsPK:          true,
+		Map:           bm,
+		Catalog:       cat,
+		Clock:         fc,
+		KillTarget:    15,
+		MaxDurationMS: 600_000,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	nowMS := fc.NowMillis()
+	arena.InstallMapObjects(ar, nowMS)
+	pk := modes.NewPKState(ar, nowMS)
+	rt := modes.InstallPKRuntime(ar, pk, nowMS)
+	ctrl := bots.NewController(ar, bots.PolicyLegacy, nil)
+	ar.SetTickHook(func(a *arena.Arena, ts int64) {
+		rt.Tick(a, pk, ts)
+		ctrl.Tick(a, ts)
+	})
+
+	// Advance past intro (5s) + first base wave begin_seconds so robots spawn and start patrolling.
+	maxBegin := int64(0)
+	for _, w := range bm.Data.BaseWaves {
+		if w.BeginSeconds > maxBegin {
+			maxBegin = w.BeginSeconds
+		}
+	}
+	steps := int((5000 + maxBegin*1000 + 3000) / 50)
+	for i := 0; i < steps; i++ {
+		fc.Advance(50 * time.Millisecond)
+		_ = ar.Step(fc.NowMillis())
+	}
+
+	curMS := fc.NowMillis()
+	var spawned []*arena.TankActor
+	for _, act := range ar.ActorsInOrder() {
+		if act.Stats != nil && act.Stats["base_robot"] == "1" {
+			spawned = append(spawned, act)
+		}
+	}
+	if len(spawned) == 0 {
+		t.Fatal("expected BaseRobot actors to spawn from BaseWaves")
+	}
+	// Verify StaticModePackets includes BaseRobotBehavior actors.
+	staticPkts := modes.StaticModePackets(ar, rt, curMS)
+	seen := make(map[int]bool)
+	for _, p := range staticPkts {
+		if p.MsgID == protocol.MsgSBattleSpawnObj && len(p.Payload) >= 8 {
+			seen[int(binary.LittleEndian.Uint32(p.Payload[4:8]))] = true
+		}
+	}
+	moved := 0
+	for _, r := range spawned {
+		if !seen[r.ID] {
+			t.Fatalf("expected StaticModePackets to include BaseRobot %d", r.ID)
+		}
+		if geometry.Dist(r.PositionAt(curMS), geometry.Point{X: float64(r.Spawn.X), Y: float64(r.Spawn.Y)}) >= 20 {
+			moved++
+		}
+	}
+	if moved == 0 {
+		t.Fatalf("expected spawned BaseRobots to patrol along BaseWaves routes, 0/%d moved", len(spawned))
+	}
 }

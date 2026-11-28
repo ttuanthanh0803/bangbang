@@ -314,8 +314,8 @@ func validateM4(mid uint16, body []byte) error {
 func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 	lengths := map[uint16]int{
 		215: 13, 509: 4, 512: 4, 552: 4,
-		601: 18, 603: 4, 605: 16, 607: 5,
-		610: 1, 611: 0, 614: 4,
+		601: 18, 603: 4, 604: 5, 605: 16, 607: 5,
+		608: 0, 609: 4, 610: 1, 611: 0, 612: 4, 614: 4, 615: 9,
 	}
 	r := protocol.NewReader(body)
 	if mid == 600 {
@@ -327,6 +327,15 @@ func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 		}
 		if r.Remaining() < 4 || !protocol.AllZeroBytes(r.RemainingBytes()[4:]) {
 			return errors.New("C600 length")
+		}
+		return nil
+	}
+	if mid == 717 {
+		if _, err := r.ReadPString(); err != nil {
+			return err
+		}
+		if !protocol.AllZeroBytes(r.RemainingBytes()) {
+			return errors.New("C717 trailing bytes")
 		}
 		return nil
 	}
@@ -361,19 +370,22 @@ func (g *NativeGuard) validateM3(mid uint16, body []byte) error {
 			target, _ = r.ReadU32()
 		}
 		switch op {
-		case 1, 2, 3, 4, 20, 24:
+		case 1, 2, 3, 4, 6, 9, 10, 20, 21, 22, 23, 24, 26:
 		default:
 			return errors.New("C602 operation")
 		}
-		if op != 20 && target != 0 && target != 0xFFFFFFFF && int64(target) != g.boundProfile {
-			return errors.New("C602 target")
+		switch op {
+		case 1, 2, 3, 4, 6, 9, 10, 24:
+			if target != 0 && target != 0xFFFFFFFF && int64(target) != g.boundProfile {
+				return errors.New("C602 target")
+			}
 		}
 	case 605:
 		scene, _ := r.ReadU32()
 		account, _ := r.ReadU32()
 		_, _ = r.ReadU32()
 		loaded, _ := r.ReadU32()
-		if scene == 0 || int64(account) != g.boundProfile || loaded > 100 {
+		if (scene == 0 && loaded != 0) || int64(account) != g.boundProfile || loaded > 100 {
 			return errors.New("C605 identity/progress")
 		}
 	case 509, 512, 552, 614:
@@ -411,6 +423,11 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 	case 350, 556, 557:
 		if !protocol.AllZeroBytes(body) {
 			return errors.New("world boss request must have an empty body")
+		}
+		return nil
+	case 559:
+		if len(body) < 4 || !protocol.AllZeroBytes(body[4:]) {
+			return errors.New("C559 battle mode length")
 		}
 		return nil
 	case 70, 71, 671, 673, 674, 675, 676:
@@ -608,7 +625,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if kind == 8 && goods == 408000002 && coin == 2 && price == 100 {
 			limit = 5_000_000
 		}
-		if (kind != 1 && kind != 8) || goods == 0 || (coin != 1 && coin != 2) || price < 0 || count < 1 || count > limit || entries < 1 || entries > 6 {
+		if (kind != 1 && kind != 6 && kind != 8) || goods == 0 || (coin != 1 && coin != 2) || price < 0 || count < 1 || count > limit || entries < 1 || entries > 6 {
 			return errors.New("M8 supported purchase shape")
 		}
 		seen := make(map[uint32]struct{}, entries)
@@ -633,6 +650,24 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
+	case 74:
+		if _, err := r.ReadU32(); err != nil {
+			return err
+		}
+		if r.Remaining() > 0 {
+			isShow, err := r.ReadU8()
+			if err != nil || isShow > 1 {
+				return errors.New("M8 stage reap reward")
+			}
+		}
+	case 164:
+		if _, err := r.ReadU8(); err != nil {
+			return err
+		}
+		if _, err := r.ReadU32(); err != nil {
+			return err
+		}
+	case 89, 90, 167, 362:
 	case 88:
 		raw, err := r.ReadString(16384, false)
 		if err != nil {

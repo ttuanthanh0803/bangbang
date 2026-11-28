@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ type HubConfig struct {
 	Clock          clock.Clock
 	CodeFactory    func() int
 	RankWait       time.Duration
+	PvPWait        time.Duration
 	SelectTimeout  time.Duration
 	LoadingTimeout time.Duration
 	ReconnectGrace time.Duration
@@ -59,6 +61,8 @@ type seatRecord struct {
 	bot            BotSpec
 	ready          bool
 	connected      bool
+	ephemeralGuest bool
+	ephemeralBot   bool
 	joined         time.Time
 	disconnectedAt *time.Time
 	graceReported  bool
@@ -73,6 +77,8 @@ type roomRecord struct {
 	ranked            bool
 	config            RoomConfig
 	seats             [10]*seatRecord
+	observers         []*seatRecord
+	maxObservers      int
 	locked            map[int64]bool
 	selectionDeadline time.Time
 	selectionID       string
@@ -112,6 +118,26 @@ type rankReservationRecord struct {
 	createdAt     time.Time
 }
 
+type pvpQueueEntry struct {
+	key        string
+	roomID     uint32
+	memberIDs  []int64
+	memberGens map[int64]string
+	modeMask   uint32
+	queuedAt   time.Time
+}
+
+type pvpReservationRecord struct {
+	reservationID string
+	entries       []pvpQueueEntry
+	team1IDs      []int64
+	team2IDs      []int64
+	hostRoomID    uint32
+	coordinatorID int64
+	modeMask      uint32
+	createdAt     time.Time
+}
+
 // SweepAction summarizes background deadline transitions triggered by Hub.Sweep.
 type SweepAction struct {
 	Kind      string
@@ -127,6 +153,7 @@ type Hub struct {
 	clk            clock.Clock
 	codeFactory    func() int
 	rankWait       time.Duration
+	pvpWait        time.Duration
 	selectTimeout  time.Duration
 	loadingTimeout time.Duration
 	reconnectGrace time.Duration
@@ -134,15 +161,19 @@ type Hub struct {
 	reservationTTL time.Duration
 	onBarrierOpen  func(roomID uint32, res BarrierResult)
 
-	peers        map[int64]*peerRecord
-	rooms        map[uint32]*roomRecord
-	membership   map[int64]uint32
-	invites      map[string]*inviteRecord
-	queue        map[int64]*queueEntry
-	reservations map[string]*rankReservationRecord
-	reserved     map[int64]string
-	sequence     int64
-	nextBotID    int64
+	peers           map[int64]*peerRecord
+	rooms           map[uint32]*roomRecord
+	membership      map[int64]uint32
+	invites         map[string]*inviteRecord
+	queue           map[int64]*queueEntry
+	reservations    map[string]*rankReservationRecord
+	reserved        map[int64]string
+	pvpQueue        map[string]*pvpQueueEntry
+	pvpQueueByPeer  map[int64]string
+	pvpReservations map[string]*pvpReservationRecord
+	pvpReserved     map[int64]string
+	sequence        int64
+	nextBotID       int64
 }
 
 // NewHub constructs an initialized Hub with explicit defaults.
@@ -158,6 +189,10 @@ func NewHub(cfg HubConfig) *Hub {
 	rw := cfg.RankWait
 	if rw <= 0 {
 		rw = DefaultRankWait
+	}
+	pw := cfg.PvPWait
+	if pw <= 0 {
+		pw = DefaultPvPWait
 	}
 	st := cfg.SelectTimeout
 	if st <= 0 {
@@ -180,23 +215,28 @@ func NewHub(cfg HubConfig) *Hub {
 		rt = DefaultReservationTTL
 	}
 	return &Hub{
-		clk:            clk,
-		codeFactory:    cf,
-		rankWait:       rw,
-		selectTimeout:  st,
-		loadingTimeout: lt,
-		reconnectGrace: rg,
-		inviteTTL:      it,
-		reservationTTL: rt,
-		onBarrierOpen:  cfg.OnBarrierOpen,
-		peers:          make(map[int64]*peerRecord),
-		rooms:          make(map[uint32]*roomRecord),
-		membership:     make(map[int64]uint32),
-		invites:        make(map[string]*inviteRecord),
-		queue:          make(map[int64]*queueEntry),
-		reservations:   make(map[string]*rankReservationRecord),
-		reserved:       make(map[int64]string),
-		nextBotID:      1900000000,
+		clk:             clk,
+		codeFactory:     cf,
+		rankWait:        rw,
+		pvpWait:         pw,
+		selectTimeout:   st,
+		loadingTimeout:  lt,
+		reconnectGrace:  rg,
+		inviteTTL:       it,
+		reservationTTL:  rt,
+		onBarrierOpen:   cfg.OnBarrierOpen,
+		peers:           make(map[int64]*peerRecord),
+		rooms:           make(map[uint32]*roomRecord),
+		membership:      make(map[int64]uint32),
+		invites:         make(map[string]*inviteRecord),
+		queue:           make(map[int64]*queueEntry),
+		reservations:    make(map[string]*rankReservationRecord),
+		reserved:        make(map[int64]string),
+		pvpQueue:        make(map[string]*pvpQueueEntry),
+		pvpQueueByPeer:  make(map[int64]string),
+		pvpReservations: make(map[string]*pvpReservationRecord),
+		pvpReserved:     make(map[int64]string),
+		nextBotID:       1900000000,
 	}
 }
 
@@ -379,6 +419,7 @@ func (h *Hub) Unregister(profileID int64, generation string) bool {
 	}
 	peer.connected = false
 	h.cancelRankLocked(profileID)
+	h.cancelPvPLocked(profileID, true)
 
 	if roomID, ok := h.membership[profileID]; ok {
 		if room := h.rooms[roomID]; room != nil {
@@ -478,8 +519,11 @@ func (h *Hub) joinLocked(peer *peerRecord, code string, camp *int) (RoomView, er
 	}
 	rid64, _ := strconv.ParseUint(code, 10, 32)
 	room := h.rooms[uint32(rid64)]
-	if room == nil || room.ranked {
+	if room == nil || room.ranked || room.config.EphemeralMatch {
 		return RoomView{}, newRoomError("room_missing", "Không tìm thấy phòng chơi thường này.")
+	}
+	if h.isRoomInPvPQueueLocked(room.roomID) {
+		return RoomView{}, newRoomError("room_matching", "Phòng đang ghép trận ngẫu nhiên.")
 	}
 	if err := requireWaitingLocked(room, true); err != nil {
 		return RoomView{}, err
@@ -556,7 +600,7 @@ func (h *Hub) detachLocked(profileID int64, generation, reason string, onlyIfDis
 	if reason == "" {
 		reason = "left"
 	}
-	if room.ranked && (room.phase == PhaseWaiting || room.phase == PhaseSelecting) {
+	if (room.ranked || room.config.EphemeralMatch) && (room.phase == PhaseWaiting || room.phase == PhaseSelecting) {
 		h.closeRoomLocked(roomID, "rank_"+string(room.phase)+"_cancelled")
 		return nil
 	}
@@ -567,8 +611,19 @@ func (h *Hub) detachLocked(profileID int64, generation, reason string, onlyIfDis
 		room.locked = make(map[int64]bool)
 		room.runtimeIDs = nil
 		for _, s := range humanSeats(room) {
+			if s.ephemeralGuest && s.accountID != profileID {
+				h.emitLocked(s.accountID, PeerEvent{
+					Kind:      "selection_cancelled",
+					RoomID:    room.roomID,
+					AccountID: profileID,
+					Reason:    reason,
+				})
+				h.detachEphemeralSeatLocked(s, room)
+				continue
+			}
 			h.restorePeerPrimaryLocked(s.accountID)
 		}
+		h.restoreRoomAfterMatchLocked(room)
 		h.broadcastRoomLocked(room, PeerEvent{
 			Kind:      "selection_cancelled",
 			RoomID:    room.roomID,
@@ -615,7 +670,7 @@ func (h *Hub) ListRooms() []RoomView {
 
 	ids := make([]uint32, 0, len(h.rooms))
 	for id, r := range h.rooms {
-		if r.phase == PhaseWaiting && !r.ranked {
+		if r.phase == PhaseWaiting && !r.ranked && !r.config.EphemeralMatch && !h.isRoomInPvPQueueLocked(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -1081,6 +1136,7 @@ func (h *Hub) sweepLocked(advanceBarriers bool) ([]SweepAction, []BarrierResult)
 			h.releaseRankGroupLocked(id)
 		}
 	}
+	h.sweepPvPQueueLocked(now)
 
 	roomIDs := make([]uint32, 0, len(h.rooms))
 	for id := range h.rooms {
@@ -1325,14 +1381,16 @@ func (h *Hub) availableLocked(p *peerRecord) bool {
 		h.membership[p.profileID] == 0 &&
 		h.queue[p.profileID] == nil &&
 		h.reserved[p.profileID] == "" &&
+		h.pvpQueueByPeer[p.profileID] == "" &&
+		h.pvpReserved[p.profileID] == "" &&
 		p.profile.Status == "lobby"
 }
 
 func (h *Hub) newRoomLocked(cfg RoomConfig, isRanked bool) (*roomRecord, error) {
-	if cfg.MapID <= 0 {
+	if cfg.MapID <= 0 && !cfg.RandomMap {
 		cfg.MapID = 19
 	}
-	if cfg.Mode <= 0 || cfg.Mode > 255 {
+	if !cfg.RandomMap && (cfg.Mode <= 0 || cfg.Mode > 255) {
 		cfg.Mode = 3
 	}
 	if cfg.Name == "" {
@@ -1341,9 +1399,25 @@ func (h *Hub) newRoomLocked(cfg RoomConfig, isRanked bool) (*roomRecord, error) 
 	if cfg.RoomType == 0 {
 		cfg.RoomType = 2
 	}
+	if cfg.MaxPlayers <= 0 {
+		if cfg.PartyRoom {
+			cfg.MaxPlayers = 5
+		} else {
+			cfg.MaxPlayers = 10
+		}
+	}
+	if cfg.MinPlayers <= 0 {
+		if cfg.PartyRoom {
+			cfg.MinPlayers = 1
+		} else {
+			cfg.MinPlayers = 2
+		}
+	}
 	if isRanked {
 		cfg.RoomType = 9
 		cfg.Ranked = true
+		cfg.MaxPlayers = 10
+		cfg.MinPlayers = 2
 	}
 	policies := map[int]string{1: bots.PolicyLegacy, 2: bots.PolicyLegacy}
 	for _, camp := range []int{1, 2} {
@@ -1490,6 +1564,21 @@ func emptySlotLocked(room *roomRecord, camp int, replaceBot bool) (int, bool) {
 	if camp == 2 {
 		start, end = 5, 10
 	}
+	perCamp := 5
+	if room.config.MaxPlayers > 0 {
+		if room.config.PartyRoom || room.config.RoomType == 3 {
+			perCamp = room.config.MaxPlayers
+		} else {
+			perCamp = room.config.MaxPlayers / 2
+		}
+		if perCamp < 1 {
+			perCamp = 1
+		}
+		if perCamp > 5 {
+			perCamp = 5
+		}
+	}
+	end = start + perCamp
 	for slot := start; slot < end; slot++ {
 		if room.seats[slot] == nil {
 			return slot, true
@@ -1497,7 +1586,7 @@ func emptySlotLocked(room *roomRecord, camp int, replaceBot bool) (int, bool) {
 	}
 	if replaceBot {
 		for slot := end - 1; slot >= start; slot-- {
-			if room.seats[slot].kind == SeatBot {
+			if room.seats[slot] != nil && room.seats[slot].kind == SeatBot {
 				return slot, true
 			}
 		}
@@ -1506,6 +1595,15 @@ func emptySlotLocked(room *roomRecord, camp int, replaceBot bool) (int, bool) {
 }
 
 func (h *Hub) joinSlotLocked(room *roomRecord, camp *int) (int, error) {
+	if (room.config.PartyRoom || room.config.RoomType == 3) && room.phase == PhaseWaiting {
+		if camp != nil && *camp != 1 {
+			return -1, newRoomError("invalid_camp", "Phòng tổ đội chỉ gồm 1 đội 5 người.")
+		}
+		if slot, ok := emptySlotLocked(room, 1, false); ok {
+			return slot, nil
+		}
+		return -1, newRoomError("room_full", "Đội này đã đủ 5 người.")
+	}
 	var sides []int
 	if camp == nil {
 		countSide := func(side int) (int, int) {
@@ -1572,9 +1670,15 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 				break
 			}
 		}
+		if !readyVal {
+			h.cancelPvPForRoomLocked(room.roomID, true)
+		}
 		h.changedLocked(room, "ready", profileID, false)
 		return nil
 	case "team":
+		if room.config.PartyRoom {
+			return newRoomError("party_room_locked", "Phòng đấu ngẫu nhiên chỉ gồm 1 đội 5 người.")
+		}
 		if req.Camp == nil {
 			return newRoomError("invalid_camp", "Phe không hợp lệ.")
 		}
@@ -1602,7 +1706,17 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 		if err != nil {
 			return err
 		}
-		room.seats[targetSeat.slot] = nil
+		oldSlot := targetSeat.slot
+		oldCamp := targetSeat.camp
+		displaced := room.seats[newSlot]
+		if displaced != nil && displaced.kind == SeatBot {
+			displaced.slot = oldSlot
+			displaced.camp = oldCamp
+			displaced.bot.Camp = oldCamp
+			room.seats[oldSlot] = displaced
+		} else {
+			room.seats[oldSlot] = nil
+		}
 		targetSeat.slot = newSlot
 		targetSeat.camp = *req.Camp
 		room.seats[newSlot] = targetSeat
@@ -1610,11 +1724,24 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 		return nil
 	}
 
-	if room.ownerID != profileID {
+	if room.ownerID != profileID && req.Action != "kick" {
 		return newRoomError("owner_required", "Chỉ chủ phòng được thực hiện thao tác này.")
 	}
 	switch req.Action {
 	case "kick", "remove_bot":
+		var actorSeat *seatRecord
+		for _, s := range room.seats {
+			if s != nil && s.accountID == profileID {
+				actorSeat = s
+				break
+			}
+		}
+		isOwner := room.ownerID == profileID
+		if !isOwner {
+			if req.Action != "kick" || actorSeat == nil || actorSeat.profile.VIPLevel <= 0 {
+				return newRoomError("owner_required", "Chỉ chủ phòng được thực hiện thao tác này.")
+			}
+		}
 		var seat *seatRecord
 		if req.Slot != nil {
 			if *req.Slot >= 0 && *req.Slot < len(room.seats) {
@@ -1635,12 +1762,16 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 			if seat.kind != SeatBot {
 				return newRoomError("not_a_bot", "Vị trí này đang có người chơi.")
 			}
+			botID := seat.accountID
 			room.seats[seat.slot] = nil
-			h.changedLocked(room, "bot_removed", profileID, true)
+			h.changedLocked(room, "bot_removed", botID, true)
 			return nil
 		}
 		if seat.kind != SeatHuman || seat.accountID == profileID {
 			return newRoomError("invalid_kick", "Chỉ có thể mời người chơi khác ra khỏi phòng.")
+		}
+		if !isOwner && (seat.accountID == room.ownerID || seat.profile.VIPLevel >= actorSeat.profile.VIPLevel) {
+			return newRoomError("owner_required", "Không thể mời chủ phòng hoặc người chơi có cấp VIP cao hơn hoặc bằng bạn.")
 		}
 		h.leaveLocked(seat.accountID, room, "kicked", profileID)
 		return nil
@@ -1662,7 +1793,7 @@ func (h *Hub) roomActionLocked(profileID int64, req RoomsV1Request, addBotSpec *
 			return err
 		}
 		room.seats[slot] = seat
-		h.changedLocked(room, "bot_added", profileID, true)
+		h.changedLocked(room, "bot_added", seat.accountID, true)
 		return nil
 	case "bot_policy":
 		if req.Camp == nil {
@@ -1766,6 +1897,7 @@ func (h *Hub) leaveWaitingLocked(profileID int64, room *roomRecord, reason strin
 }
 
 func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, actorID int64) {
+	h.cancelPvPForRoomLocked(room.roomID, true)
 	slot := -1
 	for _, s := range humanSeats(room) {
 		if s.accountID == profileID {
@@ -1774,6 +1906,21 @@ func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, acto
 		}
 	}
 	if slot < 0 {
+		for idx, obs := range room.observers {
+			if obs != nil && obs.accountID == profileID {
+				room.observers = append(room.observers[:idx], room.observers[idx+1:]...)
+				delete(h.membership, profileID)
+				h.restorePeerPrimaryLocked(profileID)
+				h.emitLocked(profileID, PeerEvent{
+					Kind:      "room_left",
+					RoomID:    room.roomID,
+					Reason:    reason,
+					AccountID: actorID,
+				})
+				h.changedLocked(room, "ob_left", profileID, false)
+				return
+			}
+		}
 		return
 	}
 	room.seats[slot] = nil
@@ -1811,6 +1958,14 @@ func (h *Hub) deleteRoomLocked(room *roomRecord) {
 			delete(h.membership, s.accountID)
 		}
 		h.restorePeerPrimaryLocked(s.accountID)
+	}
+	for _, obs := range room.observers {
+		if obs != nil {
+			if h.membership[obs.accountID] == room.roomID {
+				delete(h.membership, obs.accountID)
+			}
+			h.restorePeerPrimaryLocked(obs.accountID)
+		}
 	}
 	for id, inv := range h.invites {
 		if inv.roomID == room.roomID {
@@ -1868,6 +2023,11 @@ func (h *Hub) broadcastRoomLocked(room *roomRecord, ev PeerEvent) {
 	for _, s := range humanSeats(room) {
 		if h.membership[s.accountID] == room.roomID {
 			h.emitLocked(s.accountID, ev)
+		}
+	}
+	for _, obs := range room.observers {
+		if obs != nil && h.membership[obs.accountID] == room.roomID {
+			h.emitLocked(obs.accountID, ev)
 		}
 	}
 }
@@ -1998,14 +2158,15 @@ func (h *Hub) snapshotLocked(p *peerRecord, requestID, action string, ok bool, e
 	}
 }
 
-// IsInQueue reports whether profileID is currently in a ranked matchmaking queue or reservation.
+// IsInQueue reports whether profileID is currently in a ranked or PvP matchmaking queue or reservation.
 func (h *Hub) IsInQueue(profileID int64) bool {
 	if h == nil {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.reserved[profileID] != "" || h.queue[profileID] != nil
+	return h.reserved[profileID] != "" || h.queue[profileID] != nil ||
+		h.pvpReserved[profileID] != "" || h.pvpQueueByPeer[profileID] != ""
 }
 
 func (h *Hub) publicRoomLocked(room *roomRecord) RoomView {
@@ -2037,21 +2198,32 @@ func (h *Hub) publicRoomLocked(room *roomRecord) RoomView {
 		}
 		seats[slot] = sv
 	}
+	maxPlayers := room.config.MaxPlayers
+	if maxPlayers <= 0 {
+		maxPlayers = 10
+	}
+	minPlayers := room.config.MinPlayers
+	if minPlayers <= 0 {
+		minPlayers = 2
+	}
 	return RoomView{
-		RoomID:     room.roomID,
-		Code:       room.code,
-		OwnerID:    room.ownerID,
-		Revision:   room.revision,
-		Phase:      room.phase,
-		Ranked:     room.ranked,
-		MapID:      room.config.MapID,
-		Mode:       room.config.Mode,
-		Name:       room.config.Name,
-		RoomType:   room.config.RoomType,
-		BotAICamps: map[string]string{"1": room.config.BotAICamps[1], "2": room.config.BotAICamps[2]},
-		Seats:      seats,
-		HumanCount: humans,
-		BotCount:   botCnt,
+		RoomID:      room.roomID,
+		Code:        room.code,
+		OwnerID:     room.ownerID,
+		Revision:    room.revision,
+		Phase:       room.phase,
+		Ranked:      room.ranked,
+		MapID:       room.config.MapID,
+		Mode:        room.config.Mode,
+		Name:        room.config.Name,
+		RoomType:    room.config.RoomType,
+		MaxPlayers:  maxPlayers,
+		MinPlayers:  minPlayers,
+		HasPassword: room.config.Password != 0,
+		BotAICamps:  map[string]string{"1": room.config.BotAICamps[1], "2": room.config.BotAICamps[2]},
+		Seats:       seats,
+		HumanCount:  humans,
+		BotCount:    botCnt,
 	}
 }
 
@@ -2081,15 +2253,16 @@ func (h *Hub) roomDataLocked(room *roomRecord) RoomData {
 		switch s.kind {
 		case SeatHuman:
 			members = append(members, MemberData{
-				ProfileID: s.accountID,
-				AccountID: s.accountID,
-				ObjectID:  ids[s.accountID],
-				Camp:      s.camp,
-				Slot:      s.slot,
-				Ready:     s.ready,
-				Connected: s.connected,
-				Public:    s.public,
-				Profile:   s.profile.Clone(),
+				ProfileID:      s.accountID,
+				AccountID:      s.accountID,
+				ObjectID:       ids[s.accountID],
+				Camp:           s.camp,
+				Slot:           s.slot,
+				Ready:          s.ready,
+				Connected:      s.connected,
+				EphemeralGuest: s.ephemeralGuest,
+				Public:         s.public,
+				Profile:        s.profile.Clone(),
 			})
 		case SeatBot:
 			b := s.bot
@@ -2129,10 +2302,35 @@ func (h *Hub) roomDataLocked(room *roomRecord) RoomData {
 	cfg.Camp = ownerCamp
 	cfg.BotAICamps = map[int]string{1: room.config.BotAICamps[1], 2: room.config.BotAICamps[2]}
 
+	maxObs := room.maxObservers
+	if maxObs == 0 && !room.ranked && !room.config.PartyRoom {
+		maxObs = 5
+	}
+	observers := make([]MemberData, 0, len(room.observers))
+	for _, obs := range room.observers {
+		if obs == nil {
+			continue
+		}
+		observers = append(observers, MemberData{
+			ProfileID:      obs.accountID,
+			AccountID:      obs.accountID,
+			ObjectID:       obs.slot,
+			Camp:           0,
+			Slot:           obs.slot,
+			Ready:          false,
+			Connected:      obs.connected,
+			EphemeralGuest: obs.ephemeralGuest,
+			Public:         obs.public,
+			Profile:        obs.profile.Clone(),
+		})
+	}
+
 	return RoomData{
 		View:                 h.publicRoomLocked(room),
 		Config:               cfg,
 		Members:              members,
+		Observers:            observers,
+		MaxObservers:         maxObs,
 		Bots:                 botList,
 		RuntimeIDs:           idsCopy,
 		LockedIDs:            lockedIDs,
@@ -2144,6 +2342,91 @@ func (h *Hub) roomDataLocked(room *roomRecord) RoomData {
 		ReadyHumans:          readyCopy,
 		BarrierOpened:        room.barrierOpened,
 	}
+}
+
+// ListIdlePeers returns connected peers currently in the lobby (not in a room, queue, or battle),
+// excluding excludeProfileID, sorted by ProfileID.
+func (h *Hub) ListIdlePeers(excludeProfileID int64) []PeerProfile {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var out []PeerProfile
+	for pid, p := range h.peers {
+		if !p.connected || pid == excludeProfileID {
+			continue
+		}
+		if h.statusLocked(p) == "lobby" {
+			out = append(out, p.profile.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ProfileID < out[j].ProfileID
+	})
+	return out
+}
+
+// FindPeerByName returns a connected peer matching name (case-insensitive) and its hub status.
+func (h *Hub) FindPeerByName(name string) (PeerProfile, string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return PeerProfile{}, "", false
+	}
+	for _, p := range h.peers {
+		if p.connected && strings.EqualFold(p.profile.Name, trimmed) {
+			return p.profile.Clone(), h.statusLocked(p), true
+		}
+	}
+	return PeerProfile{}, "", false
+}
+
+// PeerName returns the current name for profileID if registered.
+func (h *Hub) PeerName(profileID int64) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p := h.peers[profileID]; p != nil {
+		return p.profile.Name
+	}
+	return ""
+}
+
+// ChatRecipients returns human profile IDs in the same room as profileID.
+// When sameCampOnly is true, only humans with the same camp as profileID are returned.
+// Returns (nil, false) if profileID is not currently in a room.
+func (h *Hub) ChatRecipients(profileID int64, sameCampOnly bool) ([]int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	roomID, ok := h.membership[profileID]
+	if !ok {
+		return nil, false
+	}
+	room := h.rooms[roomID]
+	if room == nil {
+		return nil, false
+	}
+	seats := humanSeats(room)
+	senderCamp := 0
+	found := false
+	for _, s := range seats {
+		if s.accountID == profileID {
+			senderCamp = s.camp
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	ids := make([]int64, 0, len(seats))
+	for _, s := range seats {
+		if !sameCampOnly || s.camp == senderCamp {
+			ids = append(ids, s.accountID)
+		}
+	}
+	return ids, true
 }
 
 func humanSeats(room *roomRecord) []*seatRecord {

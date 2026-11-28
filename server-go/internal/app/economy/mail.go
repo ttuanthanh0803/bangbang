@@ -1022,6 +1022,13 @@ func claimMailRewardsTx(
 	if garageChanged {
 		frames = append(frames, encodeGarageFrame(*profile, garage, cat))
 	}
+	if touchedContainers[6] {
+		if frameUpdates, fErr := RecomputeTankSkinFramesTx(ctx, q, cat, profile.ProfileID, nil, nowSec); fErr != nil {
+			return nil, fErr
+		} else {
+			frames = append(frames, frameUpdates...)
+		}
+	}
 	return frames, nil
 }
 

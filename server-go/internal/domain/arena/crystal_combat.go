@@ -56,6 +56,8 @@ type LoadoutInfo struct {
 	MilitaryStars      int
 	MilitaryBuildStars int
 	MilitaryAttrs      []CrystalAttr
+	SkinAttrs          []CrystalAttr
+	SkinBornBuffs      []int
 }
 
 // LoadoutEligible reports whether an actor is eligible for frozen crystal/guild/military loadouts,
@@ -201,6 +203,62 @@ func ApplyMilitaryFlatRow(dc *pycompat.DecimalContext, stats gamedata.Row, attrs
 			var sum apd.Decimal
 			if err := dc.Add(&sum, cur, val); err == nil {
 				stats[field] = pycompat.FormatString(&sum)
+			}
+		}
+	}
+	return stats
+}
+
+// ApplySkinStats applies flat (ValueType == 1) and percent (ValueType == 2) skin bonuses to stats in place.
+func ApplySkinStats(dc *pycompat.DecimalContext, stats gamedata.Row, attrs []CrystalAttr) gamedata.Row {
+	if stats == nil || len(attrs) == 0 {
+		return stats
+	}
+	if dc == nil {
+		dc = pycompat.NewDecimalContext()
+	}
+	ApplyMilitaryFlatRow(dc, stats, attrs)
+
+	pctByAttr := make(map[int]*apd.Decimal)
+	for _, entry := range attrs {
+		if entry.ValueType != 2 {
+			continue
+		}
+		fields := MilitaryFlatFields[entry.AttrType]
+		if len(fields) == 0 {
+			continue
+		}
+		val, err := pycompat.ParseDecimal(entry.Value)
+		if err != nil {
+			continue
+		}
+		prev := pctByAttr[entry.AttrType]
+		if prev == nil {
+			prev = pycompat.DecimalFromInt(0)
+		}
+		var sum apd.Decimal
+		if err := dc.Add(&sum, prev, val); err == nil {
+			pctByAttr[entry.AttrType] = &sum
+		}
+	}
+	one := pycompat.DecimalFromInt(1)
+	for attrType, pct := range pctByAttr {
+		var mult apd.Decimal
+		if err := dc.Add(&mult, one, pct); err != nil {
+			continue
+		}
+		for _, field := range MilitaryFlatFields[attrType] {
+			curStr := stats[field]
+			if curStr == "" {
+				continue
+			}
+			cur, err := pycompat.ParseDecimal(curStr)
+			if err != nil {
+				continue
+			}
+			var scaled apd.Decimal
+			if err := dc.Mul(&scaled, cur, &mult); err == nil {
+				stats[field] = pycompat.FormatString(&scaled)
 			}
 		}
 	}

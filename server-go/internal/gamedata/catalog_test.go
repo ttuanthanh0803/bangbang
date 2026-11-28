@@ -97,7 +97,7 @@ func TestLoadRealCatalog(t *testing.T) {
 	}
 
 	starter := cat.StarterProfile()
-	if starter.Level != 1 || starter.Avatar != 2801001 || len(starter.Tanks) != 3 {
+	if starter.Level != 1 || starter.Avatar != 2801001 || len(starter.Tanks) != 4 {
 		t.Fatalf("unexpected starter profile: %+v", starter)
 	}
 	stats, err := cat.TankStats(10000001, 1, 0)

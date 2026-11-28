@@ -438,41 +438,145 @@ func ApplyCrystalOp(
 				}
 				reqs = append(reqs, reqPair{recipeID: rid, amount: amt})
 			}
-			coins, err := r.ReadU16()
-			if err != nil || protocol.CheckTrailingZeroPadding(payload, 2+int(cnt)*8+2) != nil {
+			coinCount, err := r.ReadU16()
+			if err != nil || coinCount > 10 {
 				return errors.New("yêu cầu đổi tinh thể không hợp lệ")
 			}
-			if coins != 0 {
-				return errors.New("đổi tinh thể chỉ dùng mảnh tinh thể")
+			for i := 0; i < int(coinCount); i++ {
+				if _, err := r.ReadU32(); err != nil {
+					return errors.New("yêu cầu đổi tinh thể không hợp lệ")
+				}
+				val, err := r.ReadI32()
+				if err != nil || val < 0 {
+					return errors.New("yêu cầu đổi tinh thể không hợp lệ")
+				}
+			}
+			consumed := 2 + int(cnt)*8 + 2 + int(coinCount)*8
+			if err := protocol.CheckTrailingZeroPadding(payload, consumed); err != nil {
+				return errors.New("yêu cầu đổi tinh thể không hợp lệ")
 			}
 
 			nowSec := int32(clk.Now().Unix())
 			awardCounts := make(map[uint32]int32)
 			var awardOrder []uint32
+			changedContainers := make(map[uint32]bool)
+			hasCurrencyChange := false
+
 			for _, rp := range reqs {
+				if rp.amount == 0 || rp.amount > 9999 {
+					return errors.New("Số lượng đổi không quá 9999")
+				}
 				convRow, err := cat.TableRow("ItemConvertTemplate_table.xml", map[string]string{
 					"nId": strconv.FormatUint(uint64(rp.recipeID), 10),
 				})
+				if err != nil {
+					return errors.New("công thức đổi chưa được mở")
+				}
+				recipeType := atoiDef(convRow["nType"])
 				outID := atoiDef(convRow["nNewItemId"])
-				if err != nil || atoiDef(convRow["nType"]) != 29 || rp.amount == 0 || rp.amount > 999 {
+				if outID <= 0 {
 					return errors.New("công thức đổi chưa được mở")
 				}
-				cRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(outID)})
-				if err != nil || !isModernCrystalRow(cRow, outID) || (atoiDef(cRow["iReuseD"]) != 4 && atoiDef(cRow["iReuseD"]) != 5) {
-					return errors.New("công thức đổi chưa được mở")
+				if recipeType == 29 {
+					cRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(outID)})
+					if err != nil || !isModernCrystalRow(cRow, outID) || (atoiDef(cRow["iReuseD"]) != 4 && atoiDef(cRow["iReuseD"]) != 5) {
+						return errors.New("công thức đổi chưa được mở")
+					}
 				}
-				pieceCost := atoiDef(convRow["iCount1"]) * int(rp.amount)
-				if err := consumeFromBag(items, 3, crystalPiecesTemplate, pieceCost); err != nil {
-					return errors.New("không đủ vật phẩm")
+				if outRow, oErr := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(outID)}); oErr == nil && atoiDef(outRow["nType"]) == 29 {
+					if rp.amount != 1 {
+						return errors.New("mỗi lần chỉ có thể đổi 1 skin")
+					}
+					if hasPermanentSkin(items, outID) {
+						return errors.New("bạn đã sở hữu skin này")
+					}
 				}
-				if err := addCrystalOrPiece(cat, &items, profileID, outID, int(rp.amount), nowSec); err != nil {
+
+				// 1. Consume required materials (up to 5 material slots)
+				for slot := 1; slot <= 5; slot++ {
+					matID := atoiDef(convRow[fmt.Sprintf("nItemId%d", slot)])
+					matCnt := atoiDef(convRow[fmt.Sprintf("iCount%d", slot)])
+					if matID <= 0 || matCnt <= 0 {
+						continue
+					}
+					totalCost := matCnt * int(rp.amount)
+					matRow, mErr := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(matID)})
+					matCont := int32(0)
+					if mErr == nil {
+						matCont = int32(atoiDef(matRow["nContType"]))
+					}
+					if matCont <= 0 {
+						for _, it := range items {
+							if int(it.TemplateID) == matID && it.Count > 0 {
+								matCont = it.Container
+								break
+							}
+						}
+					}
+					if matCont <= 0 {
+						matCont = 3
+					}
+					if err := consumeFromBag(items, matCont, matID, totalCost); err != nil {
+						found := false
+						for _, it := range items {
+							if int(it.TemplateID) == matID && it.Count > 0 && it.Container != matCont {
+								if err2 := consumeFromBag(items, it.Container, matID, totalCost); err2 == nil {
+									changedContainers[uint32(it.Container)] = true
+									found = true
+									break
+								}
+							}
+						}
+						if !found {
+							return errors.New("không đủ vật phẩm")
+						}
+					} else {
+						changedContainers[uint32(matCont)] = true
+					}
+				}
+
+				// 2. Consume currency if required
+				coinType := atoiDef(convRow["nCoinType"])
+				price := atoiDef(convRow["iPrice"])
+				if coinType > 0 && price > 0 {
+					coinCost := int64(price) * int64(rp.amount)
+					curName, err := CoinTypeToCurrency(coinType)
+					if err != nil {
+						return errors.New("loại tiền tệ không hợp lệ")
+					}
+					refID := fmt.Sprintf("convert:%d:%d:%d:%s", profileID, rp.recipeID, nowSec, newHex8())
+					if err := ApplyCurrencyDeltaTx(ctx, q, &profile, curName, -coinCost, "item_convert", refID); err != nil {
+						if errors.Is(err, ErrInsufficientFunds) {
+							return fmt.Errorf("không đủ %s", strings.ToLower(CurrencyLabel(curName)))
+						}
+						return err
+					}
+					hasCurrencyChange = true
+				}
+
+				// 3. Award output items
+				outCountPer := atoiDef(convRow["nNewItemCount"])
+				if outCountPer <= 0 {
+					outCountPer = 1
+				}
+				totalAward := outCountPer * int(rp.amount)
+				if err := addCrystalOrPiece(cat, &items, profileID, outID, totalAward, nowSec); err != nil {
 					return err
 				}
+				outRow, oErr := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(outID)})
+				outCont := uint32(3)
+				if oErr == nil {
+					if c := atoiDef(outRow["nContType"]); c > 0 {
+						outCont = uint32(c)
+					}
+				}
+				changedContainers[outCont] = true
+
 				uOut := uint32(outID)
 				if awardCounts[uOut] == 0 {
 					awardOrder = append(awardOrder, uOut)
 				}
-				awardCounts[uOut] += int32(rp.amount)
+				awardCounts[uOut] += int32(totalAward)
 			}
 			if err := persistCrystalBagChanges(ctx, q, profileID, before, items); err != nil {
 				return err
@@ -482,7 +586,23 @@ func ApplyCrystalOp(
 			for _, id := range awardOrder {
 				entries = append(entries, protocol.AwardEntry{TemplateID: id, Count: awardCounts[id]})
 			}
-			frames = append(frames, bagDeltaFrames(before, items, []uint32{3, 10})...)
+			var changedList []uint32
+			for c := range changedContainers {
+				changedList = append(changedList, c)
+			}
+			sort.Slice(changedList, func(i, j int) bool { return changedList[i] < changedList[j] })
+
+			if hasCurrencyChange {
+				frames = append(frames, protocol.EncodeCurrencyUpdate(CurrenciesOf(profile)))
+			}
+			frames = append(frames, bagDeltaFrames(before, items, changedList)...)
+			if changedContainers[6] {
+				if frameUpdates, fErr := RecomputeTankSkinFramesTx(ctx, q, cat, profileID, nil, int64(nowSec)); fErr != nil {
+					return fErr
+				} else {
+					frames = append(frames, frameUpdates...)
+				}
+			}
 			frames = append(frames, protocol.EncodeSettleAward(8, entries))
 
 		default:
@@ -596,6 +716,9 @@ func addCrystalOrPiece(cat *gamedata.Catalog, items *[]sqlcdb.InventoryItem, pro
 		return err
 	}
 	cont := int32(atoiDef(row["nContType"]))
+	if cont <= 0 {
+		cont = 3
+	}
 	capLimit := capacityForContainer(int(cont), sqlcdb.Profile{})
 	stackMax := atoiDef(row["iStackMax"])
 	if stackMax <= 0 {

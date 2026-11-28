@@ -132,6 +132,9 @@ func RefreshBattleLevelStats(
 		if MilitaryEquipped(actor.ID, *opts.Loadout) {
 			ApplyMilitaryFlatRow(dc, base, opts.Loadout.MilitaryAttrs)
 		}
+		if opts.Loadout.Human {
+			ApplySkinStats(dc, base, opts.Loadout.SkinAttrs)
+		}
 		if opts.ApplyGuildPassive != nil {
 			opts.ApplyGuildPassive(base)
 		}

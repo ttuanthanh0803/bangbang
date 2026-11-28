@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"sort"
 	"strconv"
 
@@ -283,22 +284,24 @@ func ApplyBoosterOp(
 				}
 			}
 
-			pet.Exp += expGain
-			for pet.Level < capLvl {
-				need := lvlNeeds[pet.Level]
-				if need <= 0 {
-					return errors.New("thiếu cấu hình EXP; chưa tiêu chip")
+			for chip.Count > 0 && pet.Level < capLvl {
+				pet.Exp += expGain
+				chip.Count--
+				for pet.Level < capLvl {
+					need := lvlNeeds[pet.Level]
+					if need <= 0 {
+						return errors.New("thiếu cấu hình EXP; chưa tiêu chip")
+					}
+					if pet.Exp < need {
+						break
+					}
+					pet.Exp -= need
+					pet.Level++
 				}
-				if pet.Exp < need {
-					break
-				}
-				pet.Exp -= need
-				pet.Level++
 			}
 			if pet.Level >= capLvl {
 				pet.Exp = 0
 			}
-			chip.Count--
 			if err := persistItemMutation(ctx, q, profileID, pet); err != nil {
 				return err
 			}
@@ -487,6 +490,80 @@ func ApplyBoosterOp(
 			items = pruneZeroItems(items)
 			frames = append(frames, bagDeltaFrames(before, items, []uint32{3, 5})...)
 			frames = append(frames, protocol.EncodeBoosterResult(34, true, left.Uuid, 0, 0))
+
+		case protocol.MsgCSplitItem:
+			cont, slots, err := protocol.DecodeSplitItem(payload)
+			if err != nil {
+				return err
+			}
+			if cont != 5 {
+				return errors.New("chỉ hỗ trợ tách trợ thủ ở ngăn Trợ thủ")
+			}
+			if clk == nil {
+				clk = clock.NewReal()
+			}
+			nowSec := int32(clk.Now().Unix())
+			seenSlots := make(map[int16]bool, len(slots))
+			rewards := make(map[int]int)
+			splitCount := 0
+			for _, slotNo := range slots {
+				if seenSlots[slotNo] {
+					continue
+				}
+				seenSlots[slotNo] = true
+				it := findSlotInContainer(items, 5, slotNo)
+				if it == nil {
+					return errors.New("không tìm thấy trợ thủ trong ô đã chọn")
+				}
+				if it.Uuid == bp.ActiveUuid {
+					return errors.New("trợ thủ đang làm chủ chiến, hãy tháo trang bị trước khi tách")
+				}
+				if uint32(it.ExtFlag)&2 != 0 {
+					return errors.New("trợ thủ đang khóa bảo vệ; không thể tách")
+				}
+				if it.LifeTime != 0 {
+					return errors.New("chưa hỗ trợ tách trợ thủ có thời hạn")
+				}
+				_, boosterRow, err := validatePetItem(cat, it)
+				if err != nil {
+					return err
+				}
+				itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{
+					"nItemId": strconv.Itoa(int(it.TemplateID)),
+				})
+				if err != nil {
+					return errors.New("trợ thủ không có cấu hình hợp lệ")
+				}
+				fragID, qty := splitBoosterReward(itemRow, boosterRow, rngIntN)
+				it.Count = 0
+				rewards[fragID] += qty
+				splitCount++
+			}
+			if splitCount == 0 {
+				return errors.New("chọn ít nhất một trợ thủ để tách")
+			}
+			fragIDs := make([]int, 0, len(rewards))
+			for id := range rewards {
+				fragIDs = append(fragIDs, id)
+			}
+			sort.Ints(fragIDs)
+			awardEntries := make([]protocol.AwardEntry, 0, len(fragIDs))
+			for _, id := range fragIDs {
+				qty := rewards[id]
+				if err := grantBoosterItem(cat, &items, profileID, id, qty, 0, nowSec); err != nil {
+					return err
+				}
+				awardEntries = append(awardEntries, protocol.AwardEntry{
+					TemplateID: uint32(id),
+					Count:      int32(qty),
+				})
+			}
+			if err := syncInventoryDeltaTx(ctx, q, profileID, before, items); err != nil {
+				return err
+			}
+			items = pruneZeroItems(items)
+			frames = append(frames, bagDeltaFrames(before, items, []uint32{3, 5})...)
+			frames = append(frames, protocol.EncodeSettleAward(11, awardEntries))
 
 		default:
 			return errors.New("yêu cầu trợ thủ không được hỗ trợ")
@@ -702,33 +779,67 @@ func uint8Val(v int) int16 {
 	return int16(v)
 }
 
-// GetActiveBoosterScore returns the combat score of the active equipped booster for the profile,
-// matching Python server/app/economy/boosters.py::score().
-func GetActiveBoosterScore(ctx context.Context, q *sqlcdb.Queries, cat *gamedata.Catalog, profileID int64) (int, error) {
+// ActiveBoosterBrief summarizes the equipped booster item and combat score for room/battle briefs.
+type ActiveBoosterBrief struct {
+	TemplateID int
+	Level      int
+	Rank       int
+	UpLevel    int
+	UpCost     int
+	RankCost   int
+	Score      int
+	Attrs      BoosterAttrs
+}
+
+// GetActiveBoosterBrief returns the equipped booster template, progression fields, and combat score.
+func GetActiveBoosterBrief(ctx context.Context, q *sqlcdb.Queries, cat *gamedata.Catalog, profileID int64) (ActiveBoosterBrief, error) {
 	bp, err := q.GetBoosterProfile(ctx, profileID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, nil
+			return ActiveBoosterBrief{}, nil
 		}
-		return 0, err
+		return ActiveBoosterBrief{}, err
 	}
 	if bp.ActiveUuid == "" {
-		return 0, nil
+		return ActiveBoosterBrief{}, nil
 	}
 	items, err := q.ListInventoryItemsByProfile(ctx, profileID)
 	if err != nil {
-		return 0, err
+		return ActiveBoosterBrief{}, err
 	}
 	for _, it := range items {
 		if it.Container == 5 && it.Uuid == bp.ActiveUuid && it.Count > 0 {
-			attrs, err := ComputeBoosterAttributes(cat, it)
-			if err != nil {
-				return 0, err
+			var attrs BoosterAttrs
+			if cat != nil {
+				var err error
+				attrs, err = ComputeBoosterAttributes(cat, it)
+				if err != nil {
+					return ActiveBoosterBrief{}, err
+				}
 			}
-			return attrs.Score, nil
+			return ActiveBoosterBrief{
+				TemplateID: int(it.TemplateID),
+				Level:      int(it.Level),
+				Rank:       int(it.Rank),
+				UpLevel:    int(it.UpLevel),
+				UpCost:     int(it.UpCost),
+				RankCost:   int(it.RankCost),
+				Score:      attrs.Score,
+				Attrs:      attrs,
+			}, nil
 		}
 	}
-	return 0, nil
+	return ActiveBoosterBrief{}, nil
+}
+
+// GetActiveBoosterScore returns the combat score of the active equipped booster for the profile,
+// matching Python server/app/economy/boosters.py::score().
+func GetActiveBoosterScore(ctx context.Context, q *sqlcdb.Queries, cat *gamedata.Catalog, profileID int64) (int, error) {
+	brief, err := GetActiveBoosterBrief(ctx, q, cat, profileID)
+	if err != nil {
+		return 0, err
+	}
+	return brief.Score, nil
 }
 
 // EnsureBoosterStarter grants the starter booster (4440004 lvl 1) and 10x exp chips (3700002)
@@ -871,6 +982,91 @@ func grantBoosterItem(cat *gamedata.Catalog, items *[]sqlcdb.InventoryItem, prof
 	return nil
 }
 
+var splitDescRegexp = regexp.MustCompile(`(\d+)~(\d+)个H(\d+)型AI残片`)
+
+func splitBoosterReward(itemRow, boosterRow gamedata.Row, rngIntN func(n int) int) (int, int) {
+	minQty, maxQty, tier := 1, 2, 0
+	if m := splitDescRegexp.FindStringSubmatch(itemRow["szDesc"]); len(m) == 4 {
+		minQty = atoiDef(m[1])
+		maxQty = atoiDef(m[2])
+		tier = atoiDef(m[3])
+	}
+	if tier <= 0 {
+		apt := atoiDef(boosterRow["nAptitude"])
+		switch {
+		case apt >= 45:
+			tier = 9
+		case apt >= 40:
+			tier = 8
+		case apt >= 35:
+			tier = 7
+		case apt >= 30:
+			tier = 6
+		case apt >= 25:
+			tier = 5
+		case apt >= 20:
+			tier = 4
+		case apt >= 15:
+			tier = 3
+		case apt >= 10:
+			tier = 2
+		default:
+			tier = 1
+		}
+	}
+	if tier < 1 {
+		tier = 1
+	} else if tier > 9 {
+		tier = 9
+	}
+	if minQty < 1 {
+		minQty = 1
+	}
+	if maxQty < minQty {
+		maxQty = minQty
+	}
+	qty := minQty
+	if maxQty > minQty {
+		qty += rngIntN(maxQty - minQty + 1)
+	}
+	return 4030000 + tier, qty
+}
+
+func syncInventoryDeltaTx(ctx context.Context, q *sqlcdb.Queries, profileID int64, before, after []sqlcdb.InventoryItem) error {
+	beforeMap := make(map[string]sqlcdb.InventoryItem, len(before))
+	for _, b := range before {
+		beforeMap[b.Uuid] = b
+	}
+	for i := range after {
+		it := after[i]
+		if old, ok := beforeMap[it.Uuid]; ok {
+			if old != it {
+				if err := persistItemMutation(ctx, q, profileID, &it); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if it.Count <= 0 {
+			continue
+		}
+		if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  profileID,
+			Container:  it.Container,
+			Uuid:       it.Uuid,
+			TemplateID: it.TemplateID,
+			ExtFlag:    it.ExtFlag,
+			Count:      it.Count,
+			CreateTime: it.CreateTime,
+			SlotNo:     it.SlotNo,
+			Level:      it.Level,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var boosterFlatFields = map[string][]string{
 	"hp":          {"iHp"},
 	"attack":      {"iAttack", "iEgAtk"},
@@ -899,4 +1095,43 @@ func ApplyBoosterFlat(stats map[string]*apd.Decimal, attrs BoosterAttrs) {
 			stats[f] = &sum
 		}
 	}
+}
+
+// ApplyBoosterFlatRow applies PvE flat booster attribute bonuses to a gamedata.Row stats map in place,
+// matching server/app/economy/boosters.py::apply_flat.
+func ApplyBoosterFlatRow(dc *pycompat.DecimalContext, stats gamedata.Row, attrs BoosterAttrs) gamedata.Row {
+	if stats == nil {
+		return nil
+	}
+	if dc == nil {
+		dc = pycompat.NewDecimalContext()
+	}
+	statVals := map[string]int{
+		"hp":          attrs.HP,
+		"attack":      attrs.Attack,
+		"armor":       attrs.Armor,
+		"penetration": attrs.Penetration,
+	}
+	for name, fields := range boosterFlatFields {
+		v := statVals[name]
+		if v == 0 {
+			continue
+		}
+		val := pycompat.DecimalFromInt(int64(v))
+		for _, f := range fields {
+			curStr := stats[f]
+			if curStr == "" {
+				curStr = "0"
+			}
+			cur, err := pycompat.ParseDecimal(curStr)
+			if err != nil {
+				continue
+			}
+			var sum apd.Decimal
+			if err := dc.Add(&sum, cur, val); err == nil {
+				stats[f] = pycompat.FormatString(&sum)
+			}
+		}
+	}
+	return stats
 }

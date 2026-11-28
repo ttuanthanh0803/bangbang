@@ -416,10 +416,11 @@ type BombCartState struct {
 	HP            int64
 	MaxHP         int64
 	Alive         bool
-	Route         []geometry.IntPoint
-	RouteLengths  []float64
-	RouteIndex    int
-	CartSpeed     int
+	Route             []geometry.IntPoint
+	RouteLengths      []float64
+	RouteIndex        int
+	CheckpointReached bool
+	CartSpeed         int
 	Herders       []int
 	Moving        bool
 	MotionStart   geometry.IntPoint
@@ -433,6 +434,7 @@ type BombCartState struct {
 type EscortState struct {
 	Carts     map[int]*BombCartState
 	CartOrder []int
+	BasePct   [3]int
 	Finished  bool
 	Winner    int
 }
@@ -522,6 +524,7 @@ func InstallEscort(carts []*BombCartState) *EscortState {
 	st := &EscortState{
 		Carts:     make(map[int]*BombCartState, len(carts)),
 		CartOrder: make([]int, 0, len(carts)),
+		BasePct:   [3]int{0, 100, 100},
 	}
 	for _, c := range carts {
 		st.Carts[c.ID] = c
@@ -542,6 +545,23 @@ func (e *EscortState) RegisterDeadlines(reg *arena.DeadlineRegistry) {
 	}
 }
 
+// RespawnPoint returns the cart's respawn position (route[1] once the first
+// checkpoint tower is reached, otherwise Spawn).
+func (c *BombCartState) RespawnPoint() geometry.IntPoint {
+	if c.CheckpointReached && len(c.Route) > 2 {
+		return c.Route[1]
+	}
+	return c.Spawn
+}
+
+// RespawnRouteIndex returns the route segment index to resume from on respawn.
+func (c *BombCartState) RespawnRouteIndex() int {
+	if c.CheckpointReached && len(c.Route) > 2 {
+		return 2
+	}
+	return 1
+}
+
 // DestroyCart marks a bomb cart destroyed and schedules its 10-second respawn.
 func (e *EscortState) DestroyCart(cartID int, nowMS int64) {
 	cart, ok := e.Carts[cartID]
@@ -552,8 +572,8 @@ func (e *EscortState) DestroyCart(cartID int, nowMS int64) {
 	cart.HP = 0
 	cart.Moving = false
 	cart.CartSpeed = 0
-	cart.Position = cart.Spawn
-	cart.RouteIndex = 1
+	cart.Position = cart.RespawnPoint()
+	cart.RouteIndex = cart.RespawnRouteIndex()
 	cart.Herders = nil
 	cart.MotionStartAt.Clear()
 	cart.MotionEndAt.Clear()
@@ -571,8 +591,8 @@ func TickEscort(e *EscortState, actors []MapModeActor, nowMS int64) bool {
 			if cart.RespawnAt.Due(nowMS) {
 				cart.Alive = true
 				cart.HP = cart.MaxHP
-				cart.Position = cart.Spawn
-				cart.RouteIndex = 1
+				cart.Position = cart.RespawnPoint()
+				cart.RouteIndex = cart.RespawnRouteIndex()
 				cart.Moving = false
 				cart.CartSpeed = 0
 				cart.RespawnAt.Clear()
@@ -585,6 +605,9 @@ func TickEscort(e *EscortState, actors []MapModeActor, nowMS int64) bool {
 			cart.MotionStartAt.Clear()
 			cart.MotionEndAt.Clear()
 			cart.RouteIndex++
+			if cart.RouteIndex >= 2 {
+				cart.CheckpointReached = true
+			}
 		}
 		if cart.RouteIndex >= len(cart.Route) {
 			e.Finished = true

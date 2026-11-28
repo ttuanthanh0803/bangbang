@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,7 +43,7 @@ func handleGuildHTTP(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool,
 		clk = clock.NewReal()
 	}
 	if name == "goodsshopquickquery.php" {
-		rawXML := buildGuildQuickShopXML(qs, clk.Now().Unix())
+		rawXML := economy.BuildQuickShopXML(catalog, qs, clk.Now().Unix())
 		writeRaw(w, http.StatusOK, "application/xml; charset=utf-8", rawXML)
 		return
 	}
@@ -236,38 +234,6 @@ func writeGuildFallback(w http.ResponseWriter, name string) {
 	default:
 		writeRaw(w, http.StatusOK, "application/json; charset=utf-8", nil)
 	}
-}
-
-func buildGuildQuickShopXML(qs url.Values, nowSec int64) []byte {
-	ident, _ := strconv.Atoi(qs.Get("tid"))
-	isCard := ident == economy.GuildCardCreateID || ident == economy.GuildCardRenameID || ident == economy.GuildCardRenameTeamID
-	isDonate := ident == economy.GuildDonationItem
-	amount := 0
-	if isCard || isDonate {
-		amount = 1
-	}
-	var b strings.Builder
-	b.WriteString(xml.Header)
-	fmt.Fprintf(&b, `<query amount="%d" cur_time="%d">`, amount, nowSec)
-	if amount == 1 {
-		coinType := 2
-		price1 := economy.GuildCardPrice
-		coinType2 := 0
-		price21 := 0
-		if isDonate {
-			coinType = 1
-			price1 = 1
-			coinType2 = 2
-			price21 = 100
-		}
-		fmt.Fprintf(
-			&b,
-			`<row goods_id="%d" first_label="100" second_label="0" goods_type="4" template_oid="%d" limit_level="0" vip_level="0" count_1="0" count_2="0" count_3="0" coin_type="%d" price1="%d" price2="0" price3="0" coin_type2="%d" price2_1="%d" price2_2="0" price2_3="0" is_new="0" is_hot="0" is_agio="0" is_limit_time="0" is_limit_count="0" can_use_gift="0" slot_no="0" goods_uuid="guild-goods-%d" />`,
-			economy.GuildGoodsBase+ident, ident, coinType, price1, coinType2, price21, ident,
-		)
-	}
-	b.WriteString(`</query>`)
-	return []byte(b.String())
 }
 
 func buildGuildListRow(ctx context.Context, q *sqlcdb.Queries, catalog *gamedata.Catalog, g sqlcdb.Guild) map[string]any {

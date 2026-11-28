@@ -84,7 +84,7 @@ func TestDarkKnightSlot0RejectStealthCDRPoisonSpaceStealthAndRChannel(t *testing
 		t.Fatalf("rejected slot 0 should be no-op")
 	}
 
-	// E (slot 1) enters stealth (305202); breaking stealth via R (slot 10) starts 6400ms CDR (8000*0.8) on slot 1, and R starts 4800ms CDR (6000*0.8).
+	// E (slot 1) enters stealth (305202); casting R (slot 10) preserves E stealth and starts 4800ms CDR (6000*0.8) on R.
 	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
 		SceneID: ar.SceneID, Slot: 1, DX: 444, DY: 612,
 	}), now+20)
@@ -94,12 +94,11 @@ func TestDarkKnightSlot0RejectStealthCDRPoisonSpaceStealthAndRChannel(t *testing
 	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
 		SceneID: ar.SceneID, Slot: 10, DX: 564, DY: 612,
 	}), now+30)
-	if p1.HasBuff(305202, now+30) || !p1.Behavior.(interface{ IsReady() bool }).IsReady() {
-		t.Fatalf("expected R to break E stealth and enter channel (IsReady)")
+	if !p1.HasBuff(305202, now+30) || !p1.Behavior.(interface{ IsReady() bool }).IsReady() {
+		t.Fatalf("expected R to preserve E stealth and enter channel (IsReady)")
 	}
-	if p1.CooldownEnd(1) != now+30+6400 || p1.CooldownEnd(10) != now+30+4800 {
-		t.Fatalf("unexpected CDR cooldowns: slot1=%d (want %d) slot10=%d (want %d)",
-			p1.CooldownEnd(1), now+30+6400, p1.CooldownEnd(10), now+30+4800)
+	if p1.CooldownEnd(10) != now+30+4800 {
+		t.Fatalf("unexpected CDR cooldown for slot10=%d (want %d)", p1.CooldownEnd(10), now+30+4800)
 	}
 	darkKnightAdvanceTo(ar, fc, now+1100)
 	if p1.Behavior.(interface{ IsReady() bool }).IsReady() || !p2.HasBuff(305112, now+1100) {

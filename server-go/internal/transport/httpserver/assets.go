@@ -181,10 +181,21 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fallback for missing pet apparatus SWFs in offline bundles so TankComponentsExhibitLoader
+	// does not stall on 404 and hide both the player's tank and pet in battle.
+	if s.wwwDir != "" && strings.HasPrefix(cleaned, "/rez/zh_CN/tank/apparatus/") && strings.HasSuffix(strings.ToLower(cleaned), ".swf") {
+		fallbackApp := filepath.Join(absRoot, "rez", "zh_CN", "tank", "apparatus", "14632df61753a07b9d7eedc13d3510de.swf")
+		if info, statErr := os.Stat(fallbackApp); statErr == nil && !info.IsDir() {
+			http.ServeFile(w, r, fallbackApp)
+			return
+		}
+	}
+
 	if s.wwwDir == "" && s.r2URL == "" && s.fallbackURL == "" {
 		http.NotFound(w, r)
 		return
 	}
+	s.logger.Debug("asset not found", slog.String("path", cleaned))
 	http.NotFound(w, r)
 }
 

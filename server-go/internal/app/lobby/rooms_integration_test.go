@@ -252,7 +252,47 @@ func TestTwoAccountsFullRoomPrebattleAndLoadingBarrierViaWS(t *testing.T) {
 		t.Fatal(err)
 	}
 	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	alphaJoinFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	var sawRoomAdd bool
+	for _, fr := range alphaJoinFrames {
+		if fr.MsgID == protocol.MsgSNotifyRoomAdd {
+			if len(fr.Payload) < 5 {
+				t.Fatalf("S1702 payload too short: %d", len(fr.Payload))
+			}
+			if gotID := int64(binary.LittleEndian.Uint32(fr.Payload[:4])); gotID != beta.profileID {
+				t.Fatalf("S1702 CharBrief acctID = %d, want %d", gotID, beta.profileID)
+			}
+			if gotObs := fr.Payload[len(fr.Payload)-1]; gotObs != 0 {
+				t.Fatalf("S1702 isObserver = %d, want 0", gotObs)
+			}
+			sawRoomAdd = true
+		}
+	}
+	if !sawRoomAdd {
+		t.Fatal("alpha did not receive S1702 MsgSNotifyRoomAdd before S1700 when beta joined")
+	}
+
+	// 3b. Flash RoomTool.syncRoomDelay sends C605(sceneID=0, acctID, delay=28, loaded=0) in waiting room:
+	// server must broadcast S1710 (MsgSLoadedRate) with delay=28, loaded=0 and NO MsgSTip error.
+	wSync := protocol.NewWriter(16)
+	wSync.WriteU32(0)
+	wSync.WriteU32(uint32(alpha.profileID))
+	wSync.WriteU32(28)
+	wSync.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomLoadProgress, wSync.Bytes()))
+	syncFramesA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSLoadedRate)
+	for _, fr := range syncFramesA {
+		if fr.MsgID == protocol.MsgSTip {
+			t.Fatalf("unexpected MsgSTip on C605 waiting-room ping sync")
+		}
+	}
+	s1710 := syncFramesA[len(syncFramesA)-1].Payload
+	if binary.LittleEndian.Uint32(s1710[0:4]) != uint32(alpha.profileID) ||
+		binary.LittleEndian.Uint32(s1710[4:8]) != 28 ||
+		binary.LittleEndian.Uint32(s1710[8:12]) != 0 {
+		t.Fatalf("unexpected S1710 payload for room ping sync: %x", s1710)
+	}
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSLoadedRate)
 
 	// 3. Beta readies up (C602 op=2), Alpha begins selection (C602 op=24) -> both receive S1721.
 	wReady := protocol.NewWriter(5)
@@ -711,7 +751,1079 @@ func TestRoomLeaveAfterBattleExitS1707(t *testing.T) {
 	_ = rd
 }
 
+func TestPostBattleScoreboardSuppressesS1700UntilC613Exit(t *testing.T) {
+	t.Parallel()
+	_, _, lobbySvc, _, srv, clk := setupRoomsTestServer(t)
+	fakeClk := clk.(*clock.FakeClock)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "post_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "post_beta", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+
+	// 1. Create custom room (MapID 19), Beta joins, Beta readies, Alpha starts selection, both lock & load.
+	wCreate := protocol.NewWriter(16)
+	wCreate.WriteU8(1)
+	wCreate.WriteU8(1)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Scoreboard Test Room")
+	wCreate.WriteU32(0)
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	rd, ok := lobbySvc.RoomHub().RoomFor(alpha.profileID)
+	if !ok {
+		t.Fatal("expected alpha room to exist")
+	}
+
+	joinFrame, _ := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "join", "request_id": "beta-join", "code": rd.View.Code, "camp": 2,
+	})
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, joinFrame); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	alphaJoinFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	var sawRoomAdd bool
+	for _, fr := range alphaJoinFrames {
+		if fr.MsgID == protocol.MsgSNotifyRoomAdd {
+			if len(fr.Payload) < 5 {
+				t.Fatalf("S1702 payload too short: %d", len(fr.Payload))
+			}
+			if gotID := int64(binary.LittleEndian.Uint32(fr.Payload[:4])); gotID != beta.profileID {
+				t.Fatalf("S1702 CharBrief acctID = %d, want %d", gotID, beta.profileID)
+			}
+			if gotObs := fr.Payload[len(fr.Payload)-1]; gotObs != 0 {
+				t.Fatalf("S1702 isObserver = %d, want 0", gotObs)
+			}
+			sawRoomAdd = true
+		}
+	}
+	if !sawRoomAdd {
+		t.Fatal("alpha did not receive S1702 MsgSNotifyRoomAdd before S1700 when beta joined")
+	}
+
+	// 3b. Flash RoomTool.syncRoomDelay sends C605(sceneID=0, acctID, delay=28, loaded=0) in waiting room:
+	// server must broadcast S1710 (MsgSLoadedRate) with delay=28, loaded=0 and NO MsgSTip error.
+	wSync := protocol.NewWriter(16)
+	wSync.WriteU32(0)
+	wSync.WriteU32(uint32(alpha.profileID))
+	wSync.WriteU32(28)
+	wSync.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomLoadProgress, wSync.Bytes()))
+	syncFramesA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSLoadedRate)
+	for _, fr := range syncFramesA {
+		if fr.MsgID == protocol.MsgSTip {
+			t.Fatalf("unexpected MsgSTip on C605 waiting-room ping sync")
+		}
+	}
+	s1710 := syncFramesA[len(syncFramesA)-1].Payload
+	if binary.LittleEndian.Uint32(s1710[0:4]) != uint32(alpha.profileID) ||
+		binary.LittleEndian.Uint32(s1710[4:8]) != 28 ||
+		binary.LittleEndian.Uint32(s1710[8:12]) != 0 {
+		t.Fatalf("unexpected S1710 payload for room ping sync: %x", s1710)
+	}
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSLoadedRate)
+
+	wReady := protocol.NewWriter(5)
+	wReady.WriteU8(2)
+	wReady.WriteU32(uint32(beta.profileID))
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	wStart := protocol.NewWriter(5)
+	wStart.WriteU8(24)
+	wStart.WriteU32(uint32(alpha.profileID))
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPrebattlePair)
+
+	wLock := protocol.NewWriter(4)
+	wLock.WriteU32(rd.View.RoomID)
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	startA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSStartGame)
+	sceneID := binary.LittleEndian.Uint32(startA[len(startA)-1].Payload[0:4])
+
+	w552 := protocol.NewWriter(4)
+	w552.WriteU32(sceneID)
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleScene)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleScene)
+
+	// 2. Advance fake clock past match duration so the shared match finishes naturally with S1708.
+	fakeClk.Advance(10 * time.Minute)
+	settleA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleSettlement)
+	settleB := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleSettlement)
+
+	// Flush any trailing frames via Ping/Pong and assert NO S1700, S1707, or S1017 were sent prematurely.
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPing, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPing, nil)); err != nil {
+		t.Fatal(err)
+	}
+	settleA = append(settleA, readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPingReply)...)
+	settleB = append(settleB, readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPingReply)...)
+	for _, fr := range settleA {
+		if fr.MsgID == protocol.MsgSEnterRoomOK || fr.MsgID == protocol.MsgSLeaveBattle || fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatalf("alpha received premature frame %d before C613 exit", fr.MsgID)
+		}
+	}
+	for _, fr := range settleB {
+		if fr.MsgID == protocol.MsgSEnterRoomOK || fr.MsgID == protocol.MsgSLeaveBattle || fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatalf("beta received premature frame %d before C613 exit", fr.MsgID)
+		}
+	}
+
+	// 3. Beta clicks "Quay lại" (C613 BE_T_BACK=2) -> Beta gets S1707 (with sceneID) + S1700, NOT S1017.
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{2})); err != nil {
+		t.Fatal(err)
+	}
+	betaExitFrames := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	var betaSaw1707 bool
+	for _, fr := range betaExitFrames {
+		if fr.MsgID == protocol.MsgSLeaveBattle {
+			if len(fr.Payload) >= 8 && binary.LittleEndian.Uint32(fr.Payload[4:8]) == sceneID {
+				betaSaw1707 = true
+			}
+		}
+		if fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatal("beta received unexpected S1017 on C613 BE_T_BACK")
+		}
+	}
+	if !betaSaw1707 {
+		t.Fatalf("beta missing S1707 with sceneID=%d on C613 BE_T_BACK", sceneID)
+	}
+
+	// 4. Beta toggles Ready in waiting room -> Alpha (still viewing scoreboard) must STILL not receive S1700.
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPing, nil)); err != nil {
+		t.Fatal(err)
+	}
+	alphaWhileViewing := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPingReply)
+	for _, fr := range alphaWhileViewing {
+		if fr.MsgID == protocol.MsgSEnterRoomOK {
+			t.Fatal("alpha received S1700 while still viewing post-battle scoreboard after beta readied")
+		}
+	}
+
+	// 5. Alpha now clicks "Quay lại" (C613 BE_T_BACK=2) -> Alpha gets S1707 (with sceneID) + S1700, NOT S1017.
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{2})); err != nil {
+		t.Fatal(err)
+	}
+	alphaExitFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	var alphaSaw1707 bool
+	for _, fr := range alphaExitFrames {
+		if fr.MsgID == protocol.MsgSLeaveBattle {
+			if len(fr.Payload) >= 8 && binary.LittleEndian.Uint32(fr.Payload[4:8]) == sceneID {
+				alphaSaw1707 = true
+			}
+		}
+		if fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatal("alpha received unexpected S1017 on C613 BE_T_BACK")
+		}
+	}
+	if !alphaSaw1707 {
+		t.Fatalf("alpha missing S1707 with sceneID=%d on C613 BE_T_BACK", sceneID)
+	}
+
+	// 6. Leave casual room, then verify Ranked post-battle C613 returns S1707 + S1017 (not S1700) and detaches.
+	wLeave := protocol.NewWriter(5)
+	wLeave.WriteU8(1)
+	wLeave.WriteU32(0xFFFFFFFF)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeave.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeave.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSRoomOp)
+
+	q1Frame, _ := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "rank_queue", "request_id": "rq-post-1",
+	})
+	q2Frame, _ := protocol.EncodeRoomsV1Frame(protocol.MsgCRoomsV1Request, map[string]any{
+		"v": 1, "action": "rank_queue", "request_id": "rq-post-2",
+	})
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, q1Frame); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomsV1Reply)
+	if err := beta.ws.Write(ctx, websocket.MessageBinary, q2Frame); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPrebattlePair)
+
+	rdRank, ok := lobbySvc.RoomHub().RoomFor(alpha.profileID)
+	if !ok || !rdRank.View.Ranked {
+		t.Fatal("expected ranked room")
+	}
+	wRankLock := protocol.NewWriter(4)
+	wRankLock.WriteU32(rdRank.View.RoomID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wRankLock.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wRankLock.Bytes()))
+	rankStartA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSStartGame)
+	rankSceneID := binary.LittleEndian.Uint32(rankStartA[len(rankStartA)-1].Payload[0:4])
+
+	wRank552 := protocol.NewWriter(4)
+	wRank552.WriteU32(rankSceneID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, wRank552.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, wRank552.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleScene)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleScene)
+
+	fakeClk.Advance(10 * time.Minute)
+	rankSettleA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRankAttrUpdate)
+	var rankSaw1708 bool
+	for _, fr := range rankSettleA {
+		if fr.MsgID == protocol.MsgSBattleSettlement {
+			rankSaw1708 = true
+		}
+		if fr.MsgID == protocol.MsgSEnterRoomOK || fr.MsgID == protocol.MsgSLeaveBattle || fr.MsgID == protocol.MsgSReturnLobby {
+			t.Fatalf("alpha received premature ranked frame %d before C613", fr.MsgID)
+		}
+	}
+	if !rankSaw1708 {
+		t.Fatal("alpha missing S1708 on ranked match finish")
+	}
+
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{2})); err != nil {
+		t.Fatal(err)
+	}
+	rankExitA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSReturnLobby)
+	var rankSaw1707 bool
+	for _, fr := range rankExitA {
+		if fr.MsgID == protocol.MsgSLeaveBattle {
+			if len(fr.Payload) >= 8 && binary.LittleEndian.Uint32(fr.Payload[4:8]) == rankSceneID {
+				rankSaw1707 = true
+			}
+		}
+		if fr.MsgID == protocol.MsgSEnterRoomOK {
+			t.Fatal("alpha received unexpected S1700 on ranked C613 exit")
+		}
+	}
+	if !rankSaw1707 {
+		t.Fatalf("alpha missing S1707 with rankSceneID=%d on ranked C613 exit", rankSceneID)
+	}
+	if _, stillInRoom := lobbySvc.RoomHub().RoomFor(alpha.profileID); stillInRoom {
+		t.Fatal("expected alpha to be detached from ephemeral ranked room after C613 exit")
+	}
+}
+
+func TestPrimaryTankInLobbyAndRejectedDuringPrebattle(t *testing.T) {
+	t.Parallel()
+	pool, _, _, _, srv, _ := setupRoomsTestServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := connectGateAccount(t, ctx, srv.URL, "primary_lobby_player", "password123")
+	defer func() { _ = client.ws.CloseNow() }()
+
+	q := sqlcdb.New(pool)
+	profBefore, err := q.GetProfileByID(ctx, client.profileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	garage, err := q.ListGarageTanksByProfile(ctx, client.profileID)
+	if err != nil || len(garage) < 2 {
+		t.Fatalf("expected starter garage to contain >=2 tanks, got %d (err=%v)", len(garage), err)
+	}
+	var altTank sqlcdb.GarageTank
+	for _, g := range garage {
+		if g.Uuid != profBefore.SelectedTankUuid && g.ContType == 0 {
+			altTank = g
+			break
+		}
+	}
+	if altTank.Uuid == "" {
+		t.Fatal("failed to find alternate tank in starter garage")
+	}
+
+	// 1. In lobby (not in any room): C200 MsgCPrimaryTank must succeed and send S1151 (op=8).
+	w200 := protocol.NewWriter(len(altTank.Uuid) + 2)
+	w200.WritePString(altTank.Uuid)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrimaryTank, w200.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	frames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSTankUpdate)
+	var sawNewTankUpdate bool
+	for _, fr := range frames {
+		if fr.MsgID == protocol.MsgSTip {
+			t.Fatalf("unexpected tip in lobby for C200: %x", fr.Payload)
+		}
+		if fr.MsgID == protocol.MsgSTankUpdate {
+			sawNewTankUpdate = true
+		}
+	}
+	if !sawNewTankUpdate {
+		t.Fatal("expected S1151 MsgSTankUpdate after C200 in lobby")
+	}
+	profAfter, err := q.GetProfileByID(ctx, client.profileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profAfter.SelectedTankUuid != altTank.Uuid {
+		t.Fatalf("SelectedTankUuid = %q, want %q", profAfter.SelectedTankUuid, altTank.Uuid)
+	}
+
+	// 2. Enter a room and start prebattle selection (PhaseSelecting): C200 must be rejected with tip.
+	wCreate := protocol.NewWriter(16)
+	wCreate.WriteU8(1)
+	wCreate.WriteU8(1)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Primary Test Room")
+	wCreate.WriteU32(0)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSEnterRoomOK)
+
+	wStart := protocol.NewWriter(5)
+	wStart.WriteU8(24)
+	wStart.WriteU32(uint32(client.profileID))
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSPrebattlePair)
+
+	w200Pre := protocol.NewWriter(len(profBefore.SelectedTankUuid) + 2)
+	w200Pre.WritePString(profBefore.SelectedTankUuid)
+	if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrimaryTank, w200Pre.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	tipFrames := readFramesUntil(t, ctx, client.ws, client.dec, protocol.MsgSTip)
+	tipPayload := tipFrames[len(tipFrames)-1].Payload
+	tr := protocol.NewReader(tipPayload)
+	_, _ = tr.ReadU32()
+	_, _ = tr.ReadI32()
+	_, _ = tr.ReadU16()
+	msg, err := tr.ReadPString()
+	if err != nil {
+		t.Fatalf("decode tip: %v", err)
+	}
+	if msg != "Hãy chọn xe trong màn chọn trước trận." {
+		t.Fatalf("tip message = %q, want %q", msg, "Hãy chọn xe trong màn chọn trước trận.")
+	}
+}
+
+func TestFreelyRoomMapSelectPasswordCampSwitchAndZeroRewards(t *testing.T) {
+	t.Parallel()
+	pool, catalog, lobbySvc, _, srv, clk := setupRoomsTestServer(t)
+	fakeClk := clk.(*clock.FakeClock)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Verify all 22 supported PvP maps load cleanly against the real catalog.
+	for _, info := range rooms.SupportedPvPMaps() {
+		if _, err := catalog.TableRow("MapTemplate_table.xml", map[string]string{"nMapId": fmt.Sprintf("%d", info.MapID)}); err != nil {
+			t.Fatalf("MapTemplate missing supported PvP map %d (%s): %v", info.MapID, info.ModeKey, err)
+		}
+	}
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "freely_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "freely_beta", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+
+	// 1. Alpha creates a ROOM_FREELY (1) room with Random Map (0) and password 4321.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(1)    // ROOM_FREELY
+	wCreate.WriteU8(0)    // MODE_RANDOM
+	wCreate.WriteU32(0)   // RANDOM_MAP_ID
+	wCreate.WriteU32(4321) // password
+	wCreate.WritePString("Tu Do Test")
+	wCreate.WriteU32(0)
+	if err := alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	createFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	s1700 := createFrames[len(createFrames)-1].Payload
+	if gotMax := s1700[8]; gotMax != 10 {
+		t.Fatalf("ROOM_FREELY S1700 MaxNum = %d, want 10", gotMax)
+	}
+	if gotPass := binary.LittleEndian.Uint32(s1700[11:15]); gotPass != 4321 {
+		t.Fatalf("ROOM_FREELY S1700 Password = %d, want 4321", gotPass)
+	}
+	rd, ok := lobbySvc.RoomHub().RoomFor(alpha.profileID)
+	if !ok || rd.View.RoomType != 1 || rd.View.MapID != 0 {
+		t.Fatalf("unexpected ROOM_FREELY state: ok=%v view=%+v", ok, rd.View)
+	}
+
+	// 2. Beta lists hall with C607 type=2 (Flash unified So Tài hall MUST see ROOM_FREELY room with respType=2), and type=1 ALSO sees it.
+	hall2 := protocol.NewWriter(5)
+	hall2.WriteU8(2)
+	hall2.WriteI32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallDisplay, hall2.Bytes()))
+	h2Frames := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSHallDisplayList)
+	if cnt := binary.LittleEndian.Uint16(h2Frames[len(h2Frames)-1].Payload[0:2]); cnt != 1 {
+		t.Fatalf("C607(type=2) saw %d rooms, want 1", cnt)
+	}
+
+	hall1 := protocol.NewWriter(5)
+	hall1.WriteU8(1)
+	hall1.WriteI32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallDisplay, hall1.Bytes()))
+	h1Frames := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSHallDisplayList)
+	if cnt := binary.LittleEndian.Uint16(h1Frames[len(h1Frames)-1].Payload[0:2]); cnt != 1 {
+		t.Fatalf("C607(type=1) saw %d rooms, want 1", cnt)
+	}
+
+	// 3. Beta tries joining without password -> S1729 prompt, then joins with password 4321.
+	wJoinNoPass := protocol.NewWriter(18)
+	wJoinNoPass.WriteU32(rd.View.RoomID)
+	wJoinNoPass.WriteU8(1)
+	wJoinNoPass.WriteU8(0)
+	wJoinNoPass.WriteU32(0)
+	wJoinNoPass.WriteU32(0)
+	wJoinNoPass.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoinNoPass.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSNeedRoomPassword)
+
+	wJoinPass := protocol.NewWriter(18)
+	wJoinPass.WriteU32(rd.View.RoomID)
+	wJoinPass.WriteU8(1)
+	wJoinPass.WriteU8(0)
+	wJoinPass.WriteU32(0)
+	wJoinPass.WriteU32(4321)
+	wJoinPass.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoinPass.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	alphaJoinFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	var sawRoomAdd bool
+	for _, fr := range alphaJoinFrames {
+		if fr.MsgID == protocol.MsgSNotifyRoomAdd {
+			if len(fr.Payload) < 5 {
+				t.Fatalf("S1702 payload too short: %d", len(fr.Payload))
+			}
+			if gotID := int64(binary.LittleEndian.Uint32(fr.Payload[:4])); gotID != beta.profileID {
+				t.Fatalf("S1702 CharBrief acctID = %d, want %d", gotID, beta.profileID)
+			}
+			if gotObs := fr.Payload[len(fr.Payload)-1]; gotObs != 0 {
+				t.Fatalf("S1702 isObserver = %d, want 0", gotObs)
+			}
+			sawRoomAdd = true
+		}
+	}
+	if !sawRoomAdd {
+		t.Fatal("alpha did not receive S1702 MsgSNotifyRoomAdd before S1700 when beta joined")
+	}
+
+	// 3b. Flash RoomTool.syncRoomDelay sends C605(sceneID=0, acctID, delay=28, loaded=0) in waiting room:
+	// server must broadcast S1710 (MsgSLoadedRate) with delay=28, loaded=0 and NO MsgSTip error.
+	wSync := protocol.NewWriter(16)
+	wSync.WriteU32(0)
+	wSync.WriteU32(uint32(alpha.profileID))
+	wSync.WriteU32(28)
+	wSync.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomLoadProgress, wSync.Bytes()))
+	syncFramesA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSLoadedRate)
+	for _, fr := range syncFramesA {
+		if fr.MsgID == protocol.MsgSTip {
+			t.Fatalf("unexpected MsgSTip on C605 waiting-room ping sync")
+		}
+	}
+	s1710 := syncFramesA[len(syncFramesA)-1].Payload
+	if binary.LittleEndian.Uint32(s1710[0:4]) != uint32(alpha.profileID) ||
+		binary.LittleEndian.Uint32(s1710[4:8]) != 28 ||
+		binary.LittleEndian.Uint32(s1710[8:12]) != 0 {
+		t.Fatalf("unexpected S1710 payload for room ping sync: %x", s1710)
+	}
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSLoadedRate)
+
+	// 4. Alpha switches camp (C602 op=4) -> bot count stays intact and Alpha moves to Camp 2!
+	wCamp := protocol.NewWriter(5)
+	wCamp.WriteU8(4)
+	wCamp.WriteU32(0xFFFFFFFF)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wCamp.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+
+	// 5. Alpha changes map via C603 to map 14 (base_ruins), then back to 0 (Random Map).
+	wMap := protocol.NewWriter(4)
+	wMap.WriteU32(14)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomMap, wMap.Bytes()))
+	mapFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomMap)
+	if gotMap := binary.LittleEndian.Uint32(mapFrames[len(mapFrames)-1].Payload[0:4]); gotMap != 14 {
+		t.Fatalf("S1704 MapID = %d, want 14", gotMap)
+	}
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSRoomMap)
+
+	wMap0 := protocol.NewWriter(4)
+	wMap0.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomMap, wMap0.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomMap)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSRoomMap)
+
+	// 6. Beta readies, Alpha starts -> random PvP map resolved on S1721, both lock & finish -> S1708 roomType=1 and 0 currency delta!
+	q := sqlcdb.New(pool)
+	alphaBefore, _ := q.GetProfileByID(ctx, alpha.profileID)
+	betaBefore, _ := q.GetProfileByID(ctx, beta.profileID)
+
+	wReady := protocol.NewWriter(5)
+	wReady.WriteU8(2)
+	wReady.WriteU32(uint32(beta.profileID))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	wStart := protocol.NewWriter(5)
+	wStart.WriteU8(24)
+	wStart.WriteU32(0xFFFFFFFF)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes()))
+	pairA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPrebattlePair)
+	pairPayload := pairA[len(pairA)-1].Payload
+	if rolledMap := binary.LittleEndian.Uint32(pairPayload[4:8]); rolledMap == 0 {
+		t.Fatal("expected random map to be resolved to non-zero PvP map ID on S1721")
+	}
+
+	wLock := protocol.NewWriter(4)
+	wLock.WriteU32(rd.View.RoomID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	startA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSStartGame)
+	sceneID := binary.LittleEndian.Uint32(startA[len(startA)-1].Payload[0:4])
+
+	w552 := protocol.NewWriter(4)
+	w552.WriteU32(sceneID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleScene)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleScene)
+
+	fakeClk.Advance(16 * time.Minute)
+	settleA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleSettlement)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleSettlement)
+	for _, fr := range settleA {
+		if fr.MsgID == protocol.MsgSSettleAward {
+			t.Fatalf("ROOM_FREELY must not emit S1104 MsgSSettleAward")
+		}
+	}
+	s1708A := settleA[len(settleA)-1].Payload
+	if rt := s1708A[12]; rt != 1 {
+		t.Fatalf("S1708 roomType = %d, want 1 (ROOM_FREELY)", rt)
+	}
+	// Verify STAT_EXP (index 10) == 0 and m_expVec/m_tankExpVec lengths == 0 on first row.
+	if statExp := binary.LittleEndian.Uint32(s1708A[21+10+10*4 : 21+10+11*4]); statExp != 0 {
+		t.Fatalf("ROOM_FREELY STAT_EXP = %d, want 0", statExp)
+	}
+	if expVecLen := binary.LittleEndian.Uint16(s1708A[21+113 : 21+115]); expVecLen != 0 {
+		t.Fatalf("ROOM_FREELY m_expVec len = %d, want 0", expVecLen)
+	}
+
+	alphaAfter, _ := q.GetProfileByID(ctx, alpha.profileID)
+	betaAfter, _ := q.GetProfileByID(ctx, beta.profileID)
+	if alphaAfter.Silver != alphaBefore.Silver || alphaAfter.Gold != alphaBefore.Gold || alphaAfter.Exp != alphaBefore.Exp {
+		t.Fatalf("ROOM_FREELY granted reward to alpha: silver %d->%d, gold %d->%d, exp %d->%d", alphaBefore.Silver, alphaAfter.Silver, alphaBefore.Gold, alphaAfter.Gold, alphaBefore.Exp, alphaAfter.Exp)
+	}
+	if betaAfter.Silver != betaBefore.Silver || betaAfter.Gold != betaBefore.Gold || betaAfter.Exp != betaBefore.Exp {
+		t.Fatalf("ROOM_FREELY granted reward to beta: silver %d->%d, gold %d->%d, exp %d->%d", betaBefore.Silver, betaAfter.Silver, betaBefore.Gold, betaAfter.Gold, betaBefore.Exp, betaAfter.Exp)
+	}
+	alphaItems, _ := q.ListInventoryItemsByProfile(ctx, alpha.profileID)
+	for _, it := range alphaItems {
+		if it.TemplateID == 8000005 {
+			t.Fatalf("ROOM_FREELY must not grant PvP coin item 8000005")
+		}
+	}
+
+	// 7. C613 BE_T_BACK returns both to the 10-slot waiting room with Random Map (0) restored.
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{2}))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{2}))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+}
+
+func TestPvPRandomMatchmakingSoloAndPartyRoomWithRewards(t *testing.T) {
+	t.Parallel()
+	pool, _, lobbySvc, _, srv, clk := setupRoomsTestServer(t)
+	fakeClk := clk.(*clock.FakeClock)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	leader := connectGateAccount(t, ctx, srv.URL, "pvp_leader", "password123")
+	defer func() { _ = leader.ws.CloseNow() }()
+	solo := connectGateAccount(t, ctx, srv.URL, "pvp_solo", "password123")
+	defer func() { _ = solo.ws.CloseNow() }()
+
+	// 1. Both set BattleMode filter to MODE_DEAD (bit 4 = 16) via C559 -> S1521.
+	wMode := protocol.NewWriter(4)
+	wMode.WriteU32(1 << 4)
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSetBattleMode, wMode.Bytes()))
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSetBattleMode, wMode.Bytes()))
+	mL := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSSetBattleMode)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSSetBattleMode)
+	if got := binary.LittleEndian.Uint32(mL[len(mL)-1].Payload[0:4]); got != 16 {
+		t.Fatalf("S1521 modeMask = %d, want 16", got)
+	}
+
+	// 2. Leader creates ROOM_PVP (type=2, reqMode=0) -> inherits saved C559 BattleMode (16), MaxNum=5, 0 bots, C603 map change rejected.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(2)  // ROOM_PVP
+	wCreate.WriteU8(0)  // reqMode=0 inherits saved C559 modeMask (16)
+	wCreate.WriteU32(0) // random
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Party 5")
+	wCreate.WriteU32(0)
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	cFrames := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSEnterRoomOK)
+	if gotMax := cFrames[len(cFrames)-1].Payload[8]; gotMax != 5 {
+		t.Fatalf("ROOM_PVP S1700 MaxNum = %d, want 5", gotMax)
+	}
+	rdParty, ok := lobbySvc.RoomHub().RoomFor(leader.profileID)
+	if !ok || rdParty.View.BotCount != 0 || rdParty.View.MaxPlayers != 5 || rdParty.View.Mode != 16 {
+		t.Fatalf("unexpected ROOM_PVP party room: ok=%v view=%+v", ok, rdParty.View)
+	}
+
+	// Updating C559 inside a PartyRoom emits both S1521 and S1701(op=27 ROPT_BATTLE_MODE).
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCSetBattleMode, wMode.Bytes()))
+	modeFrames := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSRoomOp)
+	if op := modeFrames[len(modeFrames)-1].Payload[0]; op != 27 {
+		t.Fatalf("expected S1701 ROPT_BATTLE_MODE=27 on C559 in PartyRoom, got op=%d", op)
+	}
+
+	wBadMap := protocol.NewWriter(4)
+	wBadMap.WriteU32(19)
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomMap, wBadMap.Bytes()))
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSTip)
+
+	// 3. Solo tests C610([2]) -> S1719, then C611 -> S1720.
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallListLegacy, []byte{2}))
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStartMatch)
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleCancel, nil))
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStopMatch)
+
+	// 4. Leader starts party matchmaking (C610([2])) and Solo starts hall matchmaking (C610([2])) -> immediate match on MODE_DEAD map (30 or 40)!
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallListLegacy, []byte{2}))
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSStartMatch)
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallListLegacy, []byte{2}))
+	pairLeader := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSPrebattlePair)
+	pairSolo := readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSPrebattlePair)
+	rolledMap := binary.LittleEndian.Uint32(pairLeader[len(pairLeader)-1].Payload[4:8])
+	if rolledMap != 30 && rolledMap != 40 {
+		t.Fatalf("expected MODE_DEAD map (30 or 40) from C559 filter, got %d", rolledMap)
+	}
+	if binary.LittleEndian.Uint32(pairSolo[len(pairSolo)-1].Payload[0:4]) != rdParty.View.RoomID {
+		t.Fatal("expected solo player to match into leader's ROOM_PVP session")
+	}
+
+	// 5. Both lock, load, and finish match -> S1708 roomType=2 + S1039 currency reward!
+	q := sqlcdb.New(pool)
+	leaderBefore, _ := q.GetProfileByID(ctx, leader.profileID)
+	soloBefore, _ := q.GetProfileByID(ctx, solo.profileID)
+
+	wLock := protocol.NewWriter(4)
+	wLock.WriteU32(rdParty.View.RoomID)
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	startL := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSStartGame)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStartGame)
+	sceneID := binary.LittleEndian.Uint32(startL[len(startL)-1].Payload[0:4])
+
+	w552 := protocol.NewWriter(4)
+	w552.WriteU32(sceneID)
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSBattleScene)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSBattleScene)
+
+	fakeClk.Advance(5 * time.Minute)
+	settleL := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSInventoryList)
+	settleS := readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSInventoryList)
+	assertPvPSettleAwards := func(name string, frames []protocol.Frame, acctID uint32) {
+		t.Helper()
+		var s1104Idx, s1708Idx, s1100Idx = -1, -1, -1
+		var s1104Payload, s1708Payload []byte
+		for i, fr := range frames {
+			if fr.MsgID == protocol.MsgSSettleAward && s1104Idx == -1 {
+				s1104Idx = i
+				s1104Payload = fr.Payload
+			}
+			if fr.MsgID == protocol.MsgSBattleSettlement {
+				s1708Idx = i
+				s1708Payload = fr.Payload
+			}
+			if fr.MsgID == protocol.MsgSInventoryList {
+				s1100Idx = i
+			}
+		}
+		if s1104Idx == -1 || s1708Idx == -1 || s1104Idx > s1708Idx || s1100Idx == -1 {
+			t.Fatalf("%s: expected S1104 before S1708 and S1100 sync, got s1104Idx=%d s1708Idx=%d s1100Idx=%d", name, s1104Idx, s1708Idx, s1100Idx)
+		}
+		if rt := s1708Payload[12]; rt != 2 {
+			t.Fatalf("%s: S1708 roomType = %d, want 2 (ROOM_PVP)", name, rt)
+		}
+		// S1104: opType(4)=7, cash(4), gift(4), golden(4), glory(4), vecLen(2)=1, type(4)=0, entryLen(2)
+		if opType := binary.LittleEndian.Uint32(s1104Payload[0:4]); opType != 7 {
+			t.Fatalf("%s: S1104 opType = %d, want 7 (ST_PVP_AWARD)", name, opType)
+		}
+		if vecLen := binary.LittleEndian.Uint16(s1104Payload[20:22]); vecLen != 1 {
+			t.Fatalf("%s: S1104 m_settleItemVec len = %d, want 1", name, vecLen)
+		}
+		entryLen := int(binary.LittleEndian.Uint16(s1104Payload[26:28]))
+		if entryLen < 2 {
+			t.Fatalf("%s: S1104 entryLen = %d, want >= 2 (8000005 + materials)", name, entryLen)
+		}
+		gotItems := map[uint32]int32{}
+		for i := 0; i < entryLen; i++ {
+			off := 28 + i*8
+			tid := binary.LittleEndian.Uint32(s1104Payload[off : off+4])
+			cnt := int32(binary.LittleEndian.Uint32(s1104Payload[off+4 : off+8]))
+			gotItems[tid] = cnt
+		}
+		if gotItems[3000001] <= 0 || gotItems[3000051] <= 0 {
+			t.Fatalf("%s: S1104 missing expected PvP material items: %+v", name, gotItems)
+		}
+		// S1708: scan rows starting at offset 21 to find acctID and verify STAT_EXP > 0 + m_bAward==1 + m_expVec/m_tankExpVec > 0.
+		rowCount := int(binary.LittleEndian.Uint16(s1708Payload[19:21]))
+		off := 21
+		foundRow := false
+		for r := 0; r < rowCount; r++ {
+			rowAcct := binary.LittleEndian.Uint32(s1708Payload[off : off+4])
+			statExp := int32(binary.LittleEndian.Uint32(s1708Payload[off+10+10*4 : off+10+11*4]))
+			bAward := s1708Payload[off+106]
+			expLen := int(binary.LittleEndian.Uint16(s1708Payload[off+113 : off+115]))
+			coinOff := off + 115 + expLen*8
+			coinLen := int(binary.LittleEndian.Uint16(s1708Payload[coinOff : coinOff+2]))
+			tankOff := coinOff + 2 + coinLen*8
+			tankLen := int(binary.LittleEndian.Uint16(s1708Payload[tankOff : tankOff+2]))
+			itemOff := tankOff + 2 + tankLen*8
+			itemLen := int(binary.LittleEndian.Uint16(s1708Payload[itemOff : itemOff+2]))
+			if rowAcct == acctID {
+				foundRow = true
+				if statExp <= 0 || bAward != 1 || expLen != 1 {
+					t.Fatalf("%s: S1708 row missing EXP awards: statExp=%d bAward=%d expLen=%d tankLen=%d", name, statExp, bAward, expLen, tankLen)
+				}
+			}
+			off = itemOff + 2 + itemLen*8 + 5
+		}
+		if !foundRow {
+			t.Fatalf("%s: S1708 missing row for acct %d", name, acctID)
+		}
+	}
+	assertPvPSettleAwards("leader", settleL, uint32(leader.profileID))
+	assertPvPSettleAwards("solo", settleS, uint32(solo.profileID))
+
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSCurrencyUpdate)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSCurrencyUpdate)
+
+	leaderAfter, _ := q.GetProfileByID(ctx, leader.profileID)
+	soloAfter, _ := q.GetProfileByID(ctx, solo.profileID)
+	if leaderAfter.Silver <= leaderBefore.Silver {
+		t.Fatalf("expected ROOM_PVP silver reward for leader: %d -> %d", leaderBefore.Silver, leaderAfter.Silver)
+	}
+	if soloAfter.Silver <= soloBefore.Silver {
+		t.Fatalf("expected ROOM_PVP silver reward for solo: %d -> %d", soloBefore.Silver, soloAfter.Silver)
+	}
+	if leaderAfter.Exp <= leaderBefore.Exp && leaderAfter.Level <= leaderBefore.Level {
+		t.Fatalf("expected ROOM_PVP char EXP reward for leader: lvl %d/%d -> %d/%d", leaderBefore.Level, leaderBefore.Exp, leaderAfter.Level, leaderAfter.Exp)
+	}
+	if soloAfter.Exp <= soloBefore.Exp && soloAfter.Level <= soloBefore.Level {
+		t.Fatalf("expected ROOM_PVP char EXP reward for solo: lvl %d/%d -> %d/%d", soloBefore.Level, soloBefore.Exp, soloAfter.Level, soloAfter.Exp)
+	}
+	leaderItems, _ := q.ListInventoryItemsByProfile(ctx, leader.profileID)
+	hasMaterial := false
+	for _, it := range leaderItems {
+		if (it.TemplateID == 3000001 || it.TemplateID == 3000051) && it.Count > 0 {
+			hasMaterial = true
+		}
+	}
+	if !hasMaterial {
+		t.Fatalf("expected ROOM_PVP material items persisted for leader, got %+v", leaderItems)
+	}
+
+	// 6. C613 BE_T_PAIR (1 = "Đấu tiếp"): leader returns to 5-slot party room AND re-queues, solo returns to lobby AND re-queues -> rematch!
+	_ = leader.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{1}))
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleExitAfterEnd, []byte{1}))
+	lExit := readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSEnterRoomOK)
+	if gotMax := lExit[len(lExit)-1].Payload[8]; gotMax != 5 {
+		t.Fatalf("party room post-match S1700 MaxNum = %d, want 5", gotMax)
+	}
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSStartMatch)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStartMatch)
+	readFramesUntil(t, ctx, leader.ws, leader.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSPrebattlePair)
+
+	// Cancel selection cleanly via C611 and test Ranked C610([9]) S1719 uses PPP_T_LADDER=4.
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleCancel, nil))
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSReturnLobby)
+
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallListLegacy, []byte{9}))
+	rankMatchFrames := readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStartMatch)
+	if poolType := rankMatchFrames[len(rankMatchFrames)-1].Payload[4]; poolType != protocol.PoolTypeLadder {
+		t.Fatalf("Ranked C610([9]) S1719 poolType = %d, want %d (PPP_T_LADDER)", poolType, protocol.PoolTypeLadder)
+	}
+	_ = solo.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleCancel, nil))
+	readFramesUntil(t, ctx, solo.ws, solo.dec, protocol.MsgSStopMatch)
+}
+
 func jsonNumber(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestHallPlayerListAndRoomInviteViaFlash(t *testing.T) {
+	pool, _, lobbySvc, _, srv, _ := setupRoomsTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "flashinv1", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "flashinv2", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+	q := sqlcdb.New(pool)
+	alphaProf, _ := q.GetProfileByID(ctx, alpha.profileID)
+	betaProf, _ := q.GetProfileByID(ctx, beta.profileID)
+
+	// 1. Alpha creates a custom room via C600.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(1) // ROOM_FREELY
+	wCreate.WriteU8(0)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Invite Room")
+	wCreate.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	createFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	roomID := binary.LittleEndian.Uint32(createFrames[len(createFrames)-1].Payload[0:4])
+
+	// 2. Alpha queries C604 (PLT_ROOMINVITE=4, site=0) -> S1703 must list idle Beta.
+	wList := protocol.NewWriter(5)
+	wList.WriteU8(4)
+	wList.WriteI32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPlayerList, wList.Bytes()))
+	listFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSNotifyPlayerList)
+	s1703 := listFrames[len(listFrames)-1].Payload
+	if listType := s1703[0]; listType != 4 {
+		t.Fatalf("S1703 listType = %d, want 4", listType)
+	}
+	if count := binary.LittleEndian.Uint16(s1703[2:4]); count < 1 {
+		t.Fatalf("S1703 player count = %d, want >= 1", count)
+	}
+	if gotAcct := int64(binary.LittleEndian.Uint32(s1703[4:8])); gotAcct != beta.profileID {
+		t.Fatalf("S1703 first player acctID = %d, want %d", gotAcct, beta.profileID)
+	}
+
+	// 3. Alpha sends C717 invite to beta's name -> Beta receives S1715.
+	wInv := protocol.NewWriter(16)
+	wInv.WritePString(betaProf.Name)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomInvite, wInv.Bytes()))
+	invFrames := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSNotifyRoomInvite)
+	invReader := protocol.NewReader(invFrames[len(invFrames)-1].Payload)
+	inviterName, _ := invReader.ReadString(128, false)
+	invRoomID, _ := invReader.ReadU32()
+	if inviterName != alphaProf.Name || invRoomID != roomID {
+		t.Fatalf("S1715 got inviter=%q roomID=%d, want %q / %d", inviterName, invRoomID, alphaProf.Name, roomID)
+	}
+
+	// 4. Beta rejects via C609 -> Alpha receives MsgSTip.
+	wRej := protocol.NewWriter(4)
+	wRej.WriteU32(uint32(alpha.profileID))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRejectRoomInvite, wRej.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSTip)
+
+	// 5. Beta accepts next invite by joining via C601 -> Alpha receives S1702 + S1700.
+	wJoin := protocol.NewWriter(18)
+	wJoin.WriteU32(roomID)
+	wJoin.WriteU8(1)
+	wJoin.WriteU8(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoin.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	alphaFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	sawAdd := false
+	for _, fr := range alphaFrames {
+		if fr.MsgID == protocol.MsgSNotifyRoomAdd {
+			sawAdd = true
+		}
+	}
+	if !sawAdd {
+		t.Fatal("expected S1702 MsgSNotifyRoomAdd on alpha when beta joined")
+	}
+	_ = lobbySvc
+}
+
+func TestRoomObserverSwitchAndSpectate(t *testing.T) {
+	pool, _, _, _, srv, _ := setupRoomsTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "obs_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "obs_beta", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+	gamma := connectGateAccount(t, ctx, srv.URL, "obs_gamma", "password123")
+	defer func() { _ = gamma.ws.CloseNow() }()
+
+	// 1. Alpha creates ROOM_FREELY room, Beta joins as player.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(1)
+	wCreate.WriteU8(0)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Observer Room")
+	wCreate.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	createFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	roomID := binary.LittleEndian.Uint32(createFrames[len(createFrames)-1].Payload[0:4])
+	if obNum := createFrames[len(createFrames)-1].Payload[10]; obNum != 5 {
+		t.Fatalf("S1700 ObNum = %d, want 5", obNum)
+	}
+
+	wJoin := protocol.NewWriter(18)
+	wJoin.WriteU32(roomID)
+	wJoin.WriteU8(1)
+	wJoin.WriteU8(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoin.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	// 2. Gamma joins directly as observer via C615 -> Alpha receives S1702 with isObserver=1, Gamma receives S1700.
+	wLook := protocol.NewWriter(9)
+	wLook.WriteU32(roomID)
+	wLook.WriteU8(1)
+	wLook.WriteU32(0)
+	_ = gamma.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCLookRoom, wLook.Bytes()))
+	readFramesUntil(t, ctx, gamma.ws, gamma.dec, protocol.MsgSEnterRoomOK)
+	alphaObsFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	sawObsAdd := false
+	for _, fr := range alphaObsFrames {
+		if fr.MsgID == protocol.MsgSNotifyRoomAdd && len(fr.Payload) > 0 && fr.Payload[len(fr.Payload)-1] == 1 {
+			sawObsAdd = true
+		}
+	}
+	if !sawObsAdd {
+		t.Fatal("expected alpha to receive S1702 with isObserver=1 when gamma joined as observer")
+	}
+
+	// 3. Gamma switches to normal player (C602 op=10) -> Alpha receives S1701 op=10, then Gamma switches back to observer (op=9).
+	wToNormal := protocol.NewWriter(5)
+	wToNormal.WriteU8(10)
+	wToNormal.WriteU32(0xFFFFFFFF)
+	_ = gamma.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wToNormal.Bytes()))
+	opNormalFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+	if op := opNormalFrames[len(opNormalFrames)-1].Payload[0]; op != 10 {
+		t.Fatalf("expected S1701 op=10, got %d", op)
+	}
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	wToOb := protocol.NewWriter(5)
+	wToOb.WriteU8(9)
+	wToOb.WriteU32(0xFFFFFFFF)
+	_ = gamma.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wToOb.Bytes()))
+	opObFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+	if op := opObFrames[len(opObFrames)-1].Payload[0]; op != 9 {
+		t.Fatalf("expected S1701 op=9, got %d", op)
+	}
+	_ = pool
+}
+
+func TestTeamPvERoomCreateJoinAndSharedBattle(t *testing.T) {
+	_, _, _, _, srv, _ := setupRoomsTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "tpve_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "tpve_beta", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+
+	// 1. Alpha creates a ROOM_TEAM_PVE (type=3) room on map 201 via C600.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(3) // ROOM_TEAM_PVE
+	wCreate.WriteU8(1)
+	wCreate.WriteU32(201)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Coop PvE")
+	wCreate.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	createFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	s1700 := createFrames[len(createFrames)-1].Payload
+	roomID := binary.LittleEndian.Uint32(s1700[0:4])
+	if maxNum := s1700[8]; maxNum != 5 {
+		t.Fatalf("ROOM_TEAM_PVE S1700 MaxNum = %d, want 5", maxNum)
+	}
+
+	// 2. Beta lists C607(type=3) -> sees Alpha's room, joins via C601 -> Alpha gets S1702 + S1700.
+	wHall := protocol.NewWriter(5)
+	wHall.WriteU8(3)
+	wHall.WriteI32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallDisplay, wHall.Bytes()))
+	hallFrames := readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSHallDisplayList)
+	if cnt := binary.LittleEndian.Uint16(hallFrames[len(hallFrames)-1].Payload[0:2]); cnt != 1 {
+		t.Fatalf("C607(type=3) room count = %d, want 1", cnt)
+	}
+
+	wJoin := protocol.NewWriter(18)
+	wJoin.WriteU32(roomID)
+	wJoin.WriteU8(3)
+	wJoin.WriteU8(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	wJoin.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoin.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	// 3. Beta readies, Alpha starts (C602 op=24) -> both receive S1721 without needing Camp 2!
+	wReady := protocol.NewWriter(5)
+	wReady.WriteU8(2)
+	wReady.WriteU32(uint32(beta.profileID))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	wStart := protocol.NewWriter(5)
+	wStart.WriteU8(24)
+	wStart.WriteU32(0xFFFFFFFF)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPrebattlePair)
+
+	// 4. Both lock -> S1705 -> C552 -> both receive MsgSBattleEnter in shared PvE arena!
+	wLock := protocol.NewWriter(4)
+	wLock.WriteU32(roomID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	startA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSStartGame)
+	sceneID := binary.LittleEndian.Uint32(startA[len(startA)-1].Payload[0:4])
+
+	w552 := protocol.NewWriter(4)
+	w552.WriteU32(sceneID)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleEnter)
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleEnter)
 }

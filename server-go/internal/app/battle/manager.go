@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -280,12 +281,20 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 		KillTarget:    killTarget,
 		MaxDurationMS: req.MaxDurationMS,
 		TickInterval:  req.TickInterval,
+		OnPanic: func(matchID string, recovered any, stack []byte) {
+			slog.Error("solo arena panicked",
+				slog.String("match_id", matchID),
+				slog.Any("error", recovered),
+				slog.String("stack", string(stack)),
+			)
+		},
 		OnPackets: func(sid uint32, pkts []arena.Packet) {
 			if m.sink != nil && len(pkts) > 0 {
 				m.mu.RLock()
 				connected := managed.connected && !managed.left
 				m.mu.RUnlock()
 				if connected {
+					pkts = arena.ForViewer(pkts, player)
 					pkts = arena.PresentPackets(pkts, managed.skinFighters, ar, player)
 					if len(pkts) > 0 {
 						m.sink(req.ProfileID, sid, EncodePackets(pkts))
@@ -335,6 +344,7 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	})
 	ar.AddActor(player, nowMS)
 	ar.AddActor(bot, nowMS)
+	arena.InstallMapObjects(ar, nowMS)
 	pk := modes.NewPKState(ar, nowMS)
 	managed.pk = pk
 	ar.SetHPHook(func(a *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, src *arena.TankActor, ts int64) {
@@ -373,6 +383,15 @@ func (m *Manager) finishAndCommit(req SoloMatchRequest, handle *SoloMatchHandle,
 		}
 		m.mu.Unlock()
 	}()
+
+	slog.Info("finishAndCommit",
+		slog.String("match_id", req.MatchID),
+		slog.Int64("profile_id", req.ProfileID),
+		slog.Int("winner_camp", res.WinnerCamp),
+		slog.Bool("panicked", res.Panicked),
+		slog.Bool("abandoned", res.Abandoned),
+		slog.Int64("duration_ms", res.DurationMS),
+	)
 
 	if req.SkipDBCommit || m.pool == nil || res.Panicked || res.Abandoned {
 		return

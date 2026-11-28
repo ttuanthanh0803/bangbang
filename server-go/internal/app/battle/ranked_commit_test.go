@@ -2,6 +2,7 @@ package battle_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/battle"
 	"github.com/bangbang/server-go/internal/domain/ranked"
+	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/store/postgres/pgtest"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
@@ -238,5 +240,156 @@ func TestMatchHistoryPruningTo20EntriesAndChallengerLeaderboard(t *testing.T) {
 	}
 	if challengerCount != 10 || commanderCount != 3 { // 2 excess champs + pMain (4450 rating after 23 wins!)
 		t.Errorf("challengerCount=%d (want 10), commanderCount=%d (want 3)", challengerCount, commanderCount)
+	}
+}
+
+func TestSettleSharedMatchRejectsNegativeRewards(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+
+	_, err := battle.SettleSharedMatch(ctx, pool, battle.SharedMatchRequest{
+		MatchUUID:  "negative-reward-test",
+		Ranked:     false,
+		WinnerCamp: 1,
+		Participants: []battle.SharedParticipant{
+			{ProfileID: 1234, AcctID: 1234, Camp: 1, GoldReward: -10, SilverReward: 50},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for negative gold reward")
+	}
+
+	_, err = battle.SettleSharedMatch(ctx, pool, battle.SharedMatchRequest{
+		MatchUUID:  "negative-silver-test",
+		Ranked:     false,
+		WinnerCamp: 1,
+		Participants: []battle.SharedParticipant{
+			{ProfileID: 1234, AcctID: 1234, Camp: 1, GoldReward: 0, SilverReward: -50},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for negative silver reward")
+	}
+}
+
+func TestSettleSharedMatchPreservesPrimaryTankExtFlag(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedTestProfile(t, ctx, q, "primary_tank_persist")
+	starterUUID := fmt.Sprintf("char-%d-tank-starter", prof.ProfileID)
+	switchedUUID := fmt.Sprintf("char-%d-tank-switched", prof.ProfileID)
+
+	for i, tk := range []struct {
+		uuid    string
+		tankID  int32
+		extFlag int32
+	}{
+		{uuid: starterUUID, tankID: 10000001, extFlag: 3},
+		{uuid: switchedUUID, tankID: 10000002, extFlag: 1},
+	} {
+		if err := q.UpsertGarageTank(ctx, sqlcdb.UpsertGarageTankParams{
+			ProfileID: prof.ProfileID,
+			Ordinal:   int32(i),
+			Uuid:      tk.uuid,
+			TankID:    tk.tankID,
+			Level:     1,
+			ExtFlag:   tk.extFlag,
+		}); err != nil {
+			t.Fatalf("UpsertGarageTank(%s): %v", tk.uuid, err)
+		}
+	}
+	if err := q.UpdateProfileSelectedTank(ctx, sqlcdb.UpdateProfileSelectedTankParams{
+		ProfileID:        prof.ProfileID,
+		SelectedTankUuid: switchedUUID,
+		TankID:           10000002,
+		TankLevel:        1,
+	}); err != nil {
+		t.Fatalf("UpdateProfileSelectedTank: %v", err)
+	}
+
+	decodeTankUpdate := func(frames [][]byte) (protocol.GarageTank, bool) {
+		for _, raw := range frames {
+			if len(raw) < 4 {
+				continue
+			}
+			if binary.LittleEndian.Uint16(raw[2:4]) != protocol.MsgSTankUpdate {
+				continue
+			}
+			body := raw[8:]
+			if len(body) < 2 || body[len(body)-1] != 1 {
+				t.Fatalf("unexpected S1151 op/len: len=%d", len(body))
+			}
+			// Prepend u16 count=1 and keep >=2 trailing bytes so ParseGaragePayload can decode the tank record.
+			buf := make([]byte, 2+len(body)+1)
+			binary.LittleEndian.PutUint16(buf[:2], 1)
+			copy(buf[2:], body)
+			tanks, _, err := protocol.ParseGaragePayload(buf)
+			if err != nil {
+				t.Fatalf("ParseGaragePayload: %v", err)
+			}
+			return tanks[0], true
+		}
+		return protocol.GarageTank{}, false
+	}
+
+	// 1. Match with primary tank (switchedUUID) whose DB ext_flag lacks bit 2, and SilverReward > 0, CharExpReward == 0.
+	out1, err := battle.SettleSharedMatch(ctx, pool, battle.SharedMatchRequest{
+		MatchUUID:  "primary-flag-match-1",
+		Ranked:     false,
+		WinnerCamp: 1,
+		Participants: []battle.SharedParticipant{
+			{
+				ProfileID:     prof.ProfileID,
+				AcctID:        uint32(prof.ProfileID),
+				Name:          prof.Name,
+				Camp:          1,
+				TankID:        10000002,
+				TankUUID:      switchedUUID,
+				SilverReward:  50,
+				TankExpReward: 120,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SettleSharedMatch 1: %v", err)
+	}
+	got1, ok := decodeTankUpdate(out1.HumanUpdates[prof.ProfileID].SyncFrames)
+	if !ok {
+		t.Fatal("expected MsgSTankUpdate frame in match 1")
+	}
+	if got1.UUID != switchedUUID || got1.ExtFlag&2 == 0 {
+		t.Fatalf("match 1 tank update = {UUID:%q ExtFlag:%d}, want UUID=%q with bit 2 set", got1.UUID, got1.ExtFlag, switchedUUID)
+	}
+
+	// 2. Match with non-primary tank (starterUUID) whose DB ext_flag still has stale bit 2.
+	out2, err := battle.SettleSharedMatch(ctx, pool, battle.SharedMatchRequest{
+		MatchUUID:  "primary-flag-match-2",
+		Ranked:     false,
+		WinnerCamp: 1,
+		Participants: []battle.SharedParticipant{
+			{
+				ProfileID:     prof.ProfileID,
+				AcctID:        uint32(prof.ProfileID),
+				Name:          prof.Name,
+				Camp:          1,
+				TankID:        10000001,
+				TankUUID:      starterUUID,
+				TankExpReward: 80,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SettleSharedMatch 2: %v", err)
+	}
+	got2, ok := decodeTankUpdate(out2.HumanUpdates[prof.ProfileID].SyncFrames)
+	if !ok {
+		t.Fatal("expected MsgSTankUpdate frame in match 2")
+	}
+	if got2.UUID != starterUUID || got2.ExtFlag&2 != 0 {
+		t.Fatalf("match 2 tank update = {UUID:%q ExtFlag:%d}, want UUID=%q with bit 2 cleared", got2.UUID, got2.ExtFlag, starterUUID)
 	}
 }

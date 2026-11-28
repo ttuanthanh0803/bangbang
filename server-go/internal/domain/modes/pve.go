@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -236,9 +237,10 @@ func IsPvEMapUnlocked(p PvEProgress, requestedMapID int) bool {
 	return p.MapProgress(prev, 0).Clears > 0
 }
 
-// CityRecordBytes encodes a single 18-byte PvE city record matching pve_progress.city_record.
+// CityRecordBytes encodes a single 18-byte PvE city record.
+// Locked stages use flags=0 (clearing ENABLE) so the Flash client grays them out.
 func CityRecordBytes(clears, bestGrade, mapID int, unlocked bool, hardClears, hardGrade int) []byte {
-	flags := uint32(7)
+	flags := uint32(0)
 	if unlocked {
 		flags = 15
 	}
@@ -480,7 +482,9 @@ type PvEState struct {
 	Finished        bool
 	Winner          int
 	Damage          int64
+	DamageDec       *apd.Decimal
 	DamageTotal     int64
+	Stats           [21]int32
 	Spawns          []PvESpawnEntry
 	OpenDoors       map[int]bool
 	BarriersRemoved map[int]bool
@@ -930,11 +934,26 @@ func AttachPvEArena(
 		}
 	}
 	state.RegisterDeadlines(a.Deadlines)
+	if state.IntroUntil.Active {
+		a.SetIntroUntil(state.IntroUntil.AtMS)
+	}
 	ctrl := &PvEController{
 		State:  state,
 		Player: player,
 	}
-	if state.Chapter <= 5 {
+	var map201Data *PvEMapData
+	if canonical == 201 {
+		map201Data = LoadPvEMapData(a.Catalog, 201)
+		total := pycompat.DecimalFromInt(0)
+		for _, tpl := range []int{1109, 1102, 1115, 1102, 1115, 1120} {
+			if hp, hpErr := PvEHPFor(a.DecCtx, a.Catalog, profile, tpl, 0); hpErr == nil && hp != nil {
+				total = pveDecAdd(a.DecCtx, total, hp)
+			}
+		}
+		if ceilTotal, cErr := a.DecCtx.CeilInt64(total); cErr == nil && ceilTotal > 0 {
+			state.DamageTotal = ceilTotal
+		}
+	} else if state.Chapter <= 5 {
 		ch15 := NewChapter1To5Controller(a, state, profile)
 		ch15.RegisterDeadlines(a.Deadlines)
 		ctrl.Ch1To5 = ch15
@@ -990,24 +1009,27 @@ func AttachPvEArena(
 					stats, _ = PvENpcStats(ar.DecCtx, ar.Catalog, profile, canonical, tpl)
 				}
 				npc := arena.NewTankActor(arena.TankActorConfig{
-					ID:       int(ar.NewObjectID(2)),
-					Name:     fmt.Sprintf("NPC-%d", tpl),
-					TankID:   tpl,
-					Camp:     camp,
-					IsNPC:    true,
-					Position: pos,
-					Stats:    stats,
-					Behavior: beh,
+					ID:             int(ar.NewObjectID(arena.ObjectTypeRobo)),
+					Name:           fmt.Sprintf("NPC-%d", tpl),
+					TankID:         10000019,
+					Camp:           camp,
+					IsNPC:          true,
+					NPCTemplateID:  tpl,
+					Position:       pos,
+					RespawnDelayMS: -1,
+					Stats:          stats,
+					Behavior:       beh,
 				})
-				if !unscored && npc.MaxHP != nil {
-					if hpInt, err := npc.MaxHP.Int64(); err == nil {
-						state.DamageTotal += hpInt
-					}
-				}
+				npc.InRoom = true
 				ar.AddActor(npc, tNow)
 				return npc
 			},
-			OnWin: func(_ *arena.Arena, _ *apd.Decimal, _ int64) {
+			OnWin: func(_ *arena.Arena, damageTotal *apd.Decimal, _ int64) {
+				if damageTotal != nil && a.DecCtx != nil {
+					if ceilTotal, cErr := a.DecCtx.CeilInt64(damageTotal); cErr == nil && ceilTotal > 0 {
+						state.DamageTotal = ceilTotal
+					}
+				}
 				state.Finished = true
 				state.Winner = 1
 			},
@@ -1016,29 +1038,104 @@ func AttachPvEArena(
 			hp, _ := PvEHPFor(a.DecCtx, a.Catalog, profile, canonical, tpl)
 			return hp
 		})
+		if ch69.DamageTotal != nil && a.DecCtx != nil {
+			if ceilTotal, cErr := a.DecCtx.CeilInt64(ch69.DamageTotal); cErr == nil && ceilTotal > 0 {
+				state.DamageTotal = ceilTotal
+			}
+		}
 		ch69.RegisterDeadlines(a.Deadlines)
 		ctrl.Ch6To9 = ch69
 	}
 
-	a.SetHPHook(func(ar *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, _ *arena.TankActor, _ int64) {
-		if target == nil || !target.IsNPC || beforeHP == nil || target.HP == nil {
+	a.SetHPHook(func(ar *arena.Arena, target *arena.TankActor, beforeHP *apd.Decimal, src *arena.TankActor, _ int64) {
+		if state.Finished || target == nil || beforeHP == nil || target.HP == nil {
 			return
 		}
-		if beforeHP.Cmp(target.HP) > 0 {
-			var diff apd.Decimal
-			_ = ar.DecCtx.Sub(&diff, beforeHP, target.HP)
-			if v, err := diff.Int64(); err == nil && v > 0 {
-				state.Damage += v
+		if beforeHP.Cmp(target.HP) <= 0 {
+			return
+		}
+		var diff apd.Decimal
+		if err := ar.DecCtx.Sub(&diff, beforeHP, target.HP); err != nil || diff.Sign() <= 0 {
+			return
+		}
+		lossFloat, err := strconv.ParseFloat(diff.Text('f'), 64)
+		if err != nil {
+			return
+		}
+		if player != nil && target.ID == player.ID {
+			state.Stats[StatDamageTaken] += int32(pycompat.Round(lossFloat))
+		}
+		if !target.IsNPC || target.IsMapObject {
+			return
+		}
+		if player != nil && target.Camp == player.Camp {
+			return
+		}
+		if beh, ok := target.Behavior.(*FullPvENpcBehavior); ok && beh.PvEUnscored {
+			return
+		}
+		if player != nil {
+			if src == nil || src.Camp == target.Camp || (src.ID != player.ID && src.OwnerID != player.ID) {
+				return
 			}
+		}
+		if state.DamageDec == nil {
+			state.DamageDec = pycompat.DecimalFromInt(0)
+		}
+		state.DamageDec = pveDecAdd(ar.DecCtx, state.DamageDec, &diff)
+		if totFloat, err := strconv.ParseFloat(state.DamageDec.Text('f'), 64); err == nil {
+			state.Damage = int64(pycompat.Round(totFloat))
+			state.Stats[StatDamageDealt] = int32(state.Damage)
 		}
 	})
 	a.SetTickHook(func(ar *arena.Arena, tNow int64) {
-		_ = TickPvE(state, tNow)
+		due := TickPvE(state, tNow)
+		if state.IntroUntil.Active && tNow < state.IntroUntil.AtMS {
+			return
+		}
 		if ctrl.Ch1To5 != nil {
 			ctrl.Ch1To5.Tick(ar, tNow)
-		}
-		if ctrl.Ch6To9 != nil {
+		} else if ctrl.Ch6To9 != nil {
 			ctrl.Ch6To9.Tick(ar, tNow)
+		} else if canonical == 201 && !state.Finished {
+			if player != nil && player.Alive && !player.InStasis(tNow) && !state.Triggered {
+				pPos := player.PositionAt(tNow)
+				if state.CheckAmbushTrigger(int(pPos.X), int(pPos.Y), tNow) {
+					due = append(due, TickPvE(state, tNow)...)
+				}
+			}
+			for _, sp := range due {
+				var spawnPos geometry.IntPoint
+				var logic int
+				if map201Data != nil {
+					for _, r := range map201Data.PvESpawns {
+						if r.Point == sp.Point {
+							spawnPos = geometry.IntPoint{X: r.Position[0], Y: r.Position[1]}
+							logic = r.Logic
+							break
+						}
+					}
+				}
+				beh, stats, _ := NewFullPvENpcBehavior(ar, nil, sp.Template, sp.Point, -1, 0, logic, 0, false, false)
+				if stats == nil {
+					stats, _ = PvENpcStats(ar.DecCtx, ar.Catalog, profile, canonical, sp.Template)
+				}
+				npc := arena.NewTankActor(arena.TankActorConfig{
+					ID:             int(ar.NewObjectID(arena.ObjectTypeRobo)),
+					Name:           fmt.Sprintf("NPC-%d", sp.Template),
+					TankID:         10000019,
+					TankLevel:      1,
+					Camp:           0,
+					IsNPC:          true,
+					NPCTemplateID:  sp.Template,
+					Position:       spawnPos,
+					RespawnDelayMS: -1,
+					Stats:          stats,
+					Behavior:       beh,
+				})
+				npc.InRoom = true
+				ar.AddActor(npc, tNow)
+			}
 		}
 	})
 	a.SetDeathHook(func(ar *arena.Arena, victim, _ *arena.TankActor, tNow int64) {
@@ -1046,6 +1143,7 @@ func AttachPvEArena(
 			return
 		}
 		if player != nil && victim.ID == player.ID {
+			state.Stats[StatDeaths]++
 			pkt, lost := state.OnPvEPlayerDeathWithPacket(uint32(player.AcctID))
 			ar.EmitPacket(arena.Packet{MsgID: 1560, Payload: pkt})
 			if ctrl.Ch1To5 != nil {
@@ -1058,12 +1156,40 @@ func AttachPvEArena(
 			return
 		}
 		if victim.IsNPC {
+			if !victim.IsMapObject && (player == nil || victim.Camp != player.Camp) {
+				state.Stats[StatTotalKills]++
+			}
 			if ctrl.Ch1To5 != nil {
 				ctrl.Ch1To5.OnNPCDeath(ar, victim, tNow)
 			} else if ctrl.Ch6To9 != nil {
 				ctrl.Ch6To9.OnNPCDeath(ar, victim, tNow)
 			} else {
-				_, _ = state.OnPvENpcDeath(victim.TankID, 0, tNow)
+				tpl := victim.NPCTemplateID
+				if tpl == 0 {
+					tpl = victim.TankID
+				}
+				point := 0
+				if beh, ok := victim.Behavior.(*FullPvENpcBehavior); ok {
+					point = beh.Point
+					if beh.TemplateID > 0 {
+						tpl = beh.TemplateID
+					}
+				}
+				barriers, _ := state.OnPvENpcDeath(tpl, point, tNow)
+				if len(barriers) > 0 {
+					changed := false
+					for _, inst := range barriers {
+						if obj, ok := ar.Actor((3 << 26) | inst); ok && obj.Alive {
+							obj.HP = pycompat.DecimalFromInt(0)
+							obj.Alive = false
+							ar.QueueSceneUpdate().Removed = append(ar.QueueSceneUpdate().Removed, uint32(obj.ID))
+							changed = true
+						}
+					}
+					if changed {
+						arena.RebuildMapGeometry(ar)
+					}
+				}
 			}
 		}
 	})

@@ -421,6 +421,22 @@ func (k *KakashiBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, n
 	return best, overridden
 }
 
+func (k *KakashiBehavior) Speed(a *arena.Arena, self *arena.TankActor, base float64, nowMS int64) float64 {
+	if k.ready != nil || k.dash != nil || k.vanish != nil {
+		return 0
+	}
+	spd := base
+	for _, s := range k.sessions {
+		if !s.used {
+			continue
+		}
+		if v := s.donor.Speed(a, self, spd, nowMS); v < spd {
+			spd = v
+		}
+	}
+	return spd
+}
+
 func (k *KakashiBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, nowMS int64) bool {
 	for _, s := range k.sessions {
 		if !s.used {
@@ -519,9 +535,6 @@ func (k *KakashiBehavior) OnDamage(a *arena.Arena, self *arena.TankActor, src *a
 	}
 	if k.activeBorrow != nil && k.activeBorrow.used {
 		k.borrowFinished(a, self, k.activeBorrow, nowMS)
-	}
-	if self.Alive && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
-		k.breakBorrowedStealth(a, self, nowMS)
 	}
 }
 

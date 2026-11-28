@@ -104,6 +104,24 @@ func EncodeCharPickApproved(charUUID string) []byte {
 	return EncodeFrame(MsgSCharPickApproved, w.Bytes())
 }
 
+// EncodeNotifyAddLevel builds S1019 (<IIB: charID, level, levelType).
+func EncodeNotifyAddLevel(charID, level uint32, levelType uint8) []byte {
+	w := NewWriter(9)
+	w.WriteU32(charID)
+	w.WriteU32(level)
+	w.WriteU8(levelType)
+	return EncodeFrame(MsgSNotifyAddLevel, w.Bytes())
+}
+
+// EncodeNotifyCharExp builds S1020 (<IiB: totalExp, addExp, levelType).
+func EncodeNotifyCharExp(totalExp uint32, addExp int32, levelType uint8) []byte {
+	w := NewWriter(9)
+	w.WriteU32(totalExp)
+	w.WriteI32(addExp)
+	w.WriteU8(levelType)
+	return EncodeFrame(MsgSNotifyCharExp, w.Bytes())
+}
+
 // EncodeChatConnected builds S3500 (0x0DAC) confirming CHAT connection.
 func EncodeChatConnected() []byte {
 	return EncodeFrame(MsgSChatConnected, []byte{0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
@@ -255,25 +273,30 @@ func ParseGaragePayload(payload []byte) ([]GarageTank, []byte, error) {
 	return tanks, trailer, nil
 }
 
+// WriteInventoryItem writes a single ITEM_INSTANCE record to w.
+func WriteInventoryItem(w *Writer, it InventoryItem) {
+	w.WritePString(it.UUID)
+	w.WriteU32(it.TemplateID)
+	w.WriteU32(it.LifeTime)
+	w.WriteU32(it.ExtFlag)
+	w.WriteI32(it.Count)
+	w.WriteU8(it.Level)
+	w.WriteU8(it.UpLevel)
+	w.WriteI32(it.Exp)
+	w.WriteU8(it.Rank)
+	w.WriteI32(it.UpCost)
+	w.WriteI32(it.RankCost)
+	w.WriteU32(it.CreateTime)
+	w.WriteI16(it.SlotNo)
+}
+
 // EncodeInventoryList encodes S1100 body (<IH container, count + items + u8 notifyType).
 func EncodeInventoryList(container uint32, items []InventoryItem, notifyType uint8) []byte {
 	w := NewWriter(7 + len(items)*48)
 	w.WriteU32(container)
 	w.WriteU16(uint16(len(items)))
 	for _, it := range items {
-		w.WritePString(it.UUID)
-		w.WriteU32(it.TemplateID)
-		w.WriteU32(it.LifeTime)
-		w.WriteU32(it.ExtFlag)
-		w.WriteI32(it.Count)
-		w.WriteU8(it.Level)
-		w.WriteU8(it.UpLevel)
-		w.WriteI32(it.Exp)
-		w.WriteU8(it.Rank)
-		w.WriteI32(it.UpCost)
-		w.WriteI32(it.RankCost)
-		w.WriteU32(it.CreateTime)
-		w.WriteI16(it.SlotNo)
+		WriteInventoryItem(w, it)
 	}
 	w.WriteU8(notifyType)
 	return w.Bytes()

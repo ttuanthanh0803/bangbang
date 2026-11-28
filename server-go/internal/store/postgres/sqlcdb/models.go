@@ -17,6 +17,14 @@ type BoosterProfile struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+type ChatMute struct {
+	ProfileID     int64     `json:"profile_id"`
+	MutedUntilSec int64     `json:"muted_until_sec"`
+	Reason        string    `json:"reason"`
+	MutedBy       string    `json:"muted_by"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
 type CrystalProfile struct {
 	ProfileID  int64     `json:"profile_id"`
 	BoardsJson []byte    `json:"boards_json"`
@@ -29,6 +37,19 @@ type CustomBotSetup struct {
 	ProfileID int64     `json:"profile_id"`
 	Setup     []byte    `json:"setup"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type FriendApply struct {
+	TargetProfileID    int64 `json:"target_profile_id"`
+	ApplicantProfileID int64 `json:"applicant_profile_id"`
+	ApplyOrigin        int16 `json:"apply_origin"`
+	CreatedAtSec       int64 `json:"created_at_sec"`
+}
+
+type Friendship struct {
+	ProfileID       int64 `json:"profile_id"`
+	FriendProfileID int64 `json:"friend_profile_id"`
+	CreatedAtSec    int64 `json:"created_at_sec"`
 }
 
 type GarageTank struct {
@@ -160,6 +181,13 @@ type Mail struct {
 	ReadAtSec        pgtype.Int8 `json:"read_at_sec"`
 	ClaimedAtSec     pgtype.Int8 `json:"claimed_at_sec"`
 	ClaimReceiptJson []byte      `json:"claim_receipt_json"`
+	SenderProfileID  int64       `json:"sender_profile_id"`
+	SenderName       string      `json:"sender_name"`
+	MailType         int32       `json:"mail_type"`
+	SendMode         int32       `json:"send_mode"`
+	CashNum          int32       `json:"cash_num"`
+	ItemsJson        []byte      `json:"items_json"`
+	TankJson         []byte      `json:"tank_json"`
 }
 
 type MailSendReceipt struct {
@@ -202,38 +230,63 @@ type MilitaryRankStamp struct {
 	AchievedAtNs int64 `json:"achieved_at_ns"`
 }
 
+type PlayerRelation struct {
+	ProfileID       int64 `json:"profile_id"`
+	TargetProfileID int64 `json:"target_profile_id"`
+	RelationType    int32 `json:"relation_type"`
+	CreatedAtSec    int64 `json:"created_at_sec"`
+}
+
 type Profile struct {
-	ProfileID        int64     `json:"profile_id"`
-	Username         string    `json:"username"`
-	CharUuid         string    `json:"char_uuid"`
-	Name             string    `json:"name"`
-	Level            int16     `json:"level"`
-	Sex              int16     `json:"sex"`
-	VipLevel         int16     `json:"vip_level"`
-	Avatar           int32     `json:"avatar"`
-	DecorateID       int32     `json:"decorate_id"`
-	InventorySlots   int16     `json:"inventory_slots"`
-	SelectedTankUuid string    `json:"selected_tank_uuid"`
-	TankID           int32     `json:"tank_id"`
-	TankLevel        int16     `json:"tank_level"`
-	TankStrength     int16     `json:"tank_strength"`
-	TankExt          int32     `json:"tank_ext"`
-	HaloID           int32     `json:"halo_id"`
-	SkinFrameType    int16     `json:"skin_frame_type"`
-	Gold             int64     `json:"gold"`
-	Silver           int64     `json:"silver"`
-	Voucher          int64     `json:"voucher"`
-	Honor            int64     `json:"honor"`
-	Crystal          int64     `json:"crystal"`
-	PresentPoint     int64     `json:"present_point"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ProfileID            int64     `json:"profile_id"`
+	Username             string    `json:"username"`
+	CharUuid             string    `json:"char_uuid"`
+	Name                 string    `json:"name"`
+	Level                int16     `json:"level"`
+	Sex                  int16     `json:"sex"`
+	VipLevel             int16     `json:"vip_level"`
+	Avatar               int32     `json:"avatar"`
+	DecorateID           int32     `json:"decorate_id"`
+	InventorySlots       int16     `json:"inventory_slots"`
+	SelectedTankUuid     string    `json:"selected_tank_uuid"`
+	TankID               int32     `json:"tank_id"`
+	TankLevel            int16     `json:"tank_level"`
+	TankStrength         int16     `json:"tank_strength"`
+	TankExt              int32     `json:"tank_ext"`
+	HaloID               int32     `json:"halo_id"`
+	SkinFrameType        int16     `json:"skin_frame_type"`
+	Gold                 int64     `json:"gold"`
+	Silver               int64     `json:"silver"`
+	Voucher              int64     `json:"voucher"`
+	Honor                int64     `json:"honor"`
+	Crystal              int64     `json:"crystal"`
+	PresentPoint         int64     `json:"present_point"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	Exp                  int32     `json:"exp"`
+	VipExpiresAt         int64     `json:"vip_expires_at"`
+	SuperVipExpiresAt    int64     `json:"super_vip_expires_at"`
+	VipPoints            int32     `json:"vip_points"`
+	VipDailyGiftDate     string    `json:"vip_daily_gift_date"`
+	VipClaimedLevelGifts []int32   `json:"vip_claimed_level_gifts"`
+	VipPointsToday       int32     `json:"vip_points_today"`
+	VipPointsDate        string    `json:"vip_points_date"`
+	VipDecayDate         string    `json:"vip_decay_date"`
+	VipThewDate          string    `json:"vip_thew_date"`
+	GoldenPool           int32     `json:"golden_pool"`
 }
 
 type ProfileSetting struct {
 	ProfileID  int64     `json:"profile_id"`
 	SettingKey int32     `json:"setting_key"`
 	Value      string    `json:"value"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type ProfileSkinChip struct {
+	ProfileID  int64     `json:"profile_id"`
+	SkinItemID int32     `json:"skin_item_id"`
+	Schedule   int32     `json:"schedule"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
@@ -257,6 +310,22 @@ type PveStamina struct {
 	ThewVip   int32     `json:"thew_vip"`
 	Tickets   int32     `json:"tickets"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type QuestDailyChest struct {
+	ProfileID    int64  `json:"profile_id"`
+	PeriodKey    string `json:"period_key"`
+	Milestone    int32  `json:"milestone"`
+	ClaimedAtSec int64  `json:"claimed_at_sec"`
+}
+
+type QuestProgress struct {
+	ProfileID      int64       `json:"profile_id"`
+	QuestID        int32       `json:"quest_id"`
+	PeriodKey      string      `json:"period_key"`
+	Progress       int32       `json:"progress"`
+	CompletedAtSec pgtype.Int8 `json:"completed_at_sec"`
+	ClaimedAtSec   pgtype.Int8 `json:"claimed_at_sec"`
 }
 
 type RankEntry struct {

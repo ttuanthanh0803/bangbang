@@ -1,6 +1,7 @@
 package battle_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
@@ -219,19 +220,27 @@ func TestSharedRespawnEmitsSelfDataOtherEnterAndUsesRespawnPoint(t *testing.T) {
 			t.Fatalf("p1 respawn pos = %+v, want %+v", p1.Position, wantSpawn)
 		}
 		if !p1.DamageImmune(a, p2, arena.DamageOptions{School: combatmath.SchoolPhysical}, clk.NowMillis()) {
-			t.Fatal("expected 2s pk_safe_until damage immunity immediately after respawn")
+			t.Fatal("expected 3s pk_safe_until damage immunity immediately after respawn")
+		}
+		if !p1.HasBuff(1, clk.NowMillis()) {
+			t.Fatal("expected respawn protection buff 1 (protect_time.swf) immediately after respawn")
 		}
 
 		p1View := arena.TeamSpaceCooldowns(arena.ForViewer(pkts, p1), a, p1)
 		p2View := arena.TeamSpaceCooldowns(arena.ForViewer(pkts, p2), a, p2)
 
-		var p1SawSelf, p1SawOther, p2SawOther, p2SawSelf bool
+		var p1SawSelf, p1SawOther, p1SawShield, p2SawOther, p2SawSelf, p2SawShield bool
 		for _, p := range p1View {
 			if p.MsgID == protocol.MsgSBattleSelfData {
 				p1SawSelf = true
 			}
 			if p.MsgID == protocol.MsgSBattleOtherEnter {
 				p1SawOther = true
+			}
+			if p.MsgID == protocol.MsgSBattleBuffAdd {
+				if ev, err := arena.DecodeBuffAdd(p.Payload); err == nil && ev.TemplateID == 1 && ev.DurationMS == 3000 {
+					p1SawShield = true
+				}
 			}
 		}
 		for _, p := range p2View {
@@ -241,12 +250,108 @@ func TestSharedRespawnEmitsSelfDataOtherEnterAndUsesRespawnPoint(t *testing.T) {
 			if p.MsgID == protocol.MsgSBattleSelfData {
 				p2SawSelf = true
 			}
+			if p.MsgID == protocol.MsgSBattleBuffAdd {
+				if ev, err := arena.DecodeBuffAdd(p.Payload); err == nil && ev.TemplateID == 1 && ev.DurationMS == 3000 {
+					p2SawShield = true
+				}
+			}
 		}
-		if !p1SawSelf || p1SawOther {
-			t.Fatalf("P1 respawn view mismatch: sawSelf=%v sawOther=%v", p1SawSelf, p1SawOther)
+		if !p1SawSelf || p1SawOther || !p1SawShield {
+			t.Fatalf("P1 respawn view mismatch: sawSelf=%v sawOther=%v sawShield=%v", p1SawSelf, p1SawOther, p1SawShield)
 		}
-		if !p2SawOther || p2SawSelf {
-			t.Fatalf("P2 respawn view mismatch: sawOther=%v sawSelf=%v", p2SawOther, p2SawSelf)
+		if !p2SawOther || p2SawSelf || !p2SawShield {
+			t.Fatalf("P2 respawn view mismatch: sawOther=%v sawSelf=%v sawShield=%v", p2SawOther, p2SawSelf, p2SawShield)
+		}
+	})
+}
+
+func TestPvPIntro3sFreezeAndInvulnerabilityShield(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalog(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+	})
+	defer mgr.Close()
+
+	sh, err := mgr.StartSharedMatch(ctx, battle.SharedBattleRequest{
+		MatchUUID:    "pvp-intro-shield",
+		RoomID:       504001,
+		SceneID:      504001,
+		MapID:        19,
+		RoomType:     2,
+		Mode:         "pk_robo",
+		TickInterval: 10 * time.Millisecond,
+		SkipDBCommit: true,
+		Humans: []battle.SharedHumanSpec{
+			{ProfileID: 4001, AcctID: 4001, ActorID: 1, Name: "P1", Camp: 1, TankID: 10000001, TankLevel: 5},
+			{ProfileID: 4002, AcctID: 4002, ActorID: 2, Name: "P2", Camp: 2, TankID: 10000001, TankLevel: 5},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSharedMatch(19): %v", err)
+	}
+
+	initFrames := sh.InitialSnapshotFor(4001)
+	sawLock := map[uint32]int{}
+	for _, f := range initFrames {
+		mid, body := decodeFrameMsg(f)
+		if mid == protocol.MsgSBattleBuffAdd {
+			if ev, err := arena.DecodeBuffAdd(body); err == nil {
+				sawLock[ev.TemplateID]++
+			}
+		}
+	}
+	for _, tmpl := range []uint32{50353, 336302, 4083, 1} {
+		if sawLock[tmpl] != 2 {
+			t.Fatalf("expected 2 S1558 buffs for template %d on entry, got %d", tmpl, sawLock[tmpl])
+		}
+	}
+
+	sh.Arena.Do(func(a *arena.Arena) {
+		p1, _ := a.Actor(1)
+		p2, _ := a.Actor(2)
+		startPos := p1.Position
+		if a.InputOpen(clk.NowMillis()) {
+			t.Fatal("expected InputOpen=false during 3s intro")
+		}
+		if !p1.DamageImmune(a, p2, arena.DamageOptions{School: combatmath.SchoolPhysical}, clk.NowMillis()) {
+			t.Fatal("expected P1 to be damage immune during 3s intro")
+		}
+		a.HandleInput(1, protocol.MsgCBattleMove, arena.EncodeMoveInput(arena.MoveInput{
+			X:         uint16(startPos.X),
+			Y:         uint16(startPos.Y),
+			Direction: 3,
+			SceneID:   sh.SceneID,
+		}), clk.NowMillis())
+		if p1.Position != startPos || p1.Motion != nil {
+			t.Fatalf("P1 must not move during 3s intro: pos=%+v motion=%+v", p1.Position, p1.Motion)
+		}
+	})
+
+	clk.Advance(3050 * time.Millisecond)
+	sh.Arena.Do(func(a *arena.Arena) {
+		pkts := a.Step(clk.NowMillis())
+		p1, _ := a.Actor(1)
+		p2, _ := a.Actor(2)
+		if !a.InputOpen(clk.NowMillis()) {
+			t.Fatal("expected InputOpen=true after 3s intro")
+		}
+		if p1.DamageImmune(a, p2, arena.DamageOptions{School: combatmath.SchoolPhysical}, clk.NowMillis()) {
+			t.Fatal("expected P1 damage immunity to expire after 3s intro")
+		}
+		removedCount := 0
+		for _, p := range pkts {
+			if p.MsgID == protocol.MsgSBattleBuffRemove {
+				removedCount++
+			}
+		}
+		if removedCount < 8 {
+			t.Fatalf("expected >=8 S1559 buff removals after 3s intro, got %d", removedCount)
 		}
 	})
 }
@@ -387,4 +492,84 @@ func TestStarWarMap35SnapshotRepairBoxesPortalsAndAirDrops(t *testing.T) {
 			t.Fatalf("expected Map 35 air drop S1556 after 60s, saw=%v drops=%d", sawAirDrop, len(sh.PKRuntime.Drops))
 		}
 	})
+}
+
+func TestSoloMatchStreamingForViewerAndMapObjects(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalog(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var streamedFrames [][]byte
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(pid int64, sceneID uint32, frames [][]byte) {
+			mu.Lock()
+			streamedFrames = append(streamedFrames, frames...)
+			mu.Unlock()
+		},
+	})
+	defer mgr.Close()
+
+	handle, err := mgr.StartSoloMatch(ctx, battle.SoloMatchRequest{
+		MatchID:       "solo-forviewer-map35",
+		SceneID:       601001,
+		MapID:         35,
+		ProfileID:     4001,
+		PlayerName:    "SoloHero",
+		PlayerTankID:  10000001,
+		PlayerLevel:   5,
+		BotTankID:     10000019,
+		BotLevel:      5,
+		KillTarget:    1,
+		MaxDurationMS: 60000,
+		TickInterval:  10 * time.Millisecond,
+		SkipDBCommit:  true,
+	})
+	if err != nil {
+		t.Fatalf("StartSoloMatch: %v", err)
+	}
+
+	// 1. Verify MapObjects were installed on Map 35 for Solo match!
+	var hasRepairBox bool
+	handle.Arena.Do(func(a *arena.Arena) {
+		for _, act := range a.ActorsInOrder() {
+			if mb, ok := act.Behavior.(*arena.MapObjectBehavior); ok && mb.RepairBox {
+				hasRepairBox = true
+				break
+			}
+		}
+	})
+	if !hasRepairBox {
+		t.Fatal("expected MapObjects (repair boxes) to be installed in solo match on Map 35")
+	}
+
+	// 2. Emit a private packet intended for Bot (ViewerID = 2).
+	// On streaming sink, player 4001 (ActorID = 1) must NOT receive it via ForViewer!
+	handle.Arena.Do(func(a *arena.Arena) {
+		a.EmitPacket(arena.Packet{
+			MsgID:    protocol.MsgSBattleBuffUpdate,
+			Payload:  []byte{1, 2, 3, 4},
+			ViewerID: 2, // Only for bot
+		})
+	})
+
+	clk.Advance(20 * time.Millisecond)
+	handle.Arena.Do(func(a *arena.Arena) {
+		a.Step(clk.NowMillis())
+	})
+
+	mu.Lock()
+	frames := streamedFrames
+	mu.Unlock()
+
+	for _, f := range frames {
+		mid := protocol.FrameMsgID(f)
+		if mid == protocol.MsgSBattleBuffUpdate && bytes.Equal(f[protocol.HeaderSize:], []byte{1, 2, 3, 4}) {
+			t.Fatal("streaming sink received private packet intended for Bot (ViewerID 2)")
+		}
+	}
 }

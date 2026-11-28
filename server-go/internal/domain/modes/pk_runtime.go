@@ -9,7 +9,6 @@ import (
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
-	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
@@ -35,7 +34,7 @@ var ordinaryMapObjectTemplates = func() map[int]bool {
 
 var introLockMaps = map[int]bool{
 	1: true, 4: true, 9: true, 10: true, 12: true, 14: true, 17: true,
-	21: true, 30: true, 40: true, 34: true, 35: true, 36: true, 37: true,
+	20: true, 21: true, 30: true, 40: true, 34: true, 35: true, 36: true, 37: true,
 	50: true, 70: true, 169: true, 170: true,
 }
 
@@ -54,10 +53,10 @@ var mapBonusRespawnMaps = map[int]bool{
 	34: true, 35: true, 36: true, 50: true, 70: true, 169: true, 170: true,
 }
 
-// IntroBuffEntry tracks one non-NPC actor's 3-second intro lock buff IDs (50353, 336302, 4083).
+// IntroBuffEntry tracks one non-NPC actor's 3-second intro lock and shield buff IDs (50353, 336302, 4083, 1).
 type IntroBuffEntry struct {
 	ActorID int
-	InstIDs [3]uint32
+	InstIDs [4]uint32
 }
 
 // DropItem tracks an active ground pickup item spawned from destroyed blocks or air drops.
@@ -102,16 +101,18 @@ func InstallPKRuntime(a *arena.Arena, pk *PKState, nowMS int64) *PKRuntime {
 		Drops: make(map[uint32]DropItem),
 	}
 
-	if introLockMaps[a.MapID] {
+	if a.IsPK || introLockMaps[a.MapID] {
 		introMS := nowMS + 3000
 		rt.IntroUntil.Set(introMS)
 		a.SetIntroUntil(introMS)
 		a.RegisterDeadline(&rt.IntroUntil)
 		for _, act := range a.ActorsInOrder() {
 			if act != nil && !act.IsNPC && !act.IsSummon {
+				act.PKSafeUntil.Set(introMS)
 				rt.IntroBuffs = append(rt.IntroBuffs, IntroBuffEntry{
 					ActorID: act.ID,
-					InstIDs: [3]uint32{
+					InstIDs: [4]uint32{
+						a.NewObjectID(arena.ObjectTypeBuff),
 						a.NewObjectID(arena.ObjectTypeBuff),
 						a.NewObjectID(arena.ObjectTypeBuff),
 						a.NewObjectID(arena.ObjectTypeBuff),
@@ -214,7 +215,7 @@ func InstallPKRuntime(a *arena.Arena, pk *PKState, nowMS int64) *PKRuntime {
 
 	readyAt := rt.introOrNow(nowMS)
 	firstMapTick := readyAt
-	if !introLockMaps[a.MapID] {
+	if !a.IsPK && !introLockMaps[a.MapID] {
 		firstMapTick = readyAt + 50
 	}
 	rt.NextMapTick.Set(firstMapTick)
@@ -533,6 +534,9 @@ func (rt *PKRuntime) Tick(a *arena.Arena, pk *PKState, nowMS int64) {
 	if rt == nil || a == nil || a.Finished() || (pk != nil && pk.Finished) {
 		return
 	}
+	if rt.IntroUntil.Active && nowMS < rt.IntroUntil.AtMS {
+		return
+	}
 	if !rt.IntroBuffsCleared {
 		rt.IntroBuffsCleared = true
 		for _, entry := range rt.IntroBuffs {
@@ -541,9 +545,6 @@ func (rt *PKRuntime) Tick(a *arena.Arena, pk *PKState, nowMS int64) {
 			}
 		}
 		rt.IntroBuffs = nil
-	}
-	if rt.IntroUntil.Active && nowMS < rt.IntroUntil.AtMS {
-		return
 	}
 
 	rt.tickMapObjects(a, nowMS)
@@ -594,15 +595,7 @@ func (rt *PKRuntime) tickBase(a *arena.Arena, nowMS int64) {
 		}
 		w := a.Map.Data.BaseWaves[wi]
 		id := int(a.NewObjectID(arena.ObjectTypeRobo))
-		beh := arena.NewRoboBehavior(w.Template)
-		beh.ShotSkillID = 1000165
-		beh.ShotIntervalMS = 2400
-		beh.ShotSchool = combatmath.SchoolPhysical
-		beh.ShotDamage = pycompat.MustDecimal("730.8")
-		beh.FireRange = 650
-		beh.InitialRoutePoint = w.Point
-		beh.RoutePoint = w.Point
-		beh.AutoAttack = true
+		beh := NewBaseRobotBehavior(w.Template, w.Point)
 		robot := arena.NewTankActor(arena.TankActorConfig{
 			ID:             id,
 			Name:           "Robot Siêu Cấp",
@@ -625,6 +618,8 @@ func (rt *PKRuntime) tickBase(a *arena.Arena, nowMS int64) {
 				"iFireInterv": "2400",
 				"nFireRange":  "650",
 				"iMp":         "0",
+				"base_robot":  "1",
+				"wave_index":  strconv.Itoa(wi),
 			},
 			Behavior: beh,
 		})
@@ -993,36 +988,62 @@ func StaticPackets(a *arena.Arena, rt *PKRuntime, nowMS int64) []arena.Packet {
 		if npc.HP > 0 {
 			continue
 		}
+		hpVal := int32(0)
+		maxHPVal := int32(0)
+		if a.MapID == 70 && (npc.Template == 4103 || npc.Template == 4104) && (npc.Camp == 1 || npc.Camp == 2) {
+			hpVal = escortBaseHPForPct(escortCampBasePct(rt, npc.Camp))
+			maxHPVal = escortBaseMaxHP
+		}
 		pkts = append(pkts, arena.EncodeSpawnObject(
 			a.SceneID,
 			id,
 			uint32(npc.Template),
 			int16(pycompat.Round(npc.X)),
 			int16(pycompat.Round(npc.Y)),
-			0,
+			hpVal,
 			uint8(npc.Camp),
-			0,
+			maxHPVal,
 			0,
 		))
 	}
 	for _, act := range a.ActorsInOrder() {
-		if act != nil && act.Alive && act.IsRobo {
-			if rb, ok := act.Behavior.(*arena.RoboBehavior); ok && rb.TemplateID > 0 {
-				pos := act.PositionAt(nowMS)
-				hpCeil, _ := a.DecCtx.CeilInt64(act.HP)
-				maxCeil, _ := a.DecCtx.CeilInt64(act.MaxHP)
-				pkts = append(pkts, arena.EncodeSpawnObject(
-					a.SceneID,
-					uint32(act.ID),
-					uint32(rb.TemplateID),
-					int16(pycompat.Round(pos.X)),
-					int16(pycompat.Round(pos.Y)),
-					int32(hpCeil),
-					uint8(act.Camp),
-					int32(maxCeil),
-					0,
-				))
+		if act == nil || !act.Alive {
+			continue
+		}
+		if act.IsRobo {
+			if rp, ok := act.Behavior.(interface{ RoboState() *arena.RoboBehavior }); ok {
+				if rb := rp.RoboState(); rb != nil && rb.TemplateID > 0 {
+					pos := act.PositionAt(nowMS)
+					hpCeil, _ := a.DecCtx.CeilInt64(act.HP)
+					maxCeil, _ := a.DecCtx.CeilInt64(act.MaxHP)
+					pkts = append(pkts, arena.EncodeSpawnObject(
+						a.SceneID,
+						uint32(act.ID),
+						uint32(rb.TemplateID),
+						int16(pycompat.Round(pos.X)),
+						int16(pycompat.Round(pos.Y)),
+						int32(hpCeil),
+						uint8(act.Camp),
+						int32(maxCeil),
+						0,
+					))
+				}
 			}
+		} else if act.IsNPC && act.NPCTemplateID > 0 && (act.Stats == nil || act.Stats["map_object"] != "1") {
+			pos := act.PositionAt(nowMS)
+			hpCeil, _ := a.DecCtx.CeilInt64(act.HP)
+			maxCeil, _ := a.DecCtx.CeilInt64(act.MaxHP)
+			pkts = append(pkts, arena.EncodeSpawnObject(
+				a.SceneID,
+				uint32(act.ID),
+				uint32(act.NPCTemplateID),
+				int16(pycompat.Round(pos.X)),
+				int16(pycompat.Round(pos.Y)),
+				int32(hpCeil),
+				uint8(act.Camp),
+				int32(maxCeil),
+				0,
+			))
 		}
 	}
 	if rt != nil {
@@ -1082,7 +1103,7 @@ func encodeIntroLocks(rt *PKRuntime, nowMS int64) []arena.Packet {
 		return nil
 	}
 	rem := uint32(rt.IntroUntil.AtMS - nowMS)
-	templates := [3]uint32{50353, 336302, 4083}
+	templates := [4]uint32{50353, 336302, 4083, 1}
 	var pkts []arena.Packet
 	for _, entry := range rt.IntroBuffs {
 		for i, tmpl := range templates {
@@ -1105,4 +1126,25 @@ func encodeDeathRoundPacket(d *DeathState, sceneID uint32) arena.Packet {
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(d.RoundNumber))
 	binary.LittleEndian.PutUint32(buf[8:12], sceneID)
 	return arena.Packet{MsgID: 1734, Payload: buf}
+}
+
+const escortBaseMaxHP int32 = 115
+
+// escortBaseHPForPct maps a base HP percentage [0, 100] to the 0..115 HP scale
+// of Map 70 base templates 4103/4104 so Flash HomeModeProxy displays 0%..100%.
+func escortBaseHPForPct(pct int) int32 {
+	if pct <= 0 {
+		return 0
+	}
+	if pct >= 100 {
+		return escortBaseMaxHP
+	}
+	return int32(math.Ceil(float64(pct) * float64(escortBaseMaxHP) / 100.0))
+}
+
+func escortCampBasePct(rt *PKRuntime, camp int) int {
+	if rt != nil && rt.Escort != nil && (camp == 1 || camp == 2) {
+		return rt.Escort.BasePct[camp]
+	}
+	return 100
 }

@@ -5,7 +5,7 @@
     "baselineCatalogSha256": {
       "m6_asset_catalog.json": "950ef6d7c527f76009480e8818844889ae01f95da4452d45032a31437a1d1aeb",
       "m81314_assets_catalog.json": "e25d8a1087f04b0c884591c717042ca8bc5544dd4adb80e7e58c2a7c1ec41da8",
-      "m8_garage_catalog.json": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049"
+      "m8_garage_catalog.json": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f"
     },
     "supplementArchiveSha256": "69e9e26058186d0096f8938567bcf18cc4daee989d512753e778ebcfbf1ef6cd",
     "supplementManifestSha256": "5f0e5bcf2128a8771917281d5e19e45d3a487b1ac15faf08267da770ca9df40e",

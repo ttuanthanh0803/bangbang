@@ -6,6 +6,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/arena"
+	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/tanks"
 	"github.com/bangbang/server-go/internal/protocol"
@@ -89,5 +90,34 @@ func TestPandaParityCapabilitiesCrystalCDRAndStealthAoE(t *testing.T) {
 	mulanAdvanceTo(ar, fc, now+400)
 	if enemy.HP.String() == hpBefore {
 		t.Fatalf("expected Panda E AoE to hit stealthed enemy, HP stayed %s", hpBefore)
+	}
+}
+
+func TestPandaSpaceAuraReflectsEnergyDamageWithoutAttackerAP(t *testing.T) {
+	ar, fc, panda, enemy := setupPandaArena(t, nil)
+	now := fc.Now().UnixMilli()
+
+	// Activate Panda Space aura (slot 2 -> 301301) targeting enemy.
+	ar.HandleInput(panda.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, TargetID: uint32(enemy.ID), DX: 520, DY: 612,
+	}), now)
+	mulanAdvanceTo(ar, fc, now+350)
+	now = fc.Now().UnixMilli()
+
+	enemyHPBefore := enemy.HP.String()
+	// Direct energy Damage without AttackerAP (e.g. Gundam 3-hit passive proc) must not panic
+	// and must default AttackerAP to the attacker's iAttack for Panda's reflect projectile.
+	if _, err := enemy.Damage(ar, panda, pycompat.DecimalFromInt(100), arena.DamageOptions{
+		School: combatmath.SchoolEnergy,
+		Basic:  true,
+	}, now); err != nil {
+		t.Fatalf("enemy.Damage: %v", err)
+	}
+	if len(ar.ActiveProjectiles()) == 0 {
+		t.Fatalf("expected Panda Space aura to spawn reflect projectile")
+	}
+	mulanAdvanceTo(ar, fc, now+400)
+	if enemy.HP.String() == enemyHPBefore {
+		t.Fatalf("expected Panda Space reflect projectile to damage enemy, HP stayed %s", enemyHPBefore)
 	}
 }

@@ -206,9 +206,17 @@ type TeamDirector struct {
 	Base            *modes.BaseState
 	Escort          *modes.EscortState
 	Cow             *modes.CowState
+	MayaQuest       *modes.MayaQuest
 	PKScores        [3]int
 	CollapseWarned  bool
 	CollapseStarted bool
+}
+
+// SetMayaQuest sets the active MayaQuest instance for Map 1 objective planning.
+func (td *TeamDirector) SetMayaQuest(mq *modes.MayaQuest) {
+	if td != nil {
+		td.MayaQuest = mq
+	}
 }
 
 // Orders returns or refreshes team orders for camp (1 or 2) at nowMS.
@@ -252,7 +260,7 @@ func (td *TeamDirector) Orders(
 	case deathMaps[a.MapID]:
 		orders = td.planSurvival(a, camp, bots, reports)
 	default:
-		orders = td.planPK(a, camp, bots, reports, prev)
+		orders = td.planPK(a, camp, bots, reports, prev, nowMS)
 	}
 
 	assignGroupFocus(orders, reports, members, prev.Orders, nowMS, a)
@@ -2298,7 +2306,7 @@ func (td *TeamDirector) planCow(
 	nowMS int64,
 ) []TeamOrder {
 	if td.Cow == nil {
-		return td.planPK(a, camp, bots, reports, prev)
+		return td.planPK(a, camp, bots, reports, prev, nowMS)
 	}
 	cows := make(map[int]*modes.CowObjective, 2)
 	for _, c := range td.Cow.Cows {
@@ -2376,15 +2384,143 @@ func (td *TeamDirector) planPK(
 	bots []teamMember,
 	reports []ContactSample,
 	prev *TeamCampPlan,
+	nowMS int64,
 ) []TeamOrder {
-	core := formationCore(bots)
-	teamCenter := centroidMembers(core)
+	var orders []TeamOrder
+	available := append([]teamMember(nil), bots...)
 	var enemies []ContactSample
 	for _, s := range reports {
 		if !s.Objective && !s.Robo && !s.Barrier {
 			enemies = append(enemies, s)
 		}
 	}
+	core := formationCore(bots)
+	teamCenter := centroidMembers(core)
+
+	// Feed a small objective squad only when no nearby tank fight needs it.
+	nearbyFight := false
+	for _, e := range enemies {
+		if geometry.Dist(e.Pos, teamCenter) < 700 {
+			nearbyFight = true
+			break
+		}
+	}
+
+	if !nearbyFight && (a.MapID == 1 || a.MapID == 18 || a.MapID == 21) {
+		var objTask string
+		var objPoint geometry.Point
+		var hasObj bool
+
+		switch a.MapID {
+		case 18:
+			for _, actor := range a.ActorsInOrder() {
+				if actor.Stats != nil && actor.Stats["totem"] == "1" && actor.Camp == 3-camp && actor.Alive {
+					objTask = "totem"
+					objPoint = ptF(actor.Spawn)
+					hasObj = true
+					break
+				}
+			}
+		case 21:
+			var ownET, enemyET *arena.TankActor
+			for _, actor := range a.ActorsInOrder() {
+				if actor.Stats != nil && actor.Stats["energy_tower"] == "1" {
+					if actor.Camp == camp {
+						ownET = actor
+					} else {
+						enemyET = actor
+					}
+				}
+			}
+			if ownET != nil && ownET.Alive && len(bots) > 0 && !bots[0].actor.HasBuff(10001321, nowMS) {
+				ready := true
+				if beh, ok := ownET.Behavior.(*modes.EnergyTowerBehavior); ok && beh.State != nil {
+					if nowMS < beh.State.EnergyReadyAt.AtMS {
+						ready = false
+					}
+				}
+				if ready {
+					objTask = "totem"
+					objPoint = ptF(ownET.Spawn)
+					hasObj = true
+				}
+			}
+			if !hasObj && enemyET != nil && enemyET.Alive {
+				objTask = "totem"
+				objPoint = ptF(enemyET.Spawn)
+				hasObj = true
+			}
+		case 1:
+			if td.MayaQuest != nil && td.MayaQuest.Announced && !td.MayaQuest.Finished {
+				hunting := td.MayaQuest.HunterCamp == camp
+				targetCamp := camp
+				if hunting {
+					targetCamp = 3 - camp
+				}
+				var chief *arena.TankActor
+				for _, actor := range a.ActorsInOrder() {
+					if actor.Stats != nil && actor.Stats["chieftain"] == "1" && actor.Camp == targetCamp {
+						chief = actor
+						break
+					}
+				}
+				if chief != nil {
+					var seenChief *ContactSample
+					for i := range reports {
+						if reports[i].ID == chief.ID {
+							seenChief = &reports[i]
+							break
+						}
+					}
+					var pt geometry.Point
+					if hunting {
+						if seenChief != nil {
+							pt = seenChief.Pos
+						} else {
+							pt = ptF(chief.Spawn)
+						}
+					} else {
+						pt = chief.PositionAt(nowMS)
+					}
+					objTask = "maya_quest"
+					objPoint = pt
+					hasObj = true
+				}
+			}
+		}
+
+		if hasObj && len(available) > 0 {
+			count := 1
+			if len(bots) >= 4 {
+				count = 2
+			}
+			squad := pickSquad(&available, count, objPoint, "pk:objective", prev, nowMS, false)
+			facingX, facingY := unitVec(objPoint, ptF(a.Map.Spawn(3-camp, 0, false)))
+			for i, m := range squad {
+				point := offsetPoint(objPoint, facingX, facingY, -120, (float64(i)-float64(len(squad)-1)/2.0)*96)
+				orders = append(orders, TeamOrder{
+					ActorID:      m.id,
+					Task:         objTask,
+					Goal:         point,
+					Role:         m.role,
+					Group:        "pk:objective",
+					TargetRadius: 600,
+					HasObjCenter: true,
+					ObjCenter:    objPoint,
+					Rationale:    "Secure a public scoring/buff objective with a small squad.",
+				})
+			}
+		}
+	}
+
+	if len(available) == 0 {
+		sort.SliceStable(orders, func(i, j int) bool { return orders[i].ActorID < orders[j].ActorID })
+		return orders
+	}
+
+	core = formationCore(available)
+	teamCenter = centroidMembers(core)
+
 	var near []ContactSample
 	for _, e := range enemies {
 		if geometry.Dist(e.Pos, teamCenter) < 1100 {
@@ -2428,7 +2564,7 @@ func (td *TeamDirector) planPK(
 	}
 
 	maxSpread := 0.0
-	for _, m := range bots {
+	for _, m := range available {
 		if d := geometry.Dist(m.pos, teamCenter); d > maxSpread {
 			maxSpread = d
 		}
@@ -2440,13 +2576,13 @@ func (td *TeamDirector) planPK(
 			break
 		}
 	}
-	separated := len(bots) > 1 && maxSpread > 540 && !lowNear
+	separated := len(available) > 1 && maxSpread > 540 && !lowNear
 	if separated && len(near) == 0 {
-		anchor := bots[0]
+		anchor := available[0]
 		bestDistSum := math.Inf(1)
-		for _, m := range bots {
+		for _, m := range available {
 			sum := 0.0
-			for _, n := range bots {
+			for _, n := range available {
 				sum += geometry.Dist(m.pos, n.pos)
 			}
 			better := sum < bestDistSum
@@ -2465,7 +2601,7 @@ func (td *TeamDirector) planPK(
 		center = offsetPoint(anchor.pos, fx, fy, 72, 0)
 	}
 
-	ordered := append([]teamMember(nil), bots...)
+	ordered := append([]teamMember(nil), available...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		fi := ordered[i].role != RoleFrontline
 		fj := ordered[j].role != RoleFrontline
@@ -2480,7 +2616,6 @@ func (td *TeamDirector) planPK(
 		return ordered[i].id < ordered[j].id
 	})
 
-	orders := make([]TeamOrder, 0, len(ordered))
 	reserved := make([]geometry.Point, 0, len(ordered))
 	for i, m := range ordered {
 		lateral := (float64(i) - float64(len(ordered)-1)/2.0) * 90.0
@@ -2514,6 +2649,7 @@ func (td *TeamDirector) planPK(
 			Group:        "pk:team",
 			Stance:       stance,
 			TargetRadius: 720,
+			Rationale:    "Fight as a squad, reserve room for frontline/support, rejoin rather than feed alone.",
 		})
 	}
 	sort.SliceStable(orders, func(i, j int) bool { return orders[i].ActorID < orders[j].ActorID })

@@ -2640,7 +2640,7 @@ func NewFullPvENpcBehavior(
 	}
 	pveFireRange := min(nFireRange, skillRange)
 	switch shotSkill {
-	case 1000034, 1000088, 1000103, 1000105, 1000117, 1000118, 1000119, 1000123, 1000128, 1000133, 1000151, 1000122:
+	case 1000034, 1000062, 1000088, 1000103, 1000105, 1000117, 1000118, 1000119, 1000123, 1000128, 1000133, 1000151, 1000122:
 		pveFireRange, _ = strconv.Atoi(armsRow["iFireRange"])
 	case 1000054:
 		pveFireRange = 480
@@ -2760,7 +2760,7 @@ func (b *FullPvENpcBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		return false
 	}
 	if req.Slot != 0 || !self.Alive || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, 0, nowMS) ||
-		nowMS < self.CooldownEnd(0) || (req.Start == req.Dest && b.ShotSkill != 1000034) {
+		nowMS < self.CooldownEnd(0) || (req.Start == req.Dest && b.ShotSkill != 1000034 && b.ShotSkill != 1000062) {
 		return false
 	}
 	if pveIsSupportSkill(b.ShotSkill) {
@@ -3140,22 +3140,33 @@ func (c *Chapter1To5Controller) stopPoints(points map[int]bool, recordStopped bo
 	c.Spawns = rem
 }
 
+func (c *Chapter1To5Controller) openedBarrierRects(a *arena.Arena) []geometry.Rect {
+	if c == nil || a == nil || a.Map == nil || a.Map.Data == nil || len(c.OpenDoors) == 0 {
+		return nil
+	}
+	var rects []geometry.Rect
+	for _, b := range a.Map.Data.PVEBarriers {
+		if c.OpenDoors[b.Point] {
+			rects = append(rects, b.Rect)
+		}
+	}
+	return rects
+}
+
 // RemoveObjects removes static map objects by instance ID and rebuilds battle map geometry.
 func (c *Chapter1To5Controller) RemoveObjects(a *arena.Arena, instances []int, nowMS int64) {
-	var rects []geometry.Rect
+	changed := false
 	for _, inst := range instances {
 		obj, ok := a.Actor((3 << 26) | inst)
 		if ok && obj.Alive {
 			obj.HP = pycompat.DecimalFromInt(0)
 			obj.Alive = false
 			a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(obj.ID))
-			if mr, hasMR := pveActorMapRect(obj); hasMR {
-				rects = append(rects, mr)
-			}
+			changed = true
 		}
 	}
-	if len(rects) > 0 && a.Map != nil {
-		a.Map.RemoveObjects(rects)
+	if changed {
+		arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
 	}
 }
 
@@ -3801,6 +3812,7 @@ func (c *Chapter1To5Controller) tickMechanisms(a *arena.Arena, player *arena.Tan
 				}
 				if math.Hypot(pPos.X-float64(rec.Position[0]), pPos.Y-float64(rec.Position[1])) <= rad {
 					c.OpenDoors[door] = true
+					arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
 					for _, act := range a.ActorsInOrder() {
 						if beh, ok := act.Behavior.(*FullPvENpcBehavior); ok && act.Alive &&
 							(beh.TemplateID == 414 || beh.TemplateID == 415) && beh.Point == door {
@@ -3881,6 +3893,7 @@ func (c *Chapter1To5Controller) tickMechanisms(a *arena.Arena, player *arena.Tan
 			}
 			if has1416 && math.Hypot(pPos.X-float64(rec.Position[0]), pPos.Y-float64(rec.Position[1])) <= 96 {
 				c.OpenDoors[48] = true
+				arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
 				for _, act := range a.ActorsInOrder() {
 					if act.Alive && act.NPCTemplateID == 1414 {
 						c.removeActor(a, act)

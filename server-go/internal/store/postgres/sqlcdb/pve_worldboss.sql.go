@@ -367,6 +367,65 @@ func (q *Queries) MarkWorldBossRewardDelivered(ctx context.Context, arg MarkWorl
 	return result.RowsAffected(), nil
 }
 
+const updateProfileLevelAndExp = `-- name: UpdateProfileLevelAndExp :one
+UPDATE profiles
+SET level = $2,
+    exp = $3,
+    updated_at = NOW()
+WHERE profile_id = $1
+RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
+`
+
+type UpdateProfileLevelAndExpParams struct {
+	ProfileID int64 `json:"profile_id"`
+	Level     int16 `json:"level"`
+	Exp       int32 `json:"exp"`
+}
+
+func (q *Queries) UpdateProfileLevelAndExp(ctx context.Context, arg UpdateProfileLevelAndExpParams) (Profile, error) {
+	row := q.db.QueryRow(ctx, updateProfileLevelAndExp, arg.ProfileID, arg.Level, arg.Exp)
+	var i Profile
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Username,
+		&i.CharUuid,
+		&i.Name,
+		&i.Level,
+		&i.Sex,
+		&i.VipLevel,
+		&i.Avatar,
+		&i.DecorateID,
+		&i.InventorySlots,
+		&i.SelectedTankUuid,
+		&i.TankID,
+		&i.TankLevel,
+		&i.TankStrength,
+		&i.TankExt,
+		&i.HaloID,
+		&i.SkinFrameType,
+		&i.Gold,
+		&i.Silver,
+		&i.Voucher,
+		&i.Honor,
+		&i.Crystal,
+		&i.PresentPoint,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
+	)
+	return i, err
+}
+
 const updateWorldBossRoundHP = `-- name: UpdateWorldBossRoundHP :one
 UPDATE world_boss_rounds
 SET hp = $2,

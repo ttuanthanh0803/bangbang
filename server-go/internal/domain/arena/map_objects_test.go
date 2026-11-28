@@ -124,6 +124,16 @@ func TestMapObjectsPickupsAndShield30101(t *testing.T) {
 	if xpGranted != 150 {
 		t.Fatalf("expected 150 XP from 30110, got %d", xpGranted)
 	}
+
+	// Verify 105 triple-shot actually fires 3 projectiles even when ar.IsPK == false (e.g. PvE).
+	p1.BasicSkillID = 101001
+	p1.Shoot(ar, geometry.Point{X: 644, Y: 612}, arena.ShootOptions{
+		SkillTemplate: 101001,
+		Basic:         true,
+	}, nowMS+20)
+	if p1.MapAmmoRemaining != 14 {
+		t.Fatalf("expected MapAmmoRemaining=14 after triple-shot in non-PK arena, got %d", p1.MapAmmoRemaining)
+	}
 }
 
 func TestMapObjectsAirDropAndDeathHooks(t *testing.T) {

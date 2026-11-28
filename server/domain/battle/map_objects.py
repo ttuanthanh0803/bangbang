@@ -314,7 +314,7 @@ class MapObject(TankActions):
             generation=target.generation,
             begin=now,
             end=now + 5000,
-            amount=target.max_hp * D('.04'),
+            amount=target.max_hp * D('.1'),
         )
         target.repair_ready_at = now + 15000
         packets = (
@@ -539,7 +539,7 @@ def tick(arena, now):
             elif item['template'] == 412:
                 if tank.hp >= tank.max_hp:
                     continue
-                packets += tank.restore_hp(tank.max_hp * D('.1'), now)
+                packets += tank.restore_hp(tank.max_hp * D('.25'), now)
             elif item['template'] == 413:
                 packets += tank._buff(30101, now, duration=-1)
                 if tank.has_buff(30101, now):

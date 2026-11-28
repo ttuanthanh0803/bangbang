@@ -28,27 +28,39 @@
     .primary{height:42px;margin-top:11px;border:1px solid #ffe09a;background:linear-gradient(180deg,#ffc752,#df8720);color:#17353b;font-size:14px}
     .danger{height:36px;margin-top:8px;border:1px solid rgba(255,219,139,.75);background:linear-gradient(180deg,#b9443b,#812824);color:#fff9e9;font-size:12px}
     button:disabled{cursor:wait;opacity:.65}
+    .auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:0 0 12px;padding:4px;border-radius:11px;background:rgba(2,22,29,.62);border:1px solid rgba(255,219,139,.25)}
+    .auth-tab{height:32px;border:0;border-radius:8px;background:transparent;color:#c9dcda;font-size:12px;font-weight:800;cursor:pointer;transition:background .15s,color .15s}
+    .auth-tab.active{background:linear-gradient(180deg,#ffc752,#df8720);color:#17353b}
+    .confirm-group[hidden]{display:none!important}
     .message{min-height:16px;margin:7px 0 0;color:#ffd0c9;font-size:11px;text-align:center}
     .message.success{color:#c8ffd7}
     .welcome-card{padding-top:24px;padding-bottom:22px;text-align:center}
     #gameShell{position:relative;display:none;width:100%;height:100%;background:#000}
-    #game{width:100%;height:calc(100% - 28px);background:#000}
-    .game-toolbar{height:28px;padding:4px 12px;background:#15292e;font-size:12px;text-align:right}
-    .game-toolbar a,.bot-settings-link{color:#ffe09a}
+    #game{width:100%;height:100%;background:#000}
   </style>
 </head>
 <body>
   <main id="entry" class="entry-shell">
     <form class="card screen" id="loginForm" novalidate>
-      <p class="eyebrow">BANG BANG PRIVATE</p>
-      <h1>Chào mừng trở lại</h1>
-      <p class="hint">37abc mở http://127.0.0.1:18083/ — server riêng trên máy này, không trỏ netzone.</p>
+      <p class="eyebrow">BANG BANG</p>
+      <div class="auth-tabs" role="tablist" aria-label="Chế độ tài khoản">
+        <button id="loginTab" class="auth-tab active" type="button" role="tab" aria-selected="true">Đăng nhập</button>
+        <button id="registerTab" class="auth-tab" type="button" role="tab" aria-selected="false">Đăng ký</button>
+      </div>
+      <h1 id="authHeading">Chào mừng trở lại</h1>
+      <p id="authHint" class="hint" hidden></p>
       <label for="username">Tài khoản</label>
       <input id="username" name="username" type="text" autocomplete="username" minlength="3" maxlength="32" required autofocus>
       <label for="password">Mật khẩu</label>
       <div class="password-row">
         <input id="password" name="password" type="password" autocomplete="current-password" minlength="6" required>
         <button id="togglePassword" class="toggle-password" type="button">Hiện</button>
+      </div>
+      <div id="confirmGroup" class="confirm-group" hidden>
+        <label for="confirmPassword">Nhập lại mật khẩu</label>
+        <div class="password-row">
+          <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" minlength="6">
+        </div>
       </div>
       <div class="form-meta"><label class="remember" for="rememberMe"><input id="rememberMe" type="checkbox"> Ghi nhớ tài khoản</label><span>Kết nối máy chủ local</span></div>
       <button id="submitButton" class="primary" type="submit">Đăng nhập</button>
@@ -59,18 +71,23 @@
       <h1>Chào mừng BBer</h1>
       <p id="welcomeAccount" class="hint"></p>
       <button id="enterGameButton" class="primary" type="button">Vào game</button>
-      <p><a class="bot-settings-link" href="/bots.html" target="_blank" rel="noopener">Thiết lập trận bot</a></p>
       <button id="logoutButton" class="danger" type="button">Đăng xuất</button>
       <p id="welcomeError" class="message"></p>
     </section>
   </main>
-  <section id="gameShell"><nav class="game-toolbar"><a href="/bots.html" target="_blank" rel="noopener">Thiết lập trận bot ↗</a></nav><div id="game"></div></section>
+  <section id="gameShell"><div id="game"></div></section>
   <script>
     (function () {
       var loginForm = document.getElementById('loginForm');
       var welcomeScreen = document.getElementById('welcomeScreen');
+      var loginTab = document.getElementById('loginTab');
+      var registerTab = document.getElementById('registerTab');
+      var authHeading = document.getElementById('authHeading');
+      var authHint = document.getElementById('authHint');
       var usernameInput = document.getElementById('username');
       var passwordInput = document.getElementById('password');
+      var confirmGroup = document.getElementById('confirmGroup');
+      var confirmPasswordInput = document.getElementById('confirmPassword');
       var rememberMe = document.getElementById('rememberMe');
       var submitButton = document.getElementById('submitButton');
       var loginError = document.getElementById('loginError');
@@ -78,6 +95,7 @@
       var welcomeError = document.getElementById('welcomeError');
       var gameShell = document.getElementById('gameShell');
       var entry = document.getElementById('entry');
+      var mode = 'login';
       var pending = null;
       // Allow loading directly from 127.0.0.1, localhost, or private host
 
@@ -86,9 +104,32 @@
       function origin() { return location.protocol + '//' + location.host + '/'; }
       function message(node, value, ok) { node.textContent = value || ''; node.className = 'message' + (ok ? ' success' : ''); }
       function show(screen) { loginForm.hidden = screen !== loginForm; welcomeScreen.hidden = screen !== welcomeScreen; }
+      function setMode(nextMode) {
+        mode = nextMode === 'register' ? 'register' : 'login';
+        var isRegister = mode === 'register';
+        loginTab.classList.toggle('active', !isRegister);
+        registerTab.classList.toggle('active', isRegister);
+        loginTab.setAttribute('aria-selected', String(!isRegister));
+        registerTab.setAttribute('aria-selected', String(isRegister));
+        authHeading.textContent = isRegister ? 'Tạo tài khoản mới' : 'Chào mừng trở lại';
+        authHint.hidden = !isRegister;
+        authHint.textContent = isRegister ? 'Tài khoản 3–32 ký tự, mật khẩu tối thiểu 6 ký tự.' : '';
+        confirmGroup.hidden = !isRegister;
+        confirmPasswordInput.required = isRegister;
+        if (!isRegister) confirmPasswordInput.value = '';
+        passwordInput.autocomplete = isRegister ? 'new-password' : 'current-password';
+        submitButton.textContent = isRegister ? 'Đăng ký' : 'Đăng nhập';
+        message(loginError, '', false);
+      }
       function post(url, payload) {
         return fetch(url, {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload||{})})
-          .then(function (r) { if (!r.ok) throw new Error('Máy chủ đang bận.'); return r.json(); });
+          .then(function (r) {
+            return r.json().catch(function () { return null; }).then(function (data) {
+              if (!r.ok) throw new Error((data && data.message) || 'Máy chủ đang bận.');
+              if (!data) throw new Error('Phản hồi máy chủ không hợp lệ.');
+              return data;
+            });
+          });
       }
       function accept(result) {
         if (!result || !result.success || !result.loginToken) throw new Error('Phiên đăng nhập không hợp lệ.');
@@ -96,6 +137,7 @@
         if (rememberMe.checked) localStorage.setItem('bangbang.username', user);
         pending = {username:user, loginToken:String(result.loginToken)};
         passwordInput.value = '';
+        confirmPasswordInput.value = '';
         welcomeAccount.textContent = user;
         message(welcomeError, '', false);
         show(welcomeScreen);
@@ -127,26 +169,33 @@
 
       usernameInput.value = localStorage.getItem('bangbang.username') || '';
       rememberMe.checked = Boolean(usernameInput.value);
+      loginTab.onclick = function () { setMode('login'); };
+      registerTab.onclick = function () { setMode('register'); };
       document.getElementById('togglePassword').onclick = function () {
         var showPw = passwordInput.type === 'password';
         passwordInput.type = showPw ? 'text' : 'password';
+        confirmPasswordInput.type = showPw ? 'text' : 'password';
         this.textContent = showPw ? 'Ẩn' : 'Hiện';
       };
       loginForm.onsubmit = function (ev) {
         ev.preventDefault();
+        var isRegister = mode === 'register';
         var user = trim(usernameInput.value), pw = passwordInput.value;
         message(loginError, '', false);
         if (user.length < 3 || user.length > 32) { message(loginError, 'Tài khoản 3–32 ký tự.'); return false; }
         if (pw.length < 6) { message(loginError, 'Mật khẩu tối thiểu 6 ký tự.'); return false; }
-        submitButton.disabled = true; submitButton.textContent = 'Đang kiểm tra…';
-        post('/api/login', {username:user, password:pw}).then(function (r) {
-          if (!r.success) throw new Error(r.message || 'Sai tài khoản hoặc mật khẩu.');
+        if (isRegister && pw !== confirmPasswordInput.value) { message(loginError, 'Mật khẩu nhập lại không khớp.'); return false; }
+        submitButton.disabled = true;
+        submitButton.textContent = isRegister ? 'Đang đăng ký…' : 'Đang kiểm tra…';
+        post(isRegister ? '/api/register' : '/api/login', {username:user, password:pw}).then(function (r) {
+          if (!r.success) throw new Error(r.message || (isRegister ? 'Không thể đăng ký tài khoản.' : 'Sai tài khoản hoặc mật khẩu.'));
           if (!rememberMe.checked) localStorage.removeItem('bangbang.username');
           accept(r);
         }).catch(function (e) {
           message(loginError, e.message || 'Không thể kết nối máy chủ.', false);
         }).then(function () {
-          submitButton.disabled = false; submitButton.textContent = 'Đăng nhập';
+          submitButton.disabled = false;
+          submitButton.textContent = mode === 'register' ? 'Đăng ký' : 'Đăng nhập';
         });
         return false;
       };

@@ -437,7 +437,7 @@ func TickMapObjects(a *Arena, st *MapObjectsState, nowMS int64) {
 					consumed = false
 				} else {
 					var healAmt apd.Decimal
-					_ = a.DecCtx.Mul(&healAmt, tank.MaxHP, pycompat.MustDecimal("0.1"))
+					_ = a.DecCtx.Mul(&healAmt, tank.MaxHP, pycompat.MustDecimal("0.25"))
 					_, _ = tank.RestoreHP(a, &healAmt, tank, nowMS)
 				}
 			case 413:
@@ -475,6 +475,24 @@ func TickMapObjects(a *Arena, st *MapObjectsState, nowMS int64) {
 	}
 }
 
+// RebuildMapGeometry rebuilds a.Map collision/walkability from all dead MapObjects
+// plus any extra barrier rects (e.g. PvE open_doors), matching map_objects.py::rebuild_geometry.
+func RebuildMapGeometry(a *Arena, extraRemoved ...geometry.Rect) {
+	if a == nil || a.Map == nil {
+		return
+	}
+	removed := make([]geometry.Rect, 0, len(extraRemoved))
+	for _, act := range a.ActorsInOrder() {
+		if act != nil && act.IsMapObject && !act.Alive {
+			if beh, ok := act.Behavior.(*MapObjectBehavior); ok && beh.HasMapRect {
+				removed = append(removed, beh.MapRect)
+			}
+		}
+	}
+	removed = append(removed, extraRemoved...)
+	a.Map.RemoveObjects(removed)
+}
+
 // HandleMapObjectDeath runs post-destruction map-object effects: random pickup drop, spider_nest, pve_ambush,
 // and PvE chapter object_destroyed callback (map_objects.py::MapObject.commit_hp).
 func HandleMapObjectDeath(a *Arena, st *MapObjectsState, obj, _ *TankActor, nowMS int64) {
@@ -500,4 +518,5 @@ func HandleMapObjectDeath(a *Arena, st *MapObjectsState, obj, _ *TankActor, nowM
 			st.OnPvEObjectDestroyed(a, obj, nowMS)
 		}
 	}
+	RebuildMapGeometry(a)
 }

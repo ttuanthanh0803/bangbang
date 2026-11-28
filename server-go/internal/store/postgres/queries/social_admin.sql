@@ -249,3 +249,44 @@ WHERE mail_id = $1 AND profile_id = $2;
 SELECT * FROM profiles
 WHERE char_uuid = $1 OR name = $1
 LIMIT 1;
+
+-- name: GetProfileByNameInsensitive :one
+SELECT * FROM profiles
+WHERE LOWER(name) = LOWER($1)
+LIMIT 1;
+
+-- Player-to-player / Flash Mail queries
+-- name: InsertPlayerMail :exec
+INSERT INTO mails (
+    id, profile_id, recipient_json, subject, body, rewards_json, created_at_sec,
+    sender_profile_id, sender_name, mail_type, send_mode, cash_num, items_json, tank_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    $8, $9, $10, $11, $12, $13, $14
+);
+
+-- name: UpdateMailAttachments :exec
+UPDATE mails
+SET cash_num = $3,
+    items_json = $4,
+    tank_json = $5,
+    send_mode = $6,
+    rewards_json = $7,
+    claimed_at_sec = $8,
+    read_at_sec = COALESCE(read_at_sec, $9)
+WHERE id = $1 AND profile_id = $2;
+
+-- name: ReturnMailToSender :exec
+UPDATE mails
+SET profile_id = $3,
+    recipient_json = $4,
+    sender_profile_id = $5,
+    sender_name = $6,
+    mail_type = $7,
+    send_mode = $8,
+    read_at_sec = NULL
+WHERE id = $1 AND profile_id = $2;
+
+-- name: DeleteGarageTankByUUID :exec
+DELETE FROM garage_tanks
+WHERE profile_id = $1 AND uuid = $2;

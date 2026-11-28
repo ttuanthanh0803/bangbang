@@ -150,6 +150,33 @@ func TestGuildCAPIRoutes(t *testing.T) {
 		t.Fatalf("goodsshopquickquery.php failed: %d %s", rec.Code, rec.Body.String())
 	}
 
+	reqNormal := httptest.NewRequest(http.MethodGet, "/capi/goodsshopquickquery.php?tid=3000148", nil)
+	recNormal := httptest.NewRecorder()
+	mux.ServeHTTP(recNormal, reqNormal)
+	if recNormal.Code != http.StatusOK ||
+		!strings.Contains(recNormal.Body.String(), `amount="1"`) ||
+		!strings.Contains(recNormal.Body.String(), `template_oid="3000148"`) ||
+		!strings.Contains(recNormal.Body.String(), `goods_id="998005119"`) {
+		t.Fatalf("goodsshopquickquery.php normal item failed: %d %s", recNormal.Code, recNormal.Body.String())
+	}
+
+	reqMulti := httptest.NewRequest(http.MethodGet, "/capi/goodsshopquickquery.php?gt=100&st=0&tid=3000148,3000147", nil)
+	recMulti := httptest.NewRecorder()
+	mux.ServeHTTP(recMulti, reqMulti)
+	if recMulti.Code != http.StatusOK ||
+		!strings.Contains(recMulti.Body.String(), `amount="2"`) ||
+		!strings.Contains(recMulti.Body.String(), `template_oid="3000148"`) ||
+		!strings.Contains(recMulti.Body.String(), `template_oid="3000147"`) {
+		t.Fatalf("goodsshopquickquery.php multi tid failed: %d %s", recMulti.Code, recMulti.Body.String())
+	}
+
+	reqMiss := httptest.NewRequest(http.MethodGet, "/capi/goodsshopquickquery.php?tid=999999999", nil)
+	recMiss := httptest.NewRecorder()
+	mux.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusOK || !strings.Contains(recMiss.Body.String(), `amount="0"`) {
+		t.Fatalf("goodsshopquickquery.php missing tid failed: %d %s", recMiss.Code, recMiss.Body.String())
+	}
+
 	for _, path := range []string{
 		"/capi/cguildlist.php?p=1&li=10",
 		"/capi/cguildjoinlist.php?p=0&li=10",

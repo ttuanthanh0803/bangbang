@@ -8,6 +8,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/tanks"
+	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
@@ -100,5 +101,68 @@ func TestPumpkinParityChargesAndCrystalCDR(t *testing.T) {
 	}
 	if pkt := beh.CooldownPacket(ar, pump, 1, now); pkt == nil {
 		t.Fatalf("expected non-nil CooldownPacket for slot 1")
+	}
+}
+
+func TestPumpkinPassiveTargetRules(t *testing.T) {
+	ar, fc, pump, enemy := setupPumpkinArena(t, nil)
+	now := fc.Now().UnixMilli()
+	zero := pycompat.DecimalFromInt(0)
+
+	// Summon (IsSummon = true) must NOT trigger passive.
+	summon, err := ar.SpawnSummon(enemy, arena.SummonConfig{
+		TankID: 10000019, Level: 1, Camp: 2, Position: geometry.IntPoint{X: 515, Y: 612},
+		Behavior: &arena.BaseBehavior{}, Name: "Summon",
+	}, now)
+	if err != nil {
+		t.Fatalf("SpawnSummon: %v", err)
+	}
+	summon.CommitHP(ar, zero, pump, false, now)
+	ar.Step(now)
+
+	countGhosts := func() int {
+		n := 0
+		for _, act := range ar.ActorsInOrder() {
+			if _, isGhost := act.Behavior.(*tanks.PumpkinGhostBehavior); isGhost {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countGhosts(); got != 0 {
+		t.Fatalf("expected 0 PumpkinGhosts when IsSummon dies, got %d", got)
+	}
+
+	// Destructible map object (crate/sandbag: IsMapObject = true, IsMapTurret = false) must NOT trigger passive.
+	crate := arena.NewTankActor(arena.TankActorConfig{
+		ID: 9001, Name: "Crate", TankID: 10000019, TankLevel: 1, Camp: 0,
+		IsNPC: true, IsMapObject: true, Position: geometry.IntPoint{X: 490, Y: 612},
+		Stats: gamedata.Row{"iHp": "100"}, Behavior: arena.NewMapObjectBehavior(402, geometry.Rect{}, true),
+	})
+	ar.AddActor(crate, now+5)
+	crate.CommitHP(ar, zero, pump, false, now+5)
+	ar.Step(now + 5)
+	if got := countGhosts(); got != 0 {
+		t.Fatalf("expected 0 PumpkinGhosts when crate/sandbag IsMapObject dies, got %d", got)
+	}
+
+	// Enemy Turret (IsNPC = true, IsMapObject = true, IsMapTurret = true) MUST trigger passive.
+	turret := arena.NewTankActor(arena.TankActorConfig{
+		ID: 9002, Name: "EnemyTurret", TankID: 10000019, TankLevel: 1, Camp: 2,
+		IsNPC: true, IsMapObject: true, IsMapTurret: true, Position: geometry.IntPoint{X: 500, Y: 612},
+		Stats: gamedata.Row{"iHp": "100"}, Behavior: &arena.BaseBehavior{},
+	})
+	ar.AddActor(turret, now+10)
+	turret.CommitHP(ar, zero, pump, false, now+10)
+	ar.Step(now + 10)
+	if got := countGhosts(); got != 1 {
+		t.Fatalf("expected 1 PumpkinGhost when enemy turret dies, got %d", got)
+	}
+
+	// Enemy Tank MUST trigger passive.
+	enemy.CommitHP(ar, zero, pump, false, now+20)
+	ar.Step(now + 20)
+	if got := countGhosts(); got != 2 {
+		t.Fatalf("expected 2 PumpkinGhosts total after enemy tank death, got %d", got)
 	}
 }

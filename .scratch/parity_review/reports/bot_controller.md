@@ -16,6 +16,11 @@
 | 4 | Medium | `bot_guild_ai.py` (`busy`, `decide`) | Guild battle AI (`bot_guild_ai.py`) evaluates `busy()` and active guild skill groups `1100`, `1500`, `1800`, `2600`, `3100`, `3300` on delayed observations. | Ported `GuildBusy` and `GuildDecide` into `guild_ai.go` using `apd.Decimal` thresholds (`.80`, `.72`), `arena.GuildNearby`, `IsRecastSlot` (`AI05..19`), and `Perform(..., 4, ...)` wired in `Controller.Tick`. | Fixed/Verified via `TestGuildAIBusyAndDecide`. |
 | 5 | Low | `sort.Slice` determinism & `pycompat.Round` | Python `sort()` / `sorted()` is Timsort (stable) and `round()` is banker's rounding. | All sorting in `server-go/internal/domain/bots/` uses `sort.SliceStable` and rounding uses `pycompat.Round`. | Verified clean. |
 | 6 | Low | `parity_audit_test.go:149` compile error | `TestDelayedObservationGenerationResetAndShiftAll` referenced undefined `protocol.MsgSBattleSceneUpdate`. | Replaced with explicit check that no combat/spawn/cooldown/beam-aim packets (`MsgSBattleSpawnObj`, `MsgSBattleCooldown`, `MsgSBattleBeamAim`) are emitted before `NoticeAt` matures. | Fixed in `parity_audit_test.go`. |
+| 7 | High | `bot_elite.py:1103` Local legacy map delegation | On `LOCAL_LEGACY_MAPS` (1, 4, 17, 18, 19, 20, 21, 34, 35, 36), when mature non-barrier enemy is within 960px, Python switches to `legacy_contact` micro-policy, delegating to `legacyDecide` with `eliteAim`. | `controller.go` implemented `localLegacyMap` check in `eliteDecide`, sets `brain.EliteMicroPolicy = "legacy_contact"`, and runs `c.legacyDecide` with `eliteAim`. | Fixed/Verified via `TestEliteTargetSelectionAndLegacyContactParity`. |
+| 8 | High | `bot_elite.py:select_target` & `_target_score` | Target selection includes sticky target window (650ms, -85 bonus), soft guard (+360), focus target (-240), low HP <= 0.23 (-140), CC continuation (-90), ally peel weighting (-250*(1-ratio)), skirmisher range bonus (-45), friends focus (-30*min(3, count)). | `controller.go` ported exact Python formula into `selectEliteTarget`, managing `EliteTargetUntil` deadline registered with `Arena.DeadlineRegistry`. | Fixed/Verified via `TestEliteTargetSelectionAndLegacyContactParity`. |
+| 9 | Medium | `bot_ai.py:living_allies` Map object exclusion | Python excludes map objects (`npc_template` or `is_map_object`) from living ally walking obstacles. | `controller.go` added `!other.IsMapObject` in `livingAllyPositions` and `nearbyAllies`. | Fixed clean. |
+| 10 | Medium | `bot_ai.py:638` Pea photosynthesis immediate cancel | Pea Shooter (`10000033`) immediately cancels photosynthesis on step start via `_activity(now)` on `SetMotion`. | `controller.go` calls `actor.Behavior.Update(a, actor, nowMS)` synchronously on `10000033` immediately following `actor.SetMotion`. | Fixed/Verified in `TestEliteTargetSelectionAndLegacyContactParity`. |
+| 11 | High | `bot_teamwork.py:1331-1386` PK objective squads & formation | In `_pk_plan`, when no nearby fight, bots assign 1-2 bots to public objectives on Maps 18 (Totem), 21 (Energy Tower), and 1 (Maya Quest). Remaining `available` bots form the combat group. | `teamwork.go` ported objective squad picking and scoping into `td.planPK`, wire `SetMayaQuest`, and pass `nowMS`. | Fixed clean. |
 
 ## Function map
 
@@ -60,9 +65,12 @@
 - Verified `TestIronManAimBotChannelViaControllerTick` (IronMan bot casts Space `363301` and emits `MsgSBattleBeamAim` `1603` with exact 8-byte little-endian payload prefix matching `struct.pack('<Ihh', ...)`).
 - Verified `TestDelayedObservationGenerationResetAndShiftAll` (delayed `NoticeAt` gating, `ObserveElite` physical-only `332205` vs `351401` reflect, `ShiftAll(5000)`, and `Generation` respawn reset).
 - Verified `TestGuildAIBusyAndDecide`, `TestChannelAimSteeringGeneralAndExcluded`, and `TestProfileAI01To20HelpersAndChoices` in `server-go/internal/domain/bots/controller_ai_test.go`.
+- Verified `TestEliteTargetSelectionAndLegacyContactParity` in `server-go/internal/domain/bots/parity_audit_test.go`.
 
 ## Tests added / run
 
 - Added `server-go/internal/domain/bots/controller_ai_test.go` (`TestGuildAIBusyAndDecide`, `TestChannelAimSteeringGeneralAndExcluded`, `TestProfileAI01To20HelpersAndChoices`).
-- Ran `gofmt -w` on `guild_ai.go`, `profiles_ai01_20.go`, `profiles.go`, `controller.go`, `controller_ai_test.go`.
-- Ran `cd server-go && go test -race -count=1 -run "TestBotAndPKGoldenDiff|TestController|TestIronMan|TestDelayed|TestGuildAI|TestChannelAim|TestProfileAI" ./internal/domain/bots/...`.
+- Added `server-go/internal/domain/bots/export_test.go` to cleanly export whitebox test helpers (`BrainOfOrDefault`, `WalkForTest`, `SelectEliteTargetForTest`).
+- Appended `TestEliteTargetSelectionAndLegacyContactParity` in `server-go/internal/domain/bots/parity_audit_test.go`.
+- Ran `gofmt -w` on all modified files in `server-go/internal/domain/bots/`.
+- Ran `cd server-go && go test -race -v ./internal/domain/bots/...` (all 20 test cases pass clean in ~87s with `-race`).

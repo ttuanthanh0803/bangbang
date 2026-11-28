@@ -108,6 +108,13 @@ func (t *ThachSanhBehavior) reward(a *arena.Arena, self *arena.TankActor, gen in
 	}
 }
 
+func isThachSanhRewardTarget(target *arena.TankActor) bool {
+	if target == nil {
+		return false
+	}
+	return !target.IsMapObject && !target.IsMapTurret && !target.IsBase && !target.IsSummon && target.OwnerID == 0
+}
+
 func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) {
 	raw := proj.Raw
 	if proj.SkillTemplate == 338201 {
@@ -139,7 +146,7 @@ func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankAc
 			Lifesteal:       ls,
 			CriticalDisplay: proj.CriticalDisplay,
 		}, nowMS)
-		if wasAlive && !target.Alive {
+		if wasAlive && !target.Alive && isThachSanhRewardTarget(target) {
 			t.reward(a, self, proj.SourceGeneration, nowMS)
 		}
 	}
@@ -176,7 +183,11 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 			}
 		}
 	}
-	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
+	var wallFrac float64
+	var hasWall bool
+	if !proj.ThroughWalls && proj.SkillTemplate != 338311 {
+		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, false)
+	}
 	for _, c := range contacts {
 		if hasWall && c.f >= wallFrac {
 			break
@@ -261,6 +272,7 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 			SkillTemplate:   tmpl,
 			School:          combatmath.SchoolPhysical,
 			Basic:           true,
+			ThroughWalls:    tmpl == 338311,
 			Raw:             decMul(a.DecCtx, decMulStr(a.DecCtx, power, "1.5"), ratio),
 			Start:           &start,
 			Power:           power,

@@ -50,7 +50,7 @@ func Defaults() Config {
 		TCPBind:            "0.0.0.0",
 		TCPPort:            49119,
 		PolicyPort:         41843,
-		LogLevel:           "info",
+		LogLevel:           "debug",
 		DataDir:            "../data",
 		WWWDir:             "../www",
 		AssetCacheFallback: true,

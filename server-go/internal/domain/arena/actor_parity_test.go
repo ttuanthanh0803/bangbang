@@ -282,10 +282,10 @@ func TestActorParityStealthBreakOnDamageAndCast(t *testing.T) {
 		t.Fatalf("expected a2 to be untargetable while having buff 358902")
 	}
 
-	// Dealing damage to a2 breaks stealth
+	// Dealing damage to a2 preserves buff 358902 (only attacking breaks it)
 	_, _ = a1.Damage(ar, a2, pycompat.MustDecimal("100"), arena.DamageOptions{School: combatmath.SchoolPhysical}, 1000)
-	if a2.HasBuff(358902, 1000) {
-		t.Fatalf("expected buff 358902 to be removed upon taking damage")
+	if !a2.HasBuff(358902, 1000) {
+		t.Fatalf("expected buff 358902 to remain active upon taking damage")
 	}
 
 	// Give a1 rune stealth buff 30105
@@ -293,14 +293,14 @@ func TestActorParityStealthBreakOnDamageAndCast(t *testing.T) {
 	if !a1.HasBuff(30105, 1000) {
 		t.Fatalf("expected buff 30105")
 	}
-	// Casting basic attack breaks stealth
+	// Casting basic attack preserves rune stealth buff 30105 until its countdown expires
 	a1.HandleInput(ar, protocol.MsgCBattleAttack, []byte{
 		0x01, 0x00, 0x00, 0x00, // sceneID: 1
 		0xbc, 0x01, 0x64, 0x02, // sx: 444, sy: 612
 		0xd4, 0x01, 0x64, 0x02, // dx: 468, dy: 612
 	}, 1000)
-	if a1.HasBuff(30105, 1000) {
-		t.Fatalf("expected buff 30105 to be removed upon attack")
+	if !a1.HasBuff(30105, 1000) {
+		t.Fatalf("expected buff 30105 to remain active upon attack until duration expires")
 	}
 }
 

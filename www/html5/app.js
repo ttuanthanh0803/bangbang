@@ -1,4 +1,4 @@
-import {M81337Connection as M8Connection} from './m81337_connection.js';
+import {M81346Connection as M8Connection} from './m81346_quest_connection.js';
 import {M8BattleAssets} from './m8_assets.js';
 import {M8UI} from './m8_ui.js';
 import {BattleView} from './battle_view.js';

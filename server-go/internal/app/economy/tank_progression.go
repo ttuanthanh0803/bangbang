@@ -129,6 +129,7 @@ func ApplyTankUpgradeOrStrengthen(
 			"nTankLevel": strconv.Itoa(int(tank.Level)),
 			"nLevel":     strconv.Itoa(int(tank.StthLevel) + 1),
 		})
+		var nextLevelRow gamedata.Row
 		var recipeRow gamedata.Row
 		var op uint8
 		if msgID == protocol.MsgCTankStrengthen {
@@ -144,10 +145,11 @@ func ApplyTankUpgradeOrStrengthen(
 			if tank.Level >= 6 {
 				return errors.New("tank is already level 6")
 			}
-			if _, err := cat.TableRow("TankUpTemplate_table.xml", map[string]string{
+			nextLevelRow, err = cat.TableRow("TankUpTemplate_table.xml", map[string]string{
 				"nTankId": strconv.Itoa(int(tank.TankID)),
 				"nLevel":  strconv.Itoa(int(tank.Level) + 1),
-			}); err != nil {
+			})
+			if err != nil {
 				return errors.New("next level template missing")
 			}
 			upRow, err := cat.TableRow("TankUpTemplate_table.xml", map[string]string{
@@ -239,6 +241,9 @@ func ApplyTankUpgradeOrStrengthen(
 			tank.StthLevel = 0
 			tank.StthCount = 0
 			tank.NExp = 0
+			if err := grantTankLevelAwardSkinTx(ctx, q, cat, clk, profileID, int(tank.TankID), nextLevelRow, &items, touchedConts); err != nil {
+				return err
+			}
 		}
 
 		if err := q.UpdateGarageTankProgression(ctx, sqlcdb.UpdateGarageTankProgressionParams{
@@ -300,6 +305,17 @@ func ApplyTankUpgradeOrStrengthen(
 			frames = append(frames, protocol.EncodeMilitaryStarUpdate(uint32(stars)))
 		}
 
+		if touchedConts[6] {
+			if frameUpdates, fErr := RecomputeTankSkinFramesTx(ctx, q, cat, profileID, []int{int(tank.TankID)}, clk.Now().Unix()); fErr != nil {
+				return fErr
+			} else {
+				frames = append(frames, frameUpdates...)
+				if updatedTank, gErr := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{ProfileID: profileID, Uuid: tankUUID}); gErr == nil {
+					tank.SkinFrameType = updatedTank.SkinFrameType
+				}
+			}
+		}
+
 		frames = append(frames, protocol.EncodeTankUpdate(dbTankToWire(tank, selected), op))
 		res.Frames = frames
 		return nil
@@ -315,10 +331,15 @@ func ApplyTankSkin(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	cat *gamedata.Catalog,
+	clk clock.Clock,
 	profileID int64,
 	payload []byte,
 	inBattle bool,
 ) TankOpResult {
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	nowSec := clk.Now().Unix()
 	r := protocol.NewReader(payload)
 	tankUUID, c1, err := protocol.DecodePStringChecked(r, 200)
 	if err != nil || tankUUID == "" {
@@ -341,6 +362,10 @@ func ApplyTankSkin(
 
 	var res TankOpResult
 	txErr := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		cleanupFrames, cErr := CleanupExpiredSkinsTx(ctx, q, cat, profileID, nowSec)
+		if cErr != nil {
+			return cErr
+		}
 		profile, err := q.GetProfileForUpdate(ctx, profileID)
 		if err != nil {
 			return err
@@ -385,8 +410,8 @@ func ApplyTankSkin(
 			if skinItem == nil {
 				return errors.New("bạn chưa sở hữu skin này")
 			}
-			if skinItem.LifeTime != 0 {
-				return errors.New("skin có thời hạn chưa được hỗ trợ trong lượt này")
+			if skinItem.LifeTime > 0 && int64(skinItem.LifeTime) <= nowSec {
+				return errors.New("skin này đã hết hạn")
 			}
 			tplType, tplTankID, ext, ok := resolveSkinItemTemplate(cat, int(skinItem.TemplateID))
 			if !ok || tplType != 29 || tplTankID != int(tank.TankID) {
@@ -463,7 +488,7 @@ func ApplyTankSkin(
 				return err
 			}
 		}
-		res.Frames = [][]byte{protocol.EncodeTankUpdate(dbTankToWire(tank, selected), 0x0a)}
+		res.Frames = append(cleanupFrames, protocol.EncodeTankUpdate(dbTankToWire(tank, selected), 0x0a))
 		return nil
 	})
 	if txErr != nil {
@@ -539,6 +564,91 @@ var blockedSkinExts = map[tankSkinKey]bool{
 	{10000078, 10648}: true,
 }
 
+func grantTankLevelAwardSkinTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	clk clock.Clock,
+	profileID int64,
+	tankID int,
+	nextLevelRow gamedata.Row,
+	items *[]sqlcdb.InventoryItem,
+	touchedConts map[int32]bool,
+) error {
+	if atoiDef(nextLevelRow["nAwardType1"]) != 2 {
+		return nil
+	}
+	awardItemID := atoiDef(nextLevelRow["nAwardParam1"])
+	if awardItemID <= 0 {
+		return nil
+	}
+	itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{
+		"nItemId": strconv.Itoa(awardItemID),
+	})
+	if err != nil {
+		return nil
+	}
+	if atoiDef(itemRow["nType"]) != 29 || atoiDef(itemRow["nContType"]) != 6 || atoiDef(itemRow["iReuseA"]) != tankID {
+		return nil
+	}
+	maxSlot := int16(-1)
+	for _, it := range *items {
+		if it.Container != 6 || it.Count <= 0 {
+			continue
+		}
+		if int(it.TemplateID) == awardItemID {
+			return nil
+		}
+		if it.SlotNo > maxSlot {
+			maxSlot = it.SlotNo
+		}
+	}
+	nowSec := int32(clk.Now().Unix())
+	newIt := sqlcdb.InventoryItem{
+		ProfileID:  profileID,
+		Container:  6,
+		Uuid:       fmt.Sprintf("tank-up-%s-%s", newHex8(), newHex8()),
+		TemplateID: int32(awardItemID),
+		ExtFlag:    1,
+		Count:      1,
+		CreateTime: nowSec,
+		SlotNo:     maxSlot + 1,
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID:  newIt.ProfileID,
+		Container:  newIt.Container,
+		Uuid:       newIt.Uuid,
+		TemplateID: newIt.TemplateID,
+		ExtFlag:    newIt.ExtFlag,
+		Count:      newIt.Count,
+		CreateTime: newIt.CreateTime,
+		SlotNo:     newIt.SlotNo,
+	}); err != nil {
+		return err
+	}
+	*items = append(*items, newIt)
+	touchedConts[6] = true
+	return nil
+}
+
+func isTankLevelAwardSkin(cat *gamedata.Catalog, templateID, tankID int) bool {
+	if cat == nil || templateID <= 0 || tankID <= 0 {
+		return false
+	}
+	tbl, ok := cat.Table("TankUpTemplate_table.xml")
+	if !ok {
+		return false
+	}
+	tidStr := strconv.Itoa(tankID)
+	tplStr := strconv.Itoa(templateID)
+	for _, row := range tbl.Rows() {
+		if row["nTankId"] == tidStr && atoiDef(row["nAwardType1"]) == 2 && row["nAwardParam1"] == tplStr {
+			return true
+		}
+	}
+	return false
+}
+
 func skinEffectSupported(cat *gamedata.Catalog, templateID, tankID, external int) bool {
 	if external <= 0 {
 		return false
@@ -550,13 +660,20 @@ func skinEffectSupported(cat *gamedata.Catalog, templateID, tankID, external int
 	if allowed, ok := approvedOverrideSkinItems[key]; ok {
 		return allowed[templateID]
 	}
-	var raw map[string]map[string]any
-	if err := json.Unmarshal(cat.SkinEffectMaps(), &raw); err != nil {
-		return false
+	if isTankLevelAwardSkin(cat, templateID, tankID) {
+		return true
 	}
-	if spec, ok := raw[strconv.Itoa(external)]; ok {
-		specTank, ok := spec["tank"].(float64)
-		return ok && int(specTank) == tankID
+	if cat != nil {
+		if _, ok := cat.SkinAttrTemplate(external); ok {
+			return true
+		}
+		var raw map[string]map[string]any
+		if err := json.Unmarshal(cat.SkinEffectMaps(), &raw); err == nil {
+			if spec, ok := raw[strconv.Itoa(external)]; ok {
+				specTank, ok := spec["tank"].(float64)
+				return ok && int(specTank) == tankID
+			}
+		}
 	}
 	return false
 }

@@ -113,3 +113,68 @@ func TestMermaidBehaviorCapabilitiesAndCrystalCDR(t *testing.T) {
 	}
 	_ = mermaidAdvanceTo(ar, fc, now+1000)
 }
+
+func TestMermaidSlot1GeyserLifecycle(t *testing.T) {
+	ar, fc, p1, p2 := setupMermaidArena(t, nil)
+	now := fc.Now().UnixMilli()
+	ar.FlushPackets()
+
+	castPkts := ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: int16(p2.Position.X), DY: int16(p2.Position.Y),
+	}), now)
+	if len(castPkts) == 0 {
+		t.Fatalf("expected cast packets for slot 1")
+	}
+
+	// Advance to 1000800ms when geyser triggers.
+	stepPkts := mermaidAdvanceTo(ar, fc, now+800)
+
+	var (
+		sawExpireWarn bool
+		spawnIndex    = -1
+		removeIndex   = -1
+		spawnObjID    uint32
+	)
+
+	for idx, p := range stepPkts {
+		switch p.MsgID {
+		case protocol.MsgSBattleScene:
+			u, err := arena.DecodeSceneUpdate(p.Payload)
+			if err != nil {
+				t.Fatalf("DecodeSceneUpdate error: %v", err)
+			}
+			if len(u.ExpiredBullets) > 0 {
+				sawExpireWarn = true
+			}
+			if len(u.Removed) > 0 {
+				for _, rem := range u.Removed {
+					if spawnObjID != 0 && rem == spawnObjID {
+						removeIndex = idx
+					}
+				}
+			}
+		case protocol.MsgSBattleSpawnObj:
+			sp, err := arena.DecodeSpawnObject(p.Payload)
+			if err != nil {
+				t.Fatalf("DecodeSpawnObject error: %v", err)
+			}
+			if sp.TemplateID == 340202 {
+				spawnIndex = idx
+				spawnObjID = sp.ObjectID
+			}
+		}
+	}
+
+	if !sawExpireWarn {
+		t.Fatalf("expected warning object (340201) to be expired in step packets")
+	}
+	if spawnIndex < 0 {
+		t.Fatalf("expected geyser object (340202) spawn packet")
+	}
+	if removeIndex < 0 {
+		t.Fatalf("expected geyser object (340202) remove packet")
+	}
+	if spawnIndex >= removeIndex {
+		t.Fatalf("geyser spawn packet (index %d) must precede remove packet (index %d) so client removes the circle", spawnIndex, removeIndex)
+	}
+}

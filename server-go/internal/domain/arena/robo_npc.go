@@ -62,6 +62,11 @@ func (r *RoboBehavior) CollisionRect() (geometry.Rect, bool) {
 	return r.MapRect, r.HasMapRect
 }
 
+// RoboState returns the underlying RoboBehavior for behaviors that embed *RoboBehavior.
+func (r *RoboBehavior) RoboState() *RoboBehavior {
+	return r
+}
+
 // RegisterDeadlines registers RoboBehavior deadlines with an Arena registry.
 func (r *RoboBehavior) RegisterDeadlines(reg *DeadlineRegistry) {
 	if r == nil || reg == nil {
@@ -634,7 +639,7 @@ func (m *MapObjectBehavior) CancelRepair(a *Arena, self *TankActor, nowMS int64)
 	}
 }
 
-// StartRepair begins a 5-second repair channel onto target restoring 4% MaxHP per second.
+// StartRepair begins a 5-second repair channel onto target restoring 10% MaxHP per second.
 func (m *MapObjectBehavior) StartRepair(a *Arena, self, target *TankActor, nowMS int64) {
 	if a == nil || self == nil || target == nil || !self.Alive || !target.Alive {
 		return
@@ -645,7 +650,7 @@ func (m *MapObjectBehavior) StartRepair(a *Arena, self, target *TankActor, nowMS
 	m.RepairTargetID = target.ID
 	m.RepairTargetGen = target.Generation
 	var amt apd.Decimal
-	_ = a.DecCtx.Mul(&amt, target.MaxHP, pycompat.MustDecimal("0.04"))
+	_ = a.DecCtx.Mul(&amt, target.MaxHP, pycompat.MustDecimal("0.1"))
 	m.RepairAmount = &amt
 	target.RepairReadyAt.Set(nowMS + 15000)
 

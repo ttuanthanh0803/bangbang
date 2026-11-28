@@ -195,7 +195,8 @@ func (p *PumpkinBehavior) summonStats(a *arena.Arena, self *arena.TankActor, now
 }
 
 func (p *PumpkinBehavior) OnTargetDeath(a *arena.Arena, self, victim *arena.TankActor, nowMS int64) {
-	if !self.Alive || victim.Camp == self.Camp || victim.IsNPC || victim.IsSummon {
+	if self == nil || victim == nil || !self.Alive || victim.Camp == self.Camp || victim.IsSummon ||
+		(victim.IsMapObject && !victim.IsMapTurret) || victim.IsBase {
 		return
 	}
 	minOwner := self.ID

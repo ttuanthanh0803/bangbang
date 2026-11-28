@@ -47,6 +47,7 @@ STARTER_PROFILE = {
         {'tank_id': 10000001, 'level': 1, 'stth_level': 0},
         {'tank_id': 10000002, 'level': 1, 'stth_level': 0},
         {'tank_id': 10000008, 'level': 1, 'stth_level': 0},
+        {'tank_id': 10000072, 'level': 1, 'stth_level': 0},
     ],
 }
 

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,6 +15,9 @@ import (
 
 	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/domain/ranked"
+	"github.com/bangbang/server-go/internal/domain/vip"
+	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/protocol"
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
@@ -24,6 +29,7 @@ type SharedParticipant struct {
 	AcctID         uint32
 	Name           string
 	Camp           int
+	TankUUID       string
 	TankID         int
 	Bot            bool
 	Kills          int
@@ -32,6 +38,11 @@ type SharedParticipant struct {
 	Outcome        ranked.Outcome // Optional override; inferred from WinnerCamp/Camp when empty.
 	SilverReward   int64
 	GoldReward     int64
+	CharExpReward  int
+	TankExpReward  int
+	VIPBoosted     bool
+	NoGoldenPool   bool
+	AwardItems     []protocol.AwardEntry
 }
 
 // SharedMatchRequest carries all outcomes and per-participant rewards for atomic match settlement.
@@ -43,6 +54,7 @@ type SharedMatchRequest struct {
 	WinnerCamp   int
 	ElapsedSec   int
 	EndedMS      int64
+	Catalog      *gamedata.Catalog
 	Participants []SharedParticipant
 }
 
@@ -56,6 +68,7 @@ type HumanRankResult struct {
 	SilverBalance int64
 	GoldBalance   int64
 	Duplicate     bool
+	SyncFrames    [][]byte
 }
 
 // SharedMatchOutcome returns idempotency status, per-account rank deltas for S1708, and per-human DB updates.
@@ -183,6 +196,9 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 	humans := make([]SharedParticipant, 0, len(req.Participants))
 	bots := make([]SharedParticipant, 0, len(req.Participants))
 	for _, p := range req.Participants {
+		if p.SilverReward < 0 || p.GoldReward < 0 || p.CharExpReward < 0 || p.TankExpReward < 0 {
+			return SharedMatchOutcome{}, errors.New("settle shared match: match rewards cannot be negative")
+		}
 		if p.Bot || p.ProfileID <= 0 {
 			bots = append(bots, p)
 			continue
@@ -273,7 +289,19 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 				continue
 			}
 
-			var silverBal, goldBal int64
+			prof, pErr := q.GetProfileByID(ctx, h.ProfileID)
+			if pErr != nil {
+				return fmt.Errorf("load profile %d: %w", h.ProfileID, pErr)
+			}
+			if !h.VIPBoosted && req.Catalog != nil {
+				if tier, hasVIP := vip.TierFor(prof.VipExpiresAt, 0, prof.VipPoints, nowUnix, req.Catalog.VIPTiers()); hasVIP {
+					h.SilverReward = vip.ApplyPercentBonus(h.SilverReward, tier.AddCoin)
+					h.CharExpReward = int(vip.ApplyPercentBonus(int64(h.CharExpReward), tier.AddExp))
+					h.TankExpReward = int(vip.ApplyPercentBonus(int64(h.TankExpReward), tier.AddExp))
+				}
+			}
+			silverBal := prof.Silver
+			goldBal := prof.Gold
 			if h.SilverReward != 0 || h.GoldReward != 0 {
 				bal, cErr := q.CreditProfileCurrencies(ctx, sqlcdb.CreditProfileCurrenciesParams{
 					ProfileID: h.ProfileID,
@@ -313,13 +341,70 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 						return fmt.Errorf("insert gold ledger profile %d: %w", h.ProfileID, lErr)
 					}
 				}
-			} else {
-				prof, pErr := q.GetProfileByID(ctx, h.ProfileID)
-				if pErr != nil {
-					return fmt.Errorf("load profile %d: %w", h.ProfileID, pErr)
+			}
+
+			var syncFrames [][]byte
+			if h.CharExpReward > 0 {
+				oldLevel := int(prof.Level)
+				newLevel, newExp := applyProfileExp(req.Catalog, oldLevel, int(prof.Exp), h.CharExpReward)
+				if _, expErr := q.UpdateProfileLevelAndExp(ctx, sqlcdb.UpdateProfileLevelAndExpParams{
+					ProfileID: h.ProfileID,
+					Level:     int16(newLevel),
+					Exp:       int32(newExp),
+				}); expErr != nil {
+					return fmt.Errorf("update profile exp %d: %w", h.ProfileID, expErr)
 				}
-				silverBal = prof.Silver
-				goldBal = prof.Gold
+				syncFrames = append(syncFrames, protocol.EncodeNotifyCharExp(uint32(newExp), int32(h.CharExpReward), 1))
+				if newLevel > oldLevel {
+					syncFrames = append(syncFrames, protocol.EncodeNotifyAddLevel(uint32(h.ProfileID), uint32(newLevel), 1))
+				}
+			}
+			if h.TankExpReward > 0 {
+				garage, gErr := q.ListGarageTanksByProfile(ctx, h.ProfileID)
+				if gErr != nil {
+					return fmt.Errorf("list garage tanks %d: %w", h.ProfileID, gErr)
+				}
+				if tankIdx := findMatchGarageTank(garage, h.TankUUID, h.TankID); tankIdx >= 0 {
+					tRow := garage[tankIdx]
+					nextExp := int64(tRow.NExp) + int64(h.TankExpReward)
+					if nextExp > math.MaxInt32 {
+						nextExp = math.MaxInt32
+					}
+					tRow.NExp = int32(nextExp)
+					if uErr := q.UpdateGarageTankProgression(ctx, sqlcdb.UpdateGarageTankProgressionParams{
+						ProfileID:       h.ProfileID,
+						Uuid:            tRow.Uuid,
+						Level:           tRow.Level,
+						NExp:            tRow.NExp,
+						StthLevel:       tRow.StthLevel,
+						StthCount:       tRow.StthCount,
+						ExternalID:      tRow.ExternalID,
+						HaloID:          tRow.HaloID,
+						CrystalSchemeID: tRow.CrystalSchemeID,
+					}); uErr != nil {
+						return fmt.Errorf("update garage tank exp %d: %w", h.ProfileID, uErr)
+					}
+					selected := prof.SelectedTankUuid == tRow.Uuid || (prof.SelectedTankUuid == "" && prof.TankID == tRow.TankID)
+					syncFrames = append(syncFrames, protocol.EncodeTankUpdate(garageTankRowToProtocol(tRow, selected), 1))
+				}
+			}
+			if len(h.AwardItems) > 0 {
+				itemFrames, iErr := grantMatchItemsTx(ctx, q, req.Catalog, prof, req.MatchUUID, nowUnix, h.AwardItems)
+				if iErr != nil {
+					return fmt.Errorf("grant match items %d: %w", h.ProfileID, iErr)
+				}
+				syncFrames = append(syncFrames, itemFrames...)
+			}
+			if !h.NoGoldenPool {
+				nextPool := vip.AddGoldenPool(prof.GoldenPool, h.SilverReward/2+20)
+				if nextPool > prof.GoldenPool {
+					if _, gpErr := q.UpdateProfileGoldenPool(ctx, sqlcdb.UpdateProfileGoldenPoolParams{
+						ProfileID:  h.ProfileID,
+						GoldenPool: nextPool,
+					}); gpErr == nil {
+						syncFrames = append(syncFrames, protocol.EncodeCharAttrUint(protocol.CharAttrGoldenPool, uint32(nextPool)))
+					}
+				}
 			}
 
 			var oldRating, newRating int
@@ -387,6 +472,7 @@ func SettleSharedMatch(ctx context.Context, pool *pgxpool.Pool, req SharedMatchR
 				Section:       sec,
 				SilverBalance: silverBal,
 				GoldBalance:   goldBal,
+				SyncFrames:    syncFrames,
 			}
 			freshHumans = append(freshHumans, h)
 			freshSummaries[h.ProfileID] = HistoryParticipantSummary{
@@ -672,4 +758,223 @@ func outcomeCounters(o ranked.Outcome) (wins, losses, draws int32) {
 	default:
 		return 0, 0, 1
 	}
+}
+
+func findMatchGarageTank(garage []sqlcdb.GarageTank, tankUUID string, tankID int) int {
+	if tankUUID != "" {
+		for i := range garage {
+			if garage[i].Uuid == tankUUID {
+				return i
+			}
+		}
+	}
+	for i := range garage {
+		if int(garage[i].TankID) == tankID {
+			return i
+		}
+	}
+	return -1
+}
+
+func garageTankRowToProtocol(t sqlcdb.GarageTank, selected bool) protocol.GarageTank {
+	extFlag := uint32(t.ExtFlag) &^ 2
+	if selected {
+		extFlag |= 2
+	}
+	return protocol.GarageTank{
+		UUID:            t.Uuid,
+		TankID:          uint32(t.TankID),
+		Level:           uint8(t.Level),
+		Exp:             uint32(t.NExp),
+		ExtFlag:         extFlag,
+		StthLevel:       uint8(t.StthLevel),
+		ExternalID:      uint32(t.ExternalID),
+		WarCount:        uint32(t.WarCount),
+		WeekWarCount:    uint32(t.WeekWarCount),
+		ContType:        uint8(t.ContType),
+		CashHire:        uint8(t.CashHire),
+		CoinHire:        uint8(t.CoinHire),
+		ExistTime:       uint32(t.ExistTime),
+		HaloID:          uint32(t.HaloID),
+		SkinFrameType:   uint8(t.SkinFrameType),
+		OwnTime:         uint32(t.OwnTime),
+		StthCount:       uint8(t.StthCount),
+		ComSkillID:      uint32(t.ComSkillID),
+		CrystalSchemeID: uint8(t.CrystalSchemeID),
+		TalPageUUID:     t.TalPageUuid,
+		ProfVal:         uint32(t.ProfVal),
+		BattleGains:     t.BattleGains,
+	}
+}
+
+func matchItemLayout(cat *gamedata.Catalog, templateID uint32) (container, stackMax int) {
+	container = 3
+	stackMax = 9999
+	if templateID == PvPCoinItemID {
+		stackMax = 99999
+	}
+	if cat == nil {
+		return container, stackMax
+	}
+	row, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nTemplateID": strconv.FormatUint(uint64(templateID), 10)})
+	if err != nil {
+		return container, stackMax
+	}
+	if v, err := strconv.Atoi(row["nContType"]); err == nil && v > 0 {
+		container = v
+	}
+	if v, err := strconv.Atoi(row["iStackMax"]); err == nil && v > 0 {
+		stackMax = v
+	}
+	return container, stackMax
+}
+
+func matchContainerCapacity(container int, prof sqlcdb.Profile) int {
+	switch container {
+	case 2:
+		if prof.InventorySlots > 0 {
+			return int(prof.InventorySlots)
+		}
+		return 45
+	case 3, 5:
+		return 135
+	case 4, 10:
+		return 100
+	case 6:
+		return 512
+	case 7, 9:
+		return 80
+	default:
+		return 90
+	}
+}
+
+func grantMatchItemsTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	prof sqlcdb.Profile,
+	matchUUID string,
+	nowUnix int64,
+	entries []protocol.AwardEntry,
+) ([][]byte, error) {
+	items, err := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	touched := make(map[int]bool)
+	prefix := matchUUID
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	seq := 0
+	for _, entry := range entries {
+		if entry.TemplateID == 0 || entry.Count <= 0 {
+			continue
+		}
+		cont, stackMax := matchItemLayout(cat, entry.TemplateID)
+		remaining := int(entry.Count)
+		usedSlots := make(map[int]bool)
+		for i := range items {
+			it := &items[i]
+			if int(it.Container) != cont {
+				continue
+			}
+			usedSlots[int(it.SlotNo)] = true
+			if remaining > 0 && uint32(it.TemplateID) == entry.TemplateID && it.LifeTime == 0 &&
+				it.Level == 0 && it.UpLevel == 0 && it.Rank == 0 && int(it.Count) < stackMax {
+				add := min(remaining, stackMax-int(it.Count))
+				it.Count += int32(add)
+				remaining -= add
+				touched[cont] = true
+				if err := q.UpdateInventoryItemCountAndFlags(ctx, sqlcdb.UpdateInventoryItemCountAndFlagsParams{
+					ProfileID: prof.ProfileID,
+					Container: it.Container,
+					Uuid:      it.Uuid,
+					Count:     it.Count,
+					ExtFlag:   it.ExtFlag,
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
+		capLimit := matchContainerCapacity(cont, prof)
+		slot := 0
+		for remaining > 0 {
+			for slot < capLimit && usedSlots[slot] {
+				slot++
+			}
+			if slot >= capLimit {
+				// Graceful bag-full: keep already-applied rewards without failing match settlement.
+				break
+			}
+			add := min(remaining, stackMax)
+			usedSlots[slot] = true
+			seq++
+			itUUID := fmt.Sprintf("pvp-%s-%d-%d", prefix, prof.ProfileID, seq)
+			newIt := sqlcdb.InventoryItem{
+				ProfileID:  prof.ProfileID,
+				Container:  int32(cont),
+				Uuid:       itUUID,
+				TemplateID: int32(entry.TemplateID),
+				ExtFlag:    1,
+				Count:      int32(add),
+				CreateTime: int32(nowUnix),
+				SlotNo:     int16(slot),
+			}
+			if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+				ProfileID:  newIt.ProfileID,
+				Container:  newIt.Container,
+				Uuid:       newIt.Uuid,
+				TemplateID: newIt.TemplateID,
+				ExtFlag:    newIt.ExtFlag,
+				Count:      newIt.Count,
+				Level:      newIt.Level,
+				CreateTime: newIt.CreateTime,
+				SlotNo:     newIt.SlotNo,
+			}); err != nil {
+				return nil, err
+			}
+			items = append(items, newIt)
+			touched[cont] = true
+			remaining -= add
+		}
+	}
+	if len(touched) == 0 {
+		return nil, nil
+	}
+	conts := make([]int, 0, len(touched))
+	for c := range touched {
+		conts = append(conts, c)
+	}
+	sort.Ints(conts)
+	frames := make([][]byte, 0, len(conts))
+	for _, cont := range conts {
+		var wire []protocol.InventoryItem
+		for _, it := range items {
+			if int(it.Container) != cont {
+				continue
+			}
+			wire = append(wire, protocol.InventoryItem{
+				UUID:       it.Uuid,
+				TemplateID: uint32(it.TemplateID),
+				LifeTime:   uint32(it.LifeTime),
+				ExtFlag:    uint32(it.ExtFlag),
+				Count:      it.Count,
+				Level:      uint8(it.Level),
+				UpLevel:    uint8(it.UpLevel),
+				Exp:        it.Exp,
+				Rank:       uint8(it.Rank),
+				UpCost:     it.UpCost,
+				RankCost:   it.RankCost,
+				CreateTime: uint32(it.CreateTime),
+				SlotNo:     it.SlotNo,
+			})
+		}
+		frames = append(frames, protocol.EncodeFrame(
+			protocol.MsgSInventoryList,
+			protocol.EncodeInventoryList(uint32(cont), wire, 1),
+		))
+	}
+	return frames, nil
 }
