@@ -65,3 +65,25 @@ func TestPopulatePvPRewardsWin(t *testing.T) {
 		t.Fatalf("unexpected items len %d: %+v", len(r.Items), r.Items)
 	}
 }
+
+func TestPopulatePvPRewardsLoss(t *testing.T) {
+	r := populatePvPRewards(2, false, false, 3, 2, MatchReward{Gold: 10, Silver: 50})
+	if r.Gold != 0 {
+		t.Fatalf("Gold = %d, want 0", r.Gold)
+	}
+	if r.Silver != 2500 {
+		t.Fatalf("Silver = %d, want 2500", r.Silver)
+	}
+	if r.CharExp != 180+3*10+2*5 {
+		t.Fatalf("CharExp = %d, want %d", r.CharExp, 180+3*10+2*5)
+	}
+	if r.TankExp != 0 {
+		t.Fatalf("TankExp = %d, want 0", r.TankExp)
+	}
+	if r.PvPCoin != 0 {
+		t.Fatalf("PvPCoin = %d, want 0", r.PvPCoin)
+	}
+	if len(r.Items) != 2 || r.Items[0] != (protocol.AwardEntry{TemplateID: 3000051, Count: 50}) || r.Items[1] != (protocol.AwardEntry{TemplateID: 3000001, Count: 50}) {
+		t.Fatalf("loss items mismatch: %+v", r.Items)
+	}
+}

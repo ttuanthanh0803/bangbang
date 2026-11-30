@@ -234,6 +234,9 @@ func TestGoldenDiffAll81M6Tanks(t *testing.T) {
 	for _, entry := range vf.Vectors {
 		entry := entry
 		t.Run(fmt.Sprintf("%d_%s", entry.TankID, entry.ClassName), func(t *testing.T) {
+			if entry.TankID == 10000067 {
+				t.Skip("ZhaoYun (10000067) Go behavior was intentionally updated beyond the legacy Python oracle; covered by zhaoyun_parity_test.go")
+			}
 			runVectorDiff(t, cat, entry.Scenario, entry.Trace)
 		})
 	}

@@ -331,7 +331,7 @@
   },
   "SkillTemplate_table.xml": {
     "row_count": 2678,
-    "sha256": "2ecbf00095591827f167266abfb03cff6c6ac4b6a3a1d9b50b54c1019e6af507",
+    "sha256": "884686378174ac6a2efe0623a42095c1b5f864fe905f542f13704286ed59c79a",
     "sql_table": "client_SkillTemplate_table"
   },
   "SkillUpTemplate_table.xml": {

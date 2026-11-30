@@ -96,7 +96,7 @@ func aiFriends(a *arena.Arena, actor *arena.TankActor, nowMS int64, radius float
 	}
 	pos := actor.PositionAt(nowMS)
 	var out []*arena.TankActor
-	for _, cand := range a.ActorsInOrder() {
+	for _, cand := range a.ActorsView() {
 		if !cand.Alive || cand.Camp != actor.Camp || cand.NPCTemplateID != 0 || cand.IsUntargetable(a, nowMS) {
 			continue
 		}
@@ -224,7 +224,7 @@ func aiMobility(
 			return geometry.Point{}, false
 		}
 		friends := 0
-		for _, cand := range a.ActorsInOrder() {
+		for _, cand := range a.ActorsView() {
 			if cand.Alive && cand.Camp == actor.Camp && cand.NPCTemplateID == 0 && geometry.Dist(endpoint, cand.PositionAt(nowMS)) <= 480 {
 				friends++
 			}
@@ -248,7 +248,7 @@ func aiSafeEndpoint(a *arena.Arena, actor *arena.TankActor, brain *Brain, seen [
 		return aiNear(end, seen, 300) <= aiNear(pos, seen, 300)
 	}
 	friends := 0
-	for _, cand := range a.ActorsInOrder() {
+	for _, cand := range a.ActorsView() {
 		if cand.Alive && cand.Camp == actor.Camp && cand.NPCTemplateID == 0 && geometry.Dist(end, cand.PositionAt(nowMS)) <= 480 {
 			friends++
 		}
@@ -626,7 +626,7 @@ func aiTurretPoint(a *arena.Arena, actor *arena.TankActor, target ContactSample,
 	for _, ally := range aiFriends(a, actor, nowMS, 600) {
 		occupied = append(occupied, ally.PositionAt(nowMS))
 	}
-	for _, cand := range a.ActorsInOrder() {
+	for _, cand := range a.ActorsView() {
 		if cand.Alive && cand.OwnerID == actor.ID && cand.NPCTemplateID == 20017 {
 			occupied = append(occupied, cand.PositionAt(nowMS))
 		}
@@ -709,7 +709,7 @@ func aiJumpPoint(a *arena.Arena, actor *arena.TankActor, dest geometry.Point, ta
 		return geometry.Point{}, false
 	}
 	friends := 0
-	for _, cand := range a.ActorsInOrder() {
+	for _, cand := range a.ActorsView() {
 		if cand.Alive && cand.Camp == actor.Camp && cand.NPCTemplateID == 0 && geometry.Dist(end, cand.PositionAt(nowMS)) < 480 {
 			friends++
 		}
@@ -906,7 +906,7 @@ func aiPlacement(a *arena.Arena, actor *arena.TankActor, dest geometry.Point, re
 	pos := actor.PositionAt(nowMS)
 	center := aiAimInRange(actor, dest, math.Min(reach, 180), nowMS)
 	var allies []geometry.Point
-	for _, cand := range a.ActorsInOrder() {
+	for _, cand := range a.ActorsView() {
 		if cand.Alive && cand.Camp == actor.Camp {
 			allies = append(allies, cand.PositionAt(nowMS))
 		}
@@ -1272,7 +1272,7 @@ func AISupportChoices(
 		return out, true
 	case 10000032:
 		var recips []*arena.TankActor
-		for _, cand := range a.ActorsInOrder() {
+		for _, cand := range a.ActorsView() {
 			if cand.ID != actor.ID && cand.Camp == actor.Camp && cand.Alive && cand.NPCTemplateID == 0 {
 				recips = append(recips, cand)
 			}

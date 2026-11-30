@@ -122,21 +122,21 @@ class TankActions:
     def _inside(self, pos):
         return self.arena.geometry.inside(pos)
 
-    def _set_motion(self, start, dest, speed, now, kind=0):
+    def _set_motion(self, start, dest, speed, now, kind=0, *, allow_pass_water=False):
         if self.effect_blocked():
             dest = start
         start = self.arena.geometry.clamp_tank_position(start)
-        dest = self.arena.clip_motion(start, dest, now)
+        dest = self.arena.clip_motion(start, dest, now, allow_pass_water=allow_pass_water)
         duration = max(1, round(math.dist(start, dest) * 1000 / speed))
         self.position, self.motion = dest, (start, dest, now, now + duration)
         self.motion_kind = kind
         return duration
 
-    def stop_position(self, now, position=None):
+    def stop_position(self, now, position=None, *, allow_pass_water=False):
         """A hit/CC can end a wall-crossing dash before its safe endpoint."""
         position = self.position_at(now) if position is None else position
         origin = self.motion[0] if self.motion else position
-        return self.arena.clip_motion(origin, position, now)
+        return self.arena.clip_motion(origin, position, now, allow_pass_water=allow_pass_water)
 
     def move_destination(self, start, dest):
         if self.effect_blocked():
@@ -999,6 +999,7 @@ class TankActions:
         crystal_vamp=True,
         critical_display=False,
         ignore_reductions=False,
+        include_shield=False,
     ):
         if self.arena.pk and self.arena.pk['finished']:
             return [], False
@@ -1343,8 +1344,9 @@ class TankActions:
         )
         if lifesteal:
             packets.extend(self.restore_hp(hit.hp_loss * D(lifesteal), now))
+        dealt = (hit.hp_loss > 0 or hit.shield_absorbed > 0) if include_shield else hit.hp_loss > 0
         if resolved_damage is not None:
-            return packets, hit.hp_loss > 0
+            return packets, dealt
         packets.extend(
             target.on_damage(
                 self,
@@ -1362,7 +1364,7 @@ class TankActions:
         for actor in self.arena.actors.values():
             if actor.info['tank_id'] == 10000073:
                 packets.extend(actor._emergency(now))
-        return packets, hit.hp_loss > 0
+        return packets, dealt
 
     def on_shield_break(self, template, now):
         return []

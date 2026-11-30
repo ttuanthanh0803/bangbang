@@ -54,6 +54,7 @@ const (
 	MsgCUseItem                uint16 = 153
 	MsgCBuyCosmetic            uint16 = 250
 	MsgCStageReapReward        uint16 = 74
+	MsgCRequestPickCashback    uint16 = 80
 	MsgCSuperVipChargeInfo     uint16 = 89
 	MsgCDrawSuperVipChargeBack uint16 = 90
 	MsgCDrawGift               uint16 = 164
@@ -145,6 +146,7 @@ const (
 	MsgSAuthError             uint16 = 902
 	MsgSVersionOK             uint16 = 903
 	MsgSServerList            uint16 = 906
+	MsgSNotifyCashbackInfo    uint16 = 81
 	MsgSRankAttrUpdate        uint16 = 85
 	MsgSPingReply             uint16 = 1003
 	MsgSEnterToken            uint16 = 1005
@@ -280,7 +282,7 @@ const (
 var m8Messages = map[uint16]struct{}{
 	60000: {}, 60002: {}, 60004: {}, 60006: {}, 60008: {}, 60010: {},
 	350: {}, 556: {}, 557: {}, 559: {},
-	68: {}, 69: {}, 70: {}, 71: {}, 74: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 88: {}, 89: {}, 90: {},
+	68: {}, 69: {}, 70: {}, 71: {}, 74: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 80: {}, 88: {}, 89: {}, 90: {},
 	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 164: {}, 166: {}, 167: {},
 	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 212: {}, 213: {}, 250: {}, 280: {}, 304: {}, 362: {}, 558: {},
 	320: {}, 321: {}, 322: {},

@@ -87,7 +87,10 @@ func EncodeQuestV1Frame(msgID uint16, payload any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(raw) > 60000 {
+		return nil, ErrFrameTooLarge
+	}
 	w := NewWriter(len(raw) + 2)
 	w.WritePString(string(raw))
-	return EncodeFrame(msgID, w.Bytes()), nil
+	return EncodeFrameSafe(msgID, w.Bytes())
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/pycompat"
@@ -173,6 +174,18 @@ type MapData struct {
 	WalkObjectRects  []Rect
 	Portals          []MapPortal
 	AirDrops         []IntPoint
+
+	catalogImmutable bool
+	walkObjectCounts map[Rect]int
+	bulletIndex      *RectIndex
+	moveIndex        *RectIndex
+	walkTerrainIndex *RectIndex
+	walkObjectIndex  *RectIndex
+}
+
+// IsCatalogImmutable reports whether md was parsed and frozen from gamedata.Catalog.
+func (md *MapData) IsCatalogImmutable() bool {
+	return md != nil && md.catalogImmutable
 }
 
 // BattleMap holds per-Arena map geometry, dynamic obstacle removal state,
@@ -189,6 +202,7 @@ type BattleMap struct {
 	Portals          []MapPortal
 	AirDrops         []IntPoint
 
+	removedObjects   bool
 	walkObjectCounts map[Rect]int
 	bulletIndex      *RectIndex
 	moveIndex        *RectIndex
@@ -365,10 +379,33 @@ type rawBattleMapJSON struct {
 	AirDrops [][2]int `json:"air_drops"`
 }
 
+type mapDataCacheKey struct {
+	catalog *gamedata.Catalog
+	mapID   int
+}
+
+var mapDataCache sync.Map
+
+func populateMapIndexes(md *MapData) {
+	if md == nil {
+		return
+	}
+	md.walkObjectCounts = countRects(md.WalkObjectRects)
+	terrain := subtractRectCounts(md.MovementWalls, md.walkObjectCounts)
+	md.bulletIndex = NewRectIndex(md.Walls)
+	md.moveIndex = NewRectIndex(md.MovementWalls)
+	md.walkTerrainIndex = NewRectIndex(terrain)
+	md.walkObjectIndex = NewRectIndex(md.WalkObjectRects)
+}
+
 // LoadMapData parses immutable MapData from catalog for mapID (supporting 101, 40002, and battle_map_*).
 func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 	if catalog == nil {
 		return nil, fmt.Errorf("nil gamedata catalog loading map %d", mapID)
+	}
+	cacheKey := mapDataCacheKey{catalog: catalog, mapID: mapID}
+	if cached, ok := mapDataCache.Load(cacheKey); ok {
+		return cached.(*MapData), nil
 	}
 	if mapID == 101 {
 		var rawWalls [][4]float64
@@ -380,16 +417,20 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &MapData{
-			ID:            101,
-			Width:         1440,
-			Height:        936,
-			Bounds:        bounds,
-			Walls:         walls,
-			MovementWalls: append([]Rect(nil), walls...),
-			Spawns:        map[int][]IntPoint{1: {{X: 444, Y: 612}}, 2: {{X: 780, Y: 804}}},
-			Respawns:      map[int][]IntPoint{1: {{X: 444, Y: 612}}, 2: {{X: 780, Y: 804}}},
-		}, nil
+		md := &MapData{
+			ID:               101,
+			Width:            1440,
+			Height:           936,
+			Bounds:           bounds,
+			Walls:            walls,
+			MovementWalls:    append([]Rect(nil), walls...),
+			Spawns:           map[int][]IntPoint{1: {{X: 444, Y: 612}}, 2: {{X: 780, Y: 804}}},
+			Respawns:         map[int][]IntPoint{1: {{X: 444, Y: 612}}, 2: {{X: 780, Y: 804}}},
+			catalogImmutable: true,
+		}
+		populateMapIndexes(md)
+		actual, _ := mapDataCache.LoadOrStore(cacheKey, md)
+		return actual.(*MapData), nil
 	}
 
 	var rawBytes json.RawMessage
@@ -474,7 +515,7 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 		if mapID == 70 && npc.ScriptOnly {
 			continue
 		}
-		row, err := catalog.TableRow("NpcTemplate_table.xml", map[string]string{
+		row, err := catalog.TableRowRef("NpcTemplate_table.xml", map[string]string{
 			"nTemplateId": strconv.Itoa(npc.Template),
 		})
 		if err != nil {
@@ -621,7 +662,10 @@ func LoadMapData(catalog *gamedata.Catalog, mapID int) (*MapData, error) {
 		}
 	}
 
-	return md, nil
+	md.catalogImmutable = true
+	populateMapIndexes(md)
+	actual, _ := mapDataCache.LoadOrStore(cacheKey, md)
+	return actual.(*MapData), nil
 }
 
 // NewBattleMap constructs a mutable BattleMap instance from immutable MapData.
@@ -637,15 +681,31 @@ func NewBattleMap(md *MapData) *BattleMap {
 		PlayableExterior: append([]Rect(nil), md.PlayableExterior...),
 		Portals:          append([]MapPortal(nil), md.Portals...),
 		AirDrops:         append([]IntPoint(nil), md.AirDrops...),
-		walkObjectCounts: countRects(md.WalkObjectRects),
 		walkCache:        make(map[Point]bool, 256),
 	}
+	if md.bulletIndex != nil && md.moveIndex != nil && md.walkTerrainIndex != nil && md.walkObjectIndex != nil {
+		bm.walkObjectCounts = md.walkObjectCounts
+		bm.bulletIndex = md.bulletIndex
+		bm.moveIndex = md.moveIndex
+		bm.walkTerrainIndex = md.walkTerrainIndex
+		bm.walkObjectIndex = md.walkObjectIndex
+		return bm
+	}
+	bm.walkObjectCounts = countRects(md.WalkObjectRects)
 	terrain := subtractRectCounts(bm.MovementWalls, bm.walkObjectCounts)
 	bm.bulletIndex = NewRectIndex(bm.Walls)
 	bm.moveIndex = NewRectIndex(bm.MovementWalls)
 	bm.walkTerrainIndex = NewRectIndex(terrain)
 	bm.walkObjectIndex = NewRectIndex(md.WalkObjectRects)
 	return bm
+}
+
+// IsPristineCatalogMap reports whether bm retains unmodified geometry parsed from gamedata.Catalog.
+func (bm *BattleMap) IsPristineCatalogMap() bool {
+	return bm != nil && bm.Data != nil && bm.Data.IsCatalogImmutable() &&
+		!bm.removedObjects &&
+		len(bm.Walls) == len(bm.Data.Walls) &&
+		len(bm.MovementWalls) == len(bm.Data.MovementWalls)
 }
 
 // LoadBattleMap loads MapData from catalog and creates a fresh BattleMap instance.
@@ -659,6 +719,7 @@ func LoadBattleMap(catalog *gamedata.Catalog, mapID int) (*BattleMap, error) {
 
 // RemoveObjects subtracts individual dynamic NPC/obstacle rectangles, rebuilding indexes.
 func (bm *BattleMap) RemoveObjects(rectangles []Rect) {
+	bm.removedObjects = true
 	removed := countRects(rectangles)
 	bm.Walls = subtractRectCounts(bm.Data.Walls, removed)
 	bm.MovementWalls = subtractRectCounts(bm.Data.MovementWalls, removed)

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/gamedata"
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
@@ -159,6 +160,19 @@ func EnsureProfileInTx(ctx context.Context, q *sqlcdb.Queries, catalog *gamedata
 			SkinFrameType: 0,
 		}); err != nil {
 			return sqlcdb.Profile{}, fmt.Errorf("insert starter tank %d: %w", row.tank.TankID, err)
+		}
+	}
+	if len(garageRows) > 0 {
+		starterGarage := make([]sqlcdb.GarageTank, 0, len(garageRows))
+		for _, row := range garageRows {
+			starterGarage = append(starterGarage, sqlcdb.GarageTank{
+				TankID:   int32(row.tank.TankID),
+				Level:    int16(row.tank.Level),
+				ContType: 0,
+			})
+		}
+		if err := economy.RecordMilitaryStarsTx(ctx, q, profileID, economy.CountMilitaryStars(starterGarage), clk.Now().UnixNano()); err != nil {
+			return sqlcdb.Profile{}, fmt.Errorf("record starter military stars: %w", err)
 		}
 	}
 
@@ -333,6 +347,15 @@ func BuffProfileAll91Tanks(ctx context.Context, pool *pgxpool.Pool, catalog *gam
 			Voucher:          newVoucher,
 		}); err != nil {
 			return err
+		}
+		allGarage, err := q.ListGarageTanksByProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		if len(allGarage) > 0 {
+			if err := economy.RecordMilitaryStarsTx(ctx, q, profileID, economy.CountMilitaryStars(allGarage), clk.Now().UnixNano()); err != nil {
+				return err
+			}
 		}
 
 		if delta := newGold - profile.Gold; delta > 0 {

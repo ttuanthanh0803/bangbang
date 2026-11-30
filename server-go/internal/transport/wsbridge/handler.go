@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/netutil"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/session"
 )
@@ -34,6 +36,7 @@ type Config struct {
 	MaxSendBytes      int64
 	IdleTimeout       time.Duration
 	CookieName        string
+	TrustedProxies    []netip.Prefix
 }
 
 // DefaultConfig returns production WebSocket transport defaults.
@@ -57,12 +60,13 @@ type Handler struct {
 	clk          clock.Clock
 	logger       *slog.Logger
 
-	mu          sync.Mutex
-	closed      bool
-	activeByIP  map[string]int
-	connectHist map[string][]time.Time
-	sessions    map[*session.ClientSession]struct{}
-	cleanupCbs  map[*session.ClientSession][]func()
+	mu            sync.Mutex
+	closed        bool
+	activeByIP    map[string]int
+	connectHist   map[string][]time.Time
+	lastHistSweep time.Time
+	sessions      map[*session.ClientSession]struct{}
+	cleanupCbs    map[*session.ClientSession][]func()
 }
 
 // NewHandler constructs a wsbridge HTTP handler.
@@ -149,7 +153,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !sameOrigin(r) {
+	if !h.sameOrigin(r) {
 		http.Error(w, "Same-origin page required", http.StatusForbidden)
 		return
 	}
@@ -170,7 +174,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := remoteIP(r.RemoteAddr)
+	ip := netutil.ExtractHTTPClientIP(r, h.cfg.TrustedProxies)
 	if !h.acquireIPSlot(ip) {
 		http.Error(w, "Too many connections", http.StatusTooManyRequests)
 		return
@@ -244,8 +248,18 @@ func (h *Handler) acquireIPSlot(ip string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	now := h.clk.Now()
+	if h.lastHistSweep.IsZero() || now.Sub(h.lastHistSweep) >= time.Minute {
+		staleCutoff := now.Add(-2 * time.Minute)
+		for k, times := range h.connectHist {
+			if len(times) == 0 || times[len(times)-1].Before(staleCutoff) {
+				delete(h.connectHist, k)
+			}
+		}
+		h.lastHistSweep = now
+	}
+
 	if h.cfg.ConnectRatePerMin > 0 {
-		now := h.clk.Now()
 		cutoff := now.Add(-time.Minute)
 		hist := h.connectHist[ip]
 		idx := 0
@@ -313,7 +327,7 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func sameOrigin(r *http.Request) bool {
+func (h *Handler) sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	host := r.Host
 	if origin == "" || host == "" {
@@ -324,9 +338,10 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	scheme := "http"
+	remoteAddr, remoteOK := netutil.ParseRemoteAddrIP(r.RemoteAddr)
 	if r.TLS != nil {
 		scheme = "https"
-	} else if isLoopbackRemote(r.RemoteAddr) {
+	} else if isLoopbackRemote(r.RemoteAddr) || (remoteOK && netutil.IsTrustedAddr(remoteAddr, h.cfg.TrustedProxies)) {
 		xfp := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
 		if xfp == "http" || xfp == "https" {
 			scheme = xfp

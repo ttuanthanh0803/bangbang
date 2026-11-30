@@ -287,7 +287,7 @@ func (td *TeamDirector) gatherMembers(
 	nowMS int64,
 ) []teamMember {
 	var out []teamMember
-	for _, actor := range a.ActorsInOrder() {
+	for _, actor := range a.ActorsView() {
 		if actor.Camp != camp || !actor.Alive || actor.IsNPC || actor.IsSummon {
 			continue
 		}
@@ -329,7 +329,7 @@ func (td *TeamDirector) buildMemberSignature(a *arena.Arena, members []teamMembe
 			b += fmt.Sprintf("f:%d/%d/%t/%t,", f.Index, f.Camp, f.Locked, alert)
 		}
 	case baseMaps[a.MapID]:
-		for _, actor := range a.ActorsInOrder() {
+		for _, actor := range a.ActorsView() {
 			if isBaseActor(actor) || isMapTurretActor(actor) {
 				b += fmt.Sprintf("b:%d/%t,", actor.ID, actor.Alive)
 			}
@@ -1600,7 +1600,7 @@ func FiringPosition(
 	}
 
 	var friends []geometry.Point
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.ID != actor.ID && other.Alive && other.Camp == actor.Camp && !other.IsMapObject {
 			friends = append(friends, other.PositionAt(nowMS))
 		}
@@ -1680,7 +1680,7 @@ func (td *TeamDirector) planBase(
 	nowMS int64,
 ) []TeamOrder {
 	homes := make(map[int]*arena.TankActor, 2)
-	for _, actor := range a.ActorsInOrder() {
+	for _, actor := range a.ActorsView() {
 		if isBaseActor(actor) {
 			homes[actor.Camp] = actor
 		}
@@ -1765,7 +1765,7 @@ func (td *TeamDirector) planBase(
 	}
 
 	var structures []*arena.TankActor
-	for _, actor := range a.ActorsInOrder() {
+	for _, actor := range a.ActorsView() {
 		if actor.Camp == 3-camp && actor.Alive && (isBaseActor(actor) || isMapTurretActor(actor)) && !td.isStructureLocked(a, actor) {
 			structures = append(structures, actor)
 		}
@@ -1877,7 +1877,7 @@ func (td *TeamDirector) ResolveOrder(
 	pos := actor.PositionAt(nowMS)
 	var structures []*arena.TankActor
 	var home *arena.TankActor
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.Camp != 3-actor.Camp {
 			continue
 		}
@@ -2413,7 +2413,7 @@ func (td *TeamDirector) planPK(
 
 		switch a.MapID {
 		case 18:
-			for _, actor := range a.ActorsInOrder() {
+			for _, actor := range a.ActorsView() {
 				if actor.Stats != nil && actor.Stats["totem"] == "1" && actor.Camp == 3-camp && actor.Alive {
 					objTask = "totem"
 					objPoint = ptF(actor.Spawn)
@@ -2423,7 +2423,7 @@ func (td *TeamDirector) planPK(
 			}
 		case 21:
 			var ownET, enemyET *arena.TankActor
-			for _, actor := range a.ActorsInOrder() {
+			for _, actor := range a.ActorsView() {
 				if actor.Stats != nil && actor.Stats["energy_tower"] == "1" {
 					if actor.Camp == camp {
 						ownET = actor
@@ -2458,7 +2458,7 @@ func (td *TeamDirector) planPK(
 					targetCamp = 3 - camp
 				}
 				var chief *arena.TankActor
-				for _, actor := range a.ActorsInOrder() {
+				for _, actor := range a.ActorsView() {
 					if actor.Stats != nil && actor.Stats["chieftain"] == "1" && actor.Camp == targetCamp {
 						chief = actor
 						break
@@ -2701,7 +2701,7 @@ func (td *TeamDirector) planSurvival(
 	}
 	fx, fy := unitVec(center, towards)
 	var alive [3]int
-	for _, actor := range a.ActorsInOrder() {
+	for _, actor := range a.ActorsView() {
 		if actor.Alive && !actor.IsNPC && !actor.IsSummon && (actor.Camp == 1 || actor.Camp == 2) {
 			alive[actor.Camp]++
 		}

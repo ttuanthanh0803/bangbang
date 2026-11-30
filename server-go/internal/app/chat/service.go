@@ -43,7 +43,17 @@ const (
 	defaultNormalCooldown = 30 * time.Second
 	defaultOtherCooldown  = 2 * time.Second
 	defaultBugleCooldown  = 500 * time.Millisecond
+
+	defaultSenderCacheTTL = 30 * time.Second
+	maxSenderCacheEntries = 4096
 )
+
+type senderCacheEntry struct {
+	prof          sqlcdb.Profile
+	exists        bool
+	mutedUntilSec int64
+	expiresAt     time.Time
+}
 
 // RoomDirectory resolves chat recipients in the same room or room camp.
 type RoomDirectory interface {
@@ -96,10 +106,11 @@ type Service struct {
 	otherCooldown  time.Duration
 	bugleCooldown  time.Duration
 
-	mu         sync.RWMutex
-	sessions   map[int64]*session.ClientSession
-	rates      map[int64]*rateState
-	cleanupReg func(cs *session.ClientSession, fn func())
+	mu          sync.RWMutex
+	sessions    map[int64]*session.ClientSession
+	rates       map[int64]*rateState
+	senderCache map[int64]senderCacheEntry
+	cleanupReg  func(cs *session.ClientSession, fn func())
 }
 
 // NewService constructs a chat Service.
@@ -138,8 +149,76 @@ func NewService(cfg Config) *Service {
 		bugleCooldown:  bugleCD,
 		sessions:       make(map[int64]*session.ClientSession),
 		rates:          make(map[int64]*rateState),
+		senderCache:    make(map[int64]senderCacheEntry),
 		cleanupReg:     cfg.CleanupRegistrar,
 	}
+}
+
+// InvalidateProfile drops any cached profile or mute entry for profileID.
+func (s *Service) InvalidateProfile(profileID int64) {
+	if s == nil || profileID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.senderCache, profileID)
+	s.mu.Unlock()
+}
+
+func (s *Service) resolveSender(ctx context.Context, q *sqlcdb.Queries, senderID int64, now time.Time) (sqlcdb.Profile, bool, int64, error) {
+	s.mu.RLock()
+	if entry, ok := s.senderCache[senderID]; ok && now.Before(entry.expiresAt) {
+		s.mu.RUnlock()
+		return entry.prof, entry.exists, entry.mutedUntilSec, nil
+	}
+	s.mu.RUnlock()
+
+	senderProf, err := q.GetProfileByID(ctx, senderID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.storeSenderCache(senderID, senderCacheEntry{
+				exists:    false,
+				expiresAt: now.Add(defaultSenderCacheTTL),
+			}, now)
+			return sqlcdb.Profile{}, false, 0, nil
+		}
+		return sqlcdb.Profile{}, false, 0, err
+	}
+
+	var mutedUntilSec int64
+	if mute, mErr := q.GetChatMute(ctx, senderID); mErr == nil {
+		mutedUntilSec = mute.MutedUntilSec
+	} else if !errors.Is(mErr, pgx.ErrNoRows) {
+		return sqlcdb.Profile{}, false, 0, mErr
+	}
+
+	s.storeSenderCache(senderID, senderCacheEntry{
+		prof:          senderProf,
+		exists:        true,
+		mutedUntilSec: mutedUntilSec,
+		expiresAt:     now.Add(defaultSenderCacheTTL),
+	}, now)
+	return senderProf, true, mutedUntilSec, nil
+}
+
+func (s *Service) storeSenderCache(profileID int64, entry senderCacheEntry, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.senderCache) >= maxSenderCacheEntries {
+		for pid, prev := range s.senderCache {
+			if !now.Before(prev.expiresAt) {
+				delete(s.senderCache, pid)
+			}
+		}
+		if len(s.senderCache) >= maxSenderCacheEntries {
+			for pid := range s.senderCache {
+				delete(s.senderCache, pid)
+				if len(s.senderCache) < maxSenderCacheEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	s.senderCache[profileID] = entry
 }
 
 // SetCleanupRegistrar sets the session disconnect cleanup registrar.
@@ -261,25 +340,20 @@ func (s *Service) HandleMessage(ctx context.Context, senderID int64, payload []b
 		return nil
 	}
 
-	q := sqlcdb.New(s.pool)
-	senderProf, err := q.GetProfileByID(ctx, senderID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			s.sendError(senderID, protocol.ChatErrAuthNoPlayer, "")
-			return nil
-		}
-		return err
-	}
-
 	now := s.clk.Now()
 	nowSec := now.Unix()
-	if mute, err := q.GetChatMute(ctx, senderID); err == nil {
-		if mute.MutedUntilSec > nowSec {
-			s.sendError(senderID, protocol.ChatErrBanChat, strconv.FormatInt(mute.MutedUntilSec, 10))
-			return nil
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	q := sqlcdb.New(s.pool)
+	senderProf, exists, mutedUntilSec, err := s.resolveSender(ctx, q, senderID, now)
+	if err != nil {
 		return err
+	}
+	if !exists {
+		s.sendError(senderID, protocol.ChatErrAuthNoPlayer, "")
+		return nil
+	}
+	if mutedUntilSec > nowSec {
+		s.sendError(senderID, protocol.ChatErrBanChat, strconv.FormatInt(mutedUntilSec, 10))
+		return nil
 	}
 
 	// Currently profiles have no GM column; GM channel requires senderGmLv > 0.

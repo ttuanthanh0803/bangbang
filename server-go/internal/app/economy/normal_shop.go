@@ -1087,6 +1087,7 @@ func commitShopBranch(
 	}
 
 	nowSec := int32(clk.Now().Unix())
+	prevStars := CountMilitaryStars(*garage)
 	maxOrd := int32(-1)
 	for _, g := range *garage {
 		if g.Ordinal > maxOrd {
@@ -1313,6 +1314,15 @@ func commitShopBranch(
 		))
 	}
 	if garageChanged {
+		if len(*garage) > 0 {
+			newStars := CountMilitaryStars(*garage)
+			if err := RecordMilitaryStarsTx(ctx, q, profile.ProfileID, newStars, clk.Now().UnixNano()); err != nil {
+				return nil, err
+			}
+			if newStars != prevStars {
+				frames = append(frames, protocol.EncodeMilitaryStarUpdate(uint32(newStars)))
+			}
+		}
 		frames = append(frames, encodeGarageFrame(*profile, *garage, gd))
 		// For newly acquired tanks, also emit ADD_TANK (notifyType=2).
 		// Flash ItemManager dispatches GET_NEW_TANK on notifyType=2, which plays onPlayTankAchieveMV!
@@ -1408,7 +1418,11 @@ func encodeGarageFrame(profile sqlcdb.Profile, garage []sqlcdb.GarageTank, gd *g
 	if gd != nil && len(gd.GarageTrailer()) >= 2 {
 		trailer = gd.GarageTrailer()
 	}
-	return protocol.EncodeFrame(protocol.MsgSGarageList, protocol.EncodeGaragePayload(wire, trailer))
+	frame, err := protocol.EncodeFrameSafe(protocol.MsgSGarageList, protocol.EncodeGaragePayload(wire, trailer))
+	if err != nil {
+		return nil
+	}
+	return frame
 }
 
 func stateRevision(profile sqlcdb.Profile, items []sqlcdb.InventoryItem, garage []sqlcdb.GarageTank, catRev string) (string, error) {

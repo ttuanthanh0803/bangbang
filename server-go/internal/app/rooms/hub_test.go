@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -986,5 +987,74 @@ func TestAdjustMaxPlayersAndBotDeltaEvents(t *testing.T) {
 	}
 	if removedBotID != addedBotID {
 		t.Fatalf("expected bot_removed AccountID=%d, got %d", addedBotID, removedBotID)
+	}
+}
+
+func TestHub2000PeersDirtyEventsCapAndGC(t *testing.T) {
+	hub := rooms.NewHub(rooms.HubConfig{Clock: clock.NewFake(time.Unix(1794000000, 0))})
+	const totalPeers = 2000
+
+	gens := make(map[int64]string, totalPeers)
+	for i := 1; i <= totalPeers; i++ {
+		pid := int64(200000 + i)
+		gen, err := hub.Register(rooms.PeerProfile{
+			ProfileID: pid,
+			Name:      fmt.Sprintf("Peer%04d", i),
+			Level:     20,
+			Avatar:    2801001,
+		})
+		if err != nil {
+			t.Fatalf("Register(%d): %v", i, err)
+		}
+		gens[pid] = gen
+	}
+	if got := hub.PeerCount(); got != totalPeers {
+		t.Fatalf("PeerCount = %d, want %d", got, totalPeers)
+	}
+	// Registering 2,000 peers must not broadcast presence_changed storms.
+	if batches := hub.DrainDirtyEvents(rooms.MaxPeerEvents); len(batches) != 0 {
+		t.Fatalf("expected 0 dirty batches after registrations, got %d", len(batches))
+	}
+
+	// Snapshot must cap Online <= 100 and encode well under 60KB.
+	p1 := int64(200001)
+	snap, err := hub.Snapshot(p1, gens[p1], "req-snap", "status")
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Online) > 100 {
+		t.Fatalf("len(Online) = %d, want <= 100", len(snap.Online))
+	}
+	frame, err := rooms.EncodeRoomsV1Reply(snap)
+	if err != nil {
+		t.Fatalf("EncodeRoomsV1Reply at 2000 CCU: %v", err)
+	}
+	if len(frame) >= protocol.RoomsV1MaxReplyBytes {
+		t.Fatalf("S60007 frame len = %d >= %d", len(frame), protocol.RoomsV1MaxReplyBytes)
+	}
+
+	// Create room for p1 and join p2 -> only p1 and p2 become dirty.
+	p2 := int64(200002)
+	rv, err := hub.Create(p1, gens[p1], rooms.RoomConfig{
+		Name: "StormCheck", MapID: 101, Mode: 1, ModeKey: "pk_robo", RoomType: 1, MaxPlayers: 10, MinPlayers: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := hub.Join(p2, gens[p2], rv.Code, nil); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	batches := hub.DrainDirtyEvents(rooms.MaxPeerEvents)
+	if len(batches) != 2 {
+		t.Fatalf("DrainDirtyEvents len = %d, want 2 (only room members)", len(batches))
+	}
+
+	// Unregister all 2,000 peers -> PeerCount must drop to 0.
+	for i := 1; i <= totalPeers; i++ {
+		pid := int64(200000 + i)
+		hub.Unregister(pid, gens[pid])
+	}
+	if got := hub.PeerCount(); got != 0 {
+		t.Fatalf("PeerCount after all Unregister = %d, want 0", got)
 	}
 }

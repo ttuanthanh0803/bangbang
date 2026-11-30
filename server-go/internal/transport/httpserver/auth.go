@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/netutil"
 )
 
 const maxAuthBodyBytes = 4096
@@ -24,6 +26,11 @@ type authPayload struct {
 
 // RegisterAuthRoutes registers /api/register, /api/login, /api/session, and /api/logout on mux.
 func RegisterAuthRoutes(mux *http.ServeMux, svc *auth.Service, secureCookies bool, logger *slog.Logger) {
+	RegisterAuthRoutesWithProxies(mux, svc, secureCookies, nil, logger)
+}
+
+// RegisterAuthRoutesWithProxies registers auth routes extracting real client IPs from trustedProxies.
+func RegisterAuthRoutesWithProxies(mux *http.ServeMux, svc *auth.Service, secureCookies bool, trustedProxies []netip.Prefix, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -32,7 +39,8 @@ func RegisterAuthRoutes(mux *http.ServeMux, svc *auth.Service, secureCookies boo
 		if !ok {
 			return
 		}
-		res, err := svc.Register(r.Context(), ClientIP(r), payload.Username, payload.Password)
+		clientIP := netutil.ExtractHTTPClientIP(r, trustedProxies)
+		res, err := svc.Register(r.Context(), clientIP, payload.Username, payload.Password)
 		if err != nil {
 			logger.Error("register failed", slog.Any("err", err))
 			writeJSON(w, http.StatusInternalServerError, auth.ResponseBody{Success: false, Message: "Lỗi máy chủ xác thực."})
@@ -46,7 +54,8 @@ func RegisterAuthRoutes(mux *http.ServeMux, svc *auth.Service, secureCookies boo
 		if !ok {
 			return
 		}
-		res, err := svc.Login(r.Context(), ClientIP(r), payload.Username, payload.Password)
+		clientIP := netutil.ExtractHTTPClientIP(r, trustedProxies)
+		res, err := svc.Login(r.Context(), clientIP, payload.Username, payload.Password)
 		if err != nil {
 			logger.Error("login failed", slog.Any("err", err))
 			writeJSON(w, http.StatusInternalServerError, auth.ResponseBody{Success: false, Message: "Lỗi máy chủ xác thực."})

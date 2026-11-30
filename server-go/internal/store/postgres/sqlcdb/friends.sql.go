@@ -120,7 +120,7 @@ func (q *Queries) DeleteRelation(ctx context.Context, arg DeleteRelationParams) 
 
 const getProfileByNameLower = `-- name: GetProfileByNameLower :one
 
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool FROM profiles WHERE LOWER(name) = LOWER($1) LIMIT 1
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked FROM profiles WHERE LOWER(name) = LOWER($1) LIMIT 1
 `
 
 // Friends & Relations
@@ -164,6 +164,8 @@ func (q *Queries) GetProfileByNameLower(ctx context.Context, lower string) (Prof
 		&i.VipDecayDate,
 		&i.VipThewDate,
 		&i.GoldenPool,
+		&i.CashbackTimes,
+		&i.CashbackPicked,
 	)
 	return i, err
 }

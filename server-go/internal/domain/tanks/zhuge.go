@@ -196,7 +196,7 @@ func (z *ZhugeBehavior) tryGuard(a *arena.Arena, self, src *arena.TankActor, bas
 			emitSkillScene(ar, cur, 358921, cur.PositionAt(dueMS), tgt.PositionAt(dueMS), tgt.ID)
 			if ar.Catalog != nil {
 				for _, b := range tgt.Buffs.Values() {
-					if row, err := ar.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil && row["nEffectType"] == "54" {
+					if row, err := ar.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil && row["nEffectType"] == "54" {
 						tgt.RemoveBuffByTemplate(ar, b.TemplateID, dueMS)
 					}
 				}

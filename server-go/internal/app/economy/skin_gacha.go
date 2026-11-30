@@ -155,7 +155,7 @@ func RecomputeTankSkinFramesTx(
 }
 
 // CleanupExpiredSkinsTx removes expired container-6 timed skins, resets any tank wearing
-// an expired skin exterior, and recomputes SkinFrameType for affected tanks.
+// an expired or blocked skin exterior, and recomputes SkinFrameType for affected tanks.
 func CleanupExpiredSkinsTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -173,39 +173,54 @@ func CleanupExpiredSkinsTx(
 			expired = append(expired, it)
 		}
 	}
-	if len(expired) == 0 {
+	garage, err := q.ListGarageTanksByProfile(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	hasBlocked := false
+	for _, tk := range garage {
+		if IsSkinBlocked(int(tk.TankID), int(tk.ExternalID)) {
+			hasBlocked = true
+			break
+		}
+	}
+	if len(expired) == 0 && !hasBlocked {
 		return nil, nil
 	}
 
 	expiredExts := make(map[int]map[int32]bool)
 	affectedTanks := make(map[int]bool)
-	delSlots := make([]int16, 0, len(expired))
-	delUUIDs := make([]string, 0, len(expired))
+	var frames [][]byte
 
-	for _, it := range expired {
-		if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
-			ProfileID: profileID,
-			Container: 6,
-			Uuid:      it.Uuid,
-		}); err != nil {
-			return nil, err
-		}
-		delSlots = append(delSlots, it.SlotNo)
-		delUUIDs = append(delUUIDs, it.Uuid)
-		if cat != nil {
-			if _, tid, ext, ok := resolveSkinItemTemplate(cat, int(it.TemplateID)); ok {
-				affectedTanks[tid] = true
-				if expiredExts[tid] == nil {
-					expiredExts[tid] = make(map[int32]bool)
+	if len(expired) > 0 {
+		delSlots := make([]int16, 0, len(expired))
+		delUUIDs := make([]string, 0, len(expired))
+		for _, it := range expired {
+			if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
+				ProfileID: profileID,
+				Container: 6,
+				Uuid:      it.Uuid,
+			}); err != nil {
+				return nil, err
+			}
+			delSlots = append(delSlots, it.SlotNo)
+			delUUIDs = append(delUUIDs, it.Uuid)
+			if cat != nil {
+				if _, tid, ext, ok := resolveSkinItemTemplate(cat, int(it.TemplateID)); ok {
+					affectedTanks[tid] = true
+					if expiredExts[tid] == nil {
+						expiredExts[tid] = make(map[int32]bool)
+					}
+					expiredExts[tid][int32(ext)] = true
 				}
-				expiredExts[tid][int32(ext)] = true
 			}
 		}
+		frames = append(frames, protocol.EncodeInventoryDelete(6, delSlots, delUUIDs))
 	}
 
 	// Check which active skins remain for each affected tank so we don't unequip an active duplicate.
 	activeExts := make(map[int]map[int32]bool)
-	if cat != nil {
+	if cat != nil && len(expired) > 0 {
 		for _, it := range items {
 			if !isActiveSkinItem(it, nowSec) {
 				continue
@@ -219,19 +234,15 @@ func CleanupExpiredSkinsTx(
 		}
 	}
 
-	frames := [][]byte{protocol.EncodeInventoryDelete(6, delSlots, delUUIDs)}
-
 	profile, err := q.GetProfileForUpdate(ctx, profileID)
-	if err != nil {
-		return nil, err
-	}
-	garage, err := q.ListGarageTanksByProfile(ctx, profileID)
 	if err != nil {
 		return nil, err
 	}
 	for _, tk := range garage {
 		tid := int(tk.TankID)
-		if !expiredExts[tid][tk.ExternalID] || activeExts[tid][tk.ExternalID] {
+		expiredEquipped := expiredExts[tid][tk.ExternalID] && !activeExts[tid][tk.ExternalID]
+		blockedEquipped := IsSkinBlocked(tid, int(tk.ExternalID))
+		if !expiredEquipped && !blockedEquipped {
 			continue
 		}
 		tk.ExternalID = 0

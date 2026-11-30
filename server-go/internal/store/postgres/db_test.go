@@ -15,6 +15,9 @@ import (
 )
 
 func TestMigrationsUpDownRoundTrip(t *testing.T) {
+	if got := pgstore.DefaultPoolConfig().MaxConns; got != 80 {
+		t.Fatalf("DefaultPoolConfig().MaxConns = %d, want 80", got)
+	}
 	pool, dbURL := pgtest.OpenTestDB(t)
 	pool.Close()
 

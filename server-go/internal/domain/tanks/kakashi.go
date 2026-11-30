@@ -154,7 +154,7 @@ func (k *KakashiBehavior) donorSlotSkill(a *arena.Arena, self *arena.TankActor, 
 	if k.cat != nil {
 		field := map[int]string{0: "nBullet", 1: "nSkill1", 2: "nSkill2", 10: "nSkill4"}[slot]
 		if field != "" {
-			if row, err := k.cat.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(sess.tankID)}); err == nil {
+			if row, err := k.cat.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(sess.tankID)}); err == nil {
 				if sid := rowInt(row, field, 0); sid > 0 {
 					return sid
 				}

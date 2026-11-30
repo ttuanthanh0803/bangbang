@@ -32,6 +32,12 @@ func TestLoadDefaults(t *testing.T) {
 	if !cfg.AssetCacheFallback {
 		t.Fatal("AssetCacheFallback = false, want true")
 	}
+	if cfg.DBMaxConns != 80 {
+		t.Fatalf("DBMaxConns = %d, want 80", cfg.DBMaxConns)
+	}
+	if cfg.TCPMaxConnsPerIP != 30 || cfg.TCPConnectRatePerMin != 60 || cfg.TCPProxyProtocol {
+		t.Fatalf("unexpected TCP guard defaults: max=%d rate=%d proxy=%v", cfg.TCPMaxConnsPerIP, cfg.TCPConnectRatePerMin, cfg.TCPProxyProtocol)
+	}
 }
 
 func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
@@ -44,6 +50,7 @@ func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
 		"BB_SHUTDOWN_TIMEOUT":     "15s",
 		"BB_SKIP_GAMEDATA":        "true",
 		"BB_ASSET_R2_URL":         "https://pub-env.r2.dev",
+		"BB_ASSET_R2_REDIRECT":    "true",
 		"BB_ASSET_FALLBACK_URL":   "https://netzone.id.vn",
 		"BB_ASSET_CACHE_FALLBACK": "false",
 	})
@@ -69,6 +76,9 @@ func TestLoadPrecedenceFlagsOverEnv(t *testing.T) {
 	}
 	if cfg.AssetR2URL != "https://pub-flag.r2.dev" {
 		t.Fatalf("AssetR2URL = %q, want https://pub-flag.r2.dev", cfg.AssetR2URL)
+	}
+	if !cfg.AssetR2Redirect {
+		t.Fatal("AssetR2Redirect = false, want true")
 	}
 	if cfg.AssetFallbackURL != "https://netzone.id.vn" {
 		t.Fatalf("AssetFallbackURL = %q, want https://netzone.id.vn", cfg.AssetFallbackURL)
@@ -100,7 +110,11 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "bad asset fallback scheme", args: []string{"--asset-fallback-url", "file:///etc/passwd"}},
 		{name: "bad env cache fallback", env: map[string]string{"BB_ASSET_CACHE_FALLBACK": "maybe"}},
 		{name: "bad env prefer r2", env: map[string]string{"BB_ASSET_PREFER_R2": "maybe"}},
+		{name: "bad env r2 redirect", env: map[string]string{"BB_ASSET_R2_REDIRECT": "maybe"}},
+		{name: "bad public query url", args: []string{"--public-query-url", "ftp://capi.example.com"}},
 		{name: "admin key file without enable-admin-buff", args: []string{"--admin-key-file", "/tmp/k"}},
+		{name: "bad trusted proxies", args: []string{"--trusted-proxies", "127.0.0.1/32,bad-ip"}},
+		{name: "negative auth hash concurrency", args: []string{"--auth-hash-concurrency", "-1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,6 +139,7 @@ func TestPythonEnvNormalizationParity(t *testing.T) {
 		"BB_ASSET_CACHE_FALLBACK": "no",
 		"BB_ASSET_FALLBACK_URL":   "off",
 		"BB_ASSET_R2_URL":         "https://cdn.example.com///",
+		"BB_PUBLIC_QUERY_URL":     "https://bangbang.ttuanthanh.tech/capi///",
 	})
 	cfg, err := config.Load(nil, env)
 	if err != nil {
@@ -141,5 +156,8 @@ func TestPythonEnvNormalizationParity(t *testing.T) {
 	}
 	if cfg.AssetR2URL != "https://cdn.example.com" {
 		t.Fatalf("AssetR2URL = %q, want trailing slash trimmed", cfg.AssetR2URL)
+	}
+	if cfg.PublicQueryURL != "https://bangbang.ttuanthanh.tech/capi" {
+		t.Fatalf("PublicQueryURL = %q, want trailing slash trimmed", cfg.PublicQueryURL)
 	}
 }

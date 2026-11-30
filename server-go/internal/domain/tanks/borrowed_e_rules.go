@@ -354,7 +354,7 @@ func donorBaseSkillFromCatalog(k *KakashiBehavior, tankID int) int {
 	if k.cat == nil {
 		return 0
 	}
-	if row, err := k.cat.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(tankID)}); err == nil {
+	if row, err := k.cat.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(tankID)}); err == nil {
 		return rowInt(row, "nSkill1", 0)
 	}
 	return 0

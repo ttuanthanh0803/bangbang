@@ -370,7 +370,7 @@ func (pk *PKState) OnDeath(a *arena.Arena, victim, killer *arena.TankActor, skil
 			case killer.BasicSkillID > 0:
 				skillID = uint32(killer.BasicSkillID)
 			case a.Catalog != nil && killer.TankID > 0:
-				if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(killer.TankID)}); err == nil {
+				if row, err := a.Catalog.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(killer.TankID)}); err == nil {
 					if nb, convErr := strconv.Atoi(row["nBullet"]); convErr == nil && nb > 0 {
 						skillID = uint32(nb)
 					}

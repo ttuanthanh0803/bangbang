@@ -29,7 +29,7 @@ type PoolConfig struct {
 // DefaultPoolConfig returns sensible production defaults for pgxpool.
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
-		MaxConns:        25,
+		MaxConns:        80,
 		MaxConnLifetime: 30 * time.Minute,
 		MaxConnIdleTime: 5 * time.Minute,
 	}

@@ -285,6 +285,15 @@ func AdminBuff(
 			res.TanksGranted++
 		}
 		res.TotalGarageSize = len(existingGarage) + res.TanksGranted
+		allGarage, err := q.ListGarageTanksByProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		if len(allGarage) > 0 {
+			if err := RecordMilitaryStarsTx(ctx, q, profileID, CountMilitaryStars(allGarage), clk.Now().UnixNano()); err != nil {
+				return err
+			}
+		}
 
 		// Grant upgrade materials in container 2 (grocery bag).
 		items, err := q.ListInventoryItemsByProfile(ctx, profileID)

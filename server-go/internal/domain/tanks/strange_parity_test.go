@@ -99,3 +99,67 @@ func TestStrangeParityCapabilitiesCrystalCDRAndRejectedSlot0(t *testing.T) {
 		t.Fatalf("expected non-nil CooldownPacket for slot 1")
 	}
 }
+
+func TestStrangeShadowDoesNotRespawnUnderPKRespawnDelayFn(t *testing.T) {
+	ar, fc, stg, _ := setupStrangeArena(t, nil)
+	ar.SetRespawnDelayFn(func(_ *arena.Arena, actor *arena.TankActor, _ int64) int64 {
+		if actor.IsRobo {
+			return 30000
+		}
+		if actor.IsMapObject || actor.IsMapTurret || actor.IsSummon || actor.OwnerID != 0 {
+			return -1
+		}
+		if actor.IsNPC {
+			return actor.RespawnDelayMS
+		}
+		return 5000
+	})
+
+	now := fc.Now().UnixMilli()
+	ar.HandleInput(stg.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 520, DY: 612,
+	}), now)
+
+	fc.Advance(50 * time.Millisecond)
+	ar.Step(fc.Now().UnixMilli())
+
+	var shadow *arena.TankActor
+	for _, act := range ar.ActorsInOrder() {
+		if act.OwnerID == stg.ID {
+			shadow = act
+			break
+		}
+	}
+	if shadow == nil {
+		t.Fatalf("expected Strange shadow actor to spawn")
+	}
+	if !shadow.IsSummon || !shadow.Alive {
+		t.Fatalf("expected shadow IsSummon=true and Alive=true, got IsSummon=%v Alive=%v", shadow.IsSummon, shadow.Alive)
+	}
+	_ = ar.FlushPackets()
+
+	for i := 0; i < 100; i++ {
+		fc.Advance(50 * time.Millisecond)
+		ar.Step(fc.Now().UnixMilli())
+	}
+	if shadow.Alive {
+		t.Fatalf("expected Strange shadow to expire and die after 5000ms")
+	}
+	_ = ar.FlushPackets()
+
+	for i := 0; i < 120; i++ {
+		fc.Advance(50 * time.Millisecond)
+		ar.Step(fc.Now().UnixMilli())
+	}
+	if shadow.Alive {
+		t.Fatalf("expected Strange shadow not to respawn after death")
+	}
+	for _, pkt := range ar.FlushPackets() {
+		if pkt.MsgID == protocol.MsgSBattleSpawnObj {
+			ev, err := arena.DecodeSpawnObject(pkt.Payload)
+			if err == nil && int(ev.ObjectID) == shadow.ID {
+				t.Fatalf("unexpected S1556 spawn packet emitted for dead Strange shadow %d", shadow.ID)
+			}
+		}
+	}
+}

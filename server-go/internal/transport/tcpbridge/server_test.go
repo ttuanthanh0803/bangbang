@@ -1,11 +1,13 @@
 package tcpbridge_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -311,5 +313,170 @@ func TestTCPBridgePartialPolicyStickyFramesAndGracefulClose(t *testing.T) {
 	var one [1]byte
 	if _, err := c.Read(one[:]); err == nil {
 		t.Fatal("expected connection closed after CloseAll")
+	}
+}
+
+func encodeProxyV2TCP4(srcIP, dstIP [4]byte, srcPort, dstPort uint16) []byte {
+	buf := make([]byte, 28)
+	copy(buf[:12], []byte{0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a})
+	buf[12] = 0x21 // v2 PROXY
+	buf[13] = 0x11 // AF_INET + STREAM
+	binary.BigEndian.PutUint16(buf[14:16], 12)
+	copy(buf[16:20], srcIP[:])
+	copy(buf[20:24], dstIP[:])
+	binary.BigEndian.PutUint16(buf[24:26], srcPort)
+	binary.BigEndian.PutUint16(buf[26:28], dstPort)
+	return buf
+}
+
+func TestTCPBridgeProxyProtocolAndPerIPGuard(t *testing.T) {
+	t.Parallel()
+	clk := clock.NewFake(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+	fh := &stubFrameHandler{}
+	cfg := tcpbridge.Config{
+		TrustedProxies:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		ProxyProtocol:     true,
+		MaxConnsPerIP:     1,
+		ConnectRatePerMin: 5,
+	}
+	srv := tcpbridge.NewServerWithConfig(cache, fh, clk, slog.New(slog.NewTextHandler(io.Discard, nil)), cfg)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	// 1. Client A (v2) connects and holds its 1 active slot.
+	cA1, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cA1: %v", err)
+	}
+	defer func() { _ = cA1.Close() }()
+	if _, err := cA1.Write(encodeProxyV2TCP4([4]byte{203, 0, 113, 10}, [4]byte{10, 66, 66, 1}, 50001, 49119)); err != nil {
+		t.Fatalf("write proxy v2 A1: %v", err)
+	}
+	var hs [2]byte
+	if _, err := io.ReadFull(cA1, hs[:]); err != nil || hs[0] != 0 || hs[1] != 0 {
+		t.Fatalf("cA1 handshake = (%x, %v)", hs, err)
+	}
+
+	// 2. Client B (v1) with a DIFFERENT real IP succeeds even though proxy remote is still 127.0.0.1.
+	cB1, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cB1: %v", err)
+	}
+	defer func() { _ = cB1.Close() }()
+	if _, err := io.WriteString(cB1, "PROXY TCP4 203.0.113.11 10.66.66.1 50002 49119\r\n"); err != nil {
+		t.Fatalf("write proxy v1 B1: %v", err)
+	}
+	if _, err := io.ReadFull(cB1, hs[:]); err != nil || hs[0] != 0 || hs[1] != 0 {
+		t.Fatalf("cB1 handshake = (%x, %v)", hs, err)
+	}
+
+	// 3. Second concurrent connection from Client A must be rejected (MaxConnsPerIP = 1).
+	cA2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cA2: %v", err)
+	}
+	_, _ = io.WriteString(cA2, "PROXY TCP4 203.0.113.10 10.66.66.1 50003 49119\r\n")
+	_ = cA2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rErr := cA2.Read(hs[:]); n != 0 || rErr == nil {
+		_ = cA2.Close()
+		t.Fatalf("expected cA2 to be rejected by MaxConnsPerIP, got n=%d err=%v", n, rErr)
+	}
+	_ = cA2.Close()
+
+	// 4. Policy probe pipelined right after v1 header succeeds on Client B.
+	cBPol, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cBPol: %v", err)
+	}
+	defer func() { _ = cBPol.Close() }()
+	_, _ = io.WriteString(cBPol, "PROXY TCP4 203.0.113.12 10.66.66.1 50004 49119\r\n<policy-file-request/>\x00")
+	polBuf, err := io.ReadAll(cBPol)
+	if err != nil || !bytes.Contains(polBuf, []byte("<cross-domain-policy>")) {
+		t.Fatalf("pipelined policy after PROXY v1 failed: %q err=%v", string(polBuf), err)
+	}
+
+	// 5. Missing PROXY header from trusted proxy is closed immediately.
+	cBad, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cBad: %v", err)
+	}
+	defer func() { _ = cBad.Close() }()
+	_, _ = io.WriteString(cBad, "NOTPROXY\r\n")
+	_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rErr := cBad.Read(hs[:]); n != 0 || rErr == nil {
+		t.Fatalf("expected malformed PROXY header rejection, got n=%d err=%v", n, rErr)
+	}
+
+	// 6. ServePolicyWithConfig handles PROXY v2 + per-IP guard cleanly.
+	polLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen policy: %v", err)
+	}
+	go tcpbridge.ServePolicyWithConfig(ctx, polLn, cfg, clk, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pConn, err := net.DialTimeout("tcp", polLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial policy with proxy v2: %v", err)
+	}
+	defer func() { _ = pConn.Close() }()
+	var polReq bytes.Buffer
+	polReq.Write(encodeProxyV2TCP4([4]byte{203, 0, 113, 99}, [4]byte{10, 66, 66, 1}, 60000, 41843))
+	polReq.WriteString("<policy-file-request/>\x00")
+	_, _ = pConn.Write(polReq.Bytes())
+	pResp, err := io.ReadAll(pConn)
+	if err != nil || !strings.Contains(string(pResp), "<cross-domain-policy>") {
+		t.Fatalf("ServePolicyWithConfig PROXY v2 failed: %q err=%v", string(pResp), err)
+	}
+}
+
+type panickingFrameHandler struct{}
+
+func (panickingFrameHandler) HandleFrame(_ context.Context, _ *session.ClientSession, _ string, _ string, _ int64, _ bool, _ protocol.Frame) error {
+	panic("boom in tcp frame handler")
+}
+
+func TestTCPBridgePanicRecoveryClosesOnlyPanickingConn(t *testing.T) {
+	t.Parallel()
+	clk := clock.NewFake(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+	srv := tcpbridge.NewServer(cache, panickingFrameHandler{}, clk, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	var hs [2]byte
+	if _, err := io.ReadFull(c, hs[:]); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if _, err := c.Write(protocol.EncodeFrame(protocol.MsgCPing, nil)); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rErr := c.Read(hs[:]); n != 0 || rErr == nil {
+		t.Fatalf("expected panicking connection to close cleanly, got n=%d err=%v", n, rErr)
+	}
+
+	// Subsequent connection can still connect and read handshake.
+	c2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+	if _, err := io.ReadFull(c2, hs[:]); err != nil || hs[0] != 0 || hs[1] != 0 {
+		t.Fatalf("c2 handshake after panic = (%x, %v)", hs, err)
 	}
 }

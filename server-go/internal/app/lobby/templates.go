@@ -30,6 +30,7 @@ type LobbySnapshot struct {
 	MilitaryStar   uint32
 	ELO            int
 	ELOSection     int
+	QueryURL       string
 	NowUnix        int64
 	C72ExtraFrames [][]byte
 }
@@ -66,7 +67,7 @@ func BuildS1016Frame(catalog *gamedata.Catalog, snap LobbySnapshot) ([]byte, err
 	for _, lf := range catalog.LobbyFrames() {
 		if lf.MessageID == protocol.MsgSCharacterData && len(lf.Frame) >= protocol.HeaderSize {
 			body := lf.Frame[protocol.HeaderSize:]
-			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix, snap.QueryURL)
 			if err != nil {
 				return nil, err
 			}
@@ -94,7 +95,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 			w.WriteU32(snap.GameToken)
 			out = append(out, protocol.Frame{MsgID: mid, Payload: w.Bytes()})
 		case protocol.MsgSCharacterData:
-			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix)
+			patched, err := patchCharacterData1016(body, snap.Profile, snap.MilitaryStar, snap.Stamina, snap.NowUnix, snap.QueryURL)
 			if err != nil {
 				return nil, err
 			}
@@ -178,7 +179,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 	return protocol.EncodeBatch(out)
 }
 
-func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, stamina *sqlcdb.PveStamina, nowUnix int64) ([]byte, error) {
+func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, stamina *sqlcdb.PveStamina, nowUnix int64, queryURL string) ([]byte, error) {
 	if len(body) < 126 {
 		return nil, fmt.Errorf("S1016 template body too short: %d", len(body))
 	}
@@ -194,9 +195,14 @@ func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, 
 	}
 	tailStart := 126 + r.Offset()
 	tail := body[tailStart:]
-	if len(tail) < 24 {
-		return nil, fmt.Errorf("S1016 tail too short for currencies: %d", len(tail))
+	if len(tail) < 26 {
+		return nil, fmt.Errorf("S1016 tail too short for currencies and queryUrl: %d", len(tail))
 	}
+	qr := protocol.NewReader(tail[24:])
+	if _, err := qr.ReadPString(); err != nil {
+		return nil, fmt.Errorf("S1016 read template queryUrl: %w", err)
+	}
+	technoTail := tail[24+qr.Offset():]
 
 	head := make([]byte, 126)
 	copy(head, body[:126])
@@ -239,19 +245,17 @@ func patchCharacterData1016(body []byte, p sqlcdb.Profile, militaryStar uint32, 
 	binary.LittleEndian.PutUint16(head[118:120], uint16(bonusSlots))
 	binary.LittleEndian.PutUint32(head[122:126], militaryStar)
 
-	w := protocol.NewWriter(len(head) + 4 + len(p.Name) + len(p.CharUuid) + len(tail))
+	w := protocol.NewWriter(len(head) + 4 + len(p.Name) + len(p.CharUuid) + 24 + 2 + len(queryURL) + len(technoTail))
 	w.WriteBytes(head)
 	w.WritePString(p.Name)
 	w.WritePString(p.CharUuid)
-	currencyOffset := len(w.Bytes())
-	w.WriteBytes(tail)
-
-	out := w.Bytes()
 	currencies := [6]int64{p.Gold, p.Silver, p.Voucher, p.Honor, p.Crystal, p.PresentPoint}
-	for i, v := range currencies {
-		binary.LittleEndian.PutUint32(out[currencyOffset+i*4:currencyOffset+(i+1)*4], uint32(clampInt32(v)))
+	for _, v := range currencies {
+		w.WriteU32(uint32(clampInt32(v)))
 	}
-	return out, nil
+	w.WritePString(queryURL)
+	w.WriteBytes(technoTail)
+	return w.Bytes(), nil
 }
 
 func clampInt32(v int64) int32 {

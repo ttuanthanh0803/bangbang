@@ -816,6 +816,7 @@ func claimMailRewardsTx(
 	touchedContainers := make(map[int]bool)
 	walletChanged := false
 	garageChanged := false
+	prevStars := CountMilitaryStars(garage)
 	maxOrd := int32(-1)
 	for _, g := range garage {
 		if g.Ordinal > maxOrd {
@@ -1020,6 +1021,15 @@ func claimMailRewardsTx(
 		))
 	}
 	if garageChanged {
+		if len(garage) > 0 {
+			newStars := CountMilitaryStars(garage)
+			if err := RecordMilitaryStarsTx(ctx, q, profile.ProfileID, newStars, nowSec*1_000_000_000); err != nil {
+				return nil, err
+			}
+			if newStars != prevStars {
+				frames = append(frames, protocol.EncodeMilitaryStarUpdate(uint32(newStars)))
+			}
+		}
 		frames = append(frames, encodeGarageFrame(*profile, garage, cat))
 	}
 	if touchedContainers[6] {

@@ -110,3 +110,12 @@ UPDATE profiles
 SET skin_frame_type = $2,
     updated_at = NOW()
 WHERE profile_id = $1;
+
+-- name: UpdateProfileCashback :one
+UPDATE profiles
+SET cashback_times = $2,
+    cashback_picked = $3,
+    updated_at = NOW()
+WHERE profile_id = $1
+RETURNING *;
+

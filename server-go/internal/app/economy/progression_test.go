@@ -16,6 +16,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/pycompat"
 	"github.com/bangbang/server-go/internal/store/postgres/pgtest"
@@ -1024,5 +1025,19 @@ func TestBoosterFeedConsumesFullStack(t *testing.T) {
 	}
 	if remainingHuge <= 0 || remainingHuge >= 100000 {
 		t.Fatalf("expected partial consumption of huge stack, remaining=%d", remainingHuge)
+	}
+}
+
+func BenchmarkBuildMilitaryRank(b *testing.B) {
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		b.Fatalf("gamedata.Load: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := economy.BuildMilitaryRank(cat, 180); err != nil {
+			b.Fatalf("BuildMilitaryRank: %v", err)
+		}
 	}
 }

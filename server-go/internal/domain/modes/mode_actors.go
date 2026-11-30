@@ -107,7 +107,7 @@ func hasBuffType(a *arena.Arena, actor *arena.TankActor, buffType int, nowMS int
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
-		if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
 			if t, convErr := strconv.Atoi(row["iType"]); convErr == nil && t == buffType {
 				return true
 			}
@@ -2601,18 +2601,18 @@ func loadAINPCStats(decCtx *pycompat.DecimalContext, cat *gamedata.Catalog, temp
 	if cat == nil {
 		return stats, name, hpDec, colorBuff
 	}
-	row, err := cat.TableRow("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
+	row, err := cat.TableRowRef("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
 	if err != nil {
 		return stats, name, hpDec, colorBuff
 	}
 	if row["szName"] != "" {
 		name = row["szName"]
 	}
-	if arms, aErr := cat.TableRow("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]}); aErr == nil {
+	if arms, aErr := cat.TableRowRef("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]}); aErr == nil {
 		if cb, cErr := strconv.Atoi(arms["iBuffId1"]); cErr == nil {
 			colorBuff = cb
 		}
-		if lvl, lErr := cat.TableRow("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": row["nLevelId"]}); lErr == nil {
+		if lvl, lErr := cat.TableRowRef("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": row["nLevelId"]}); lErr == nil {
 			if lvl["iHp"] != "" {
 				stats["iHp"] = lvl["iHp"]
 			}

@@ -1,6 +1,7 @@
 package tanks_test
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -105,5 +106,49 @@ func TestSpiderParityStealthAoE(t *testing.T) {
 	hpAfter, _ := enemy.HP.Float64()
 	if hpAfter >= hpBefore {
 		t.Fatalf("expected Spider field/AoE to hit stealthed enemy, hpBefore=%.0f hpAfter=%.0f", hpBefore, hpAfter)
+	}
+}
+
+func TestSpiderParitySlot0CooldownSwapOnRandBasic(t *testing.T) {
+	ar, fc, spd, _ := setupSpiderArena(t, nil)
+	now := fc.Now().UnixMilli()
+
+	// Casting R (slot 10) grants buff 303113 and must emit S1579 swapping slot 0 to 303131.
+	pktsR := ar.HandleInput(spd.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 500, DY: 612,
+	}), now)
+	var sawSwapTo303131 bool
+	for _, p := range pktsR {
+		if p.MsgID == protocol.MsgSBattleCooldownChg && len(p.Payload) >= 5 && p.Payload[4] == 0 {
+			if binary.LittleEndian.Uint32(p.Payload[0:4]) == 303131 {
+				sawSwapTo303131 = true
+			}
+		}
+	}
+	if !sawSwapTo303131 {
+		t.Fatalf("expected S1579 slot 0 -> 303131 after casting R, got packets: %+v", pktsR)
+	}
+
+	// Advance past 303112 lock duration (250ms) and fire empowered slot 0; removing 303113 must emit S1579 swapping back to 303100.
+	fc.Advance(300 * time.Millisecond)
+	now = fc.Now().UnixMilli()
+	ar.Step(now)
+	pktsBasic := ar.HandleInput(spd.ID, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+		SceneID: ar.SceneID,
+		SX:      int16(spd.Position.X),
+		SY:      int16(spd.Position.Y),
+		DX:      500,
+		DY:      612,
+	}), now)
+	var sawSwapTo303100 bool
+	for _, p := range pktsBasic {
+		if p.MsgID == protocol.MsgSBattleCooldownChg && len(p.Payload) >= 5 && p.Payload[4] == 0 {
+			if binary.LittleEndian.Uint32(p.Payload[0:4]) == 303100 {
+				sawSwapTo303100 = true
+			}
+		}
+	}
+	if !sawSwapTo303100 {
+		t.Fatalf("expected S1579 slot 0 -> 303100 after empowered basic attack, got packets: %+v", pktsBasic)
 	}
 }

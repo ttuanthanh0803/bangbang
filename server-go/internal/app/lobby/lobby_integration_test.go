@@ -139,6 +139,7 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 	wsHandler := wsbridge.NewHandler(wsbridge.DefaultConfig(), authSvc, cache, lobbySvc, lobbySvc, clk, nil)
 	lobbySvc.SetSessionCleanupRegistrar(wsHandler.RegisterCleanup)
 
+	testAdminKey := strings.Repeat("a", 64)
 	mux := httpserver.NewMux(httpserver.Options{
 		Pool:            pool,
 		Catalog:         catalog,
@@ -148,6 +149,7 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 		WWWDir:          filepath.Join("..", "..", "..", "..", "www"),
 		LaunchID:        "e2e-test",
 		EnableAdminBuff: true,
+		AdminKey:        testAdminKey,
 	})
 	srv := httptest.NewServer(mux)
 	defer func() {
@@ -444,7 +446,13 @@ func TestFullLobbyE2ERegisterLoginAuthGateChatAdminBuffAndLogoutPush(t *testing.
 	_ = gsResp.Body.Close()
 
 	buffBody, _ := json.Marshal(map[string]any{"profile_id": profileID})
-	buffResp, err := client.Post(srv.URL+"/api/admin/buff-91", "application/json", bytes.NewReader(buffBody))
+	buffReq, err := http.NewRequest(http.MethodPost, srv.URL+"/api/admin/buff-91", bytes.NewReader(buffBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffReq.Header.Set("Content-Type", "application/json")
+	buffReq.Header.Set("X-Admin-Key", testAdminKey)
+	buffResp, err := client.Do(buffReq)
 	if err != nil {
 		t.Fatal(err)
 	}

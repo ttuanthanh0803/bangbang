@@ -625,7 +625,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if kind == 8 && goods == 408000002 && coin == 2 && price == 100 {
 			limit = 5_000_000
 		}
-		if (kind != 1 && kind != 6 && kind != 8) || goods == 0 || (coin != 1 && coin != 2) || price < 0 || count < 1 || count > limit || entries < 1 || entries > 6 {
+		if (kind != 1 && kind != 6 && kind != 8 && kind != 11) || goods == 0 || (coin != 1 && coin != 2) || price < 0 || count < 1 || count > limit || entries < 1 || entries > 6 {
 			return errors.New("M8 supported purchase shape")
 		}
 		seen := make(map[uint32]struct{}, entries)
@@ -667,7 +667,7 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
-	case 89, 90, 167, 362:
+	case 80, 89, 90, 167, 362:
 	case 88:
 		raw, err := r.ReadString(16384, false)
 		if err != nil {

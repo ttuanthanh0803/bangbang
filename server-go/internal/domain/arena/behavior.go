@@ -256,6 +256,11 @@ type DefenseStripper interface {
 	StripDefenses(a *Arena, self *TankActor, nowMS int64)
 }
 
+// LifestealProvider allows a behavior to compute hit-time lifesteal (e.g. Zhao Yun's scaling passive).
+type LifestealProvider interface {
+	DamageLifesteal(a *Arena, self, target *TankActor, opts DamageOptions, nowMS int64) *apd.Decimal
+}
+
 // StasisHoldProvider marks summon behaviors (e.g., NoelBox) that freeze held target cooldowns each tick.
 type StasisHoldProvider interface {
 	HoldTarget(a *Arena, target *TankActor, nowMS int64)

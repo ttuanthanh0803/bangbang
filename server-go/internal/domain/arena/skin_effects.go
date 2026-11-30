@@ -97,6 +97,17 @@ func catalogSkinEffectTable(cat *gamedata.Catalog) SkinEffectTable {
 	if err != nil {
 		return nil
 	}
+	if parsed == nil {
+		parsed = make(SkinEffectTable)
+	}
+	// M33 runtime override (skin_catalog_overrides.py:SPIDER_EFFECTS):
+	// Spider Man (10000008) skin 10142 remaps normal shot 303100 -> 403100.
+	if _, exists := parsed[10142]; !exists {
+		parsed[10142] = SkinEffectSpec{
+			Tank:  10000008,
+			Skill: map[uint32]uint32{303100: 403100},
+		}
+	}
 	skinTableCacheMu.Lock()
 	skinTableCache[cat] = parsed
 	skinTableCacheMu.Unlock()

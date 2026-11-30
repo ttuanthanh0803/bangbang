@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var (
@@ -80,6 +81,9 @@ type Catalog struct {
 	lobbyFrames         []LobbyFrame
 	httpBootstrap       map[string][]byte
 	starterProfile      StarterProfile
+	militaryRanksOnce   sync.Once
+	militaryRanks       *MilitaryRankTable
+	militaryRanksErr    error
 }
 
 // Load verifies manifest.sha256 and loads all XML tables and static gamedata into RAM.
@@ -166,6 +170,12 @@ func Load(dataDir string) (*Catalog, error) {
 
 	if err := cat.validateStarterProfile(); err != nil {
 		return nil, err
+	}
+	// Precompute cumulative MilitaryRank table once at catalog load.
+	if _, ok := cat.Table("CrystalAttrTemplate_table.xml"); ok {
+		if _, ok := cat.Table("MilitaryRankTemplate_table.xml"); ok {
+			_, _ = cat.BuildMilitaryRank(0)
+		}
 	}
 	return cat, nil
 }
@@ -337,10 +347,10 @@ func (c *Catalog) validateStarterProfile() error {
 	for _, tank := range c.starterProfile.Tanks {
 		tid := strconv.Itoa(tank.TankID)
 		lv := strconv.Itoa(tank.Level)
-		if _, err := c.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": tid}); err != nil {
+		if _, err := c.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": tid}); err != nil {
 			return fmt.Errorf("starter tank %d base template invalid: %w", tank.TankID, err)
 		}
-		if _, err := c.TableRow("TankUpTemplate_table.xml", map[string]string{"nTankId": tid, "nLevel": lv}); err != nil {
+		if _, err := c.TableRowRef("TankUpTemplate_table.xml", map[string]string{"nTankId": tid, "nLevel": lv}); err != nil {
 			return fmt.Errorf("starter tank %d level %d up template invalid: %w", tank.TankID, tank.Level, err)
 		}
 	}
@@ -377,9 +387,44 @@ func (c *Catalog) Table(filename string) (*Table, bool) {
 // SkillTemplate_table.xml and BulletExhibit_table.xml apply last-row-wins semantics on duplicates;
 // all other tables return ErrAmbiguousRow if more than one row matches.
 func (c *Catalog) TableRow(filename string, keys map[string]string) (Row, error) {
+	row, err := c.TableRowRef(filename, keys)
+	if err != nil {
+		return nil, err
+	}
+	return row.Clone(), nil
+}
+
+// TableRowRef returns a read-only reference to the matching Row without cloning.
+// Callers MUST NOT mutate the returned map; use TableRow when mutation is needed.
+func (c *Catalog) TableRowRef(filename string, keys map[string]string) (Row, error) {
 	t, ok := c.tables[filename]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrTableNotFound, filename)
+	}
+
+	_, allowLastWins := lastRowWinsTables[filename]
+
+	if len(keys) == 1 {
+		var firstK, firstV string
+		for k, v := range keys {
+			firstK, firstV = k, v
+		}
+		candidates := t.candidates(firstK, firstV)
+		var found Row
+		count := 0
+		for _, r := range candidates {
+			if val, has := r[firstK]; has && val == firstV {
+				found = r
+				count++
+				if count > 1 && !allowLastWins {
+					return nil, fmt.Errorf("%w: %s %v (%d+ matches)", ErrAmbiguousRow, filename, keys, count)
+				}
+			}
+		}
+		if count == 0 {
+			return nil, fmt.Errorf("%w: %s %v", ErrRowNotFound, filename, keys)
+		}
+		return found, nil
 	}
 
 	var candidates []Row
@@ -396,7 +441,8 @@ func (c *Catalog) TableRow(filename string, keys map[string]string) (Row, error)
 		candidates = t.candidates(first, keys[first])
 	}
 
-	var matches []Row
+	var found Row
+	count := 0
 	for _, r := range candidates {
 		matched := true
 		for _, k := range sortedKeys {
@@ -406,19 +452,18 @@ func (c *Catalog) TableRow(filename string, keys map[string]string) (Row, error)
 			}
 		}
 		if matched {
-			matches = append(matches, r)
+			found = r
+			count++
+			if count > 1 && !allowLastWins {
+				return nil, fmt.Errorf("%w: %s %v (%d+ matches)", ErrAmbiguousRow, filename, keys, count)
+			}
 		}
 	}
 
-	if len(matches) == 0 {
+	if count == 0 {
 		return nil, fmt.Errorf("%w: %s %v", ErrRowNotFound, filename, keys)
 	}
-	if len(matches) > 1 {
-		if _, allowLastWins := lastRowWinsTables[filename]; !allowLastWins {
-			return nil, fmt.Errorf("%w: %s %v (%d matches)", ErrAmbiguousRow, filename, keys, len(matches))
-		}
-	}
-	return matches[len(matches)-1].Clone(), nil
+	return found, nil
 }
 
 // FindTankCardItem finds the nType=46 Thẻ Tank item corresponding to tankID.
@@ -494,7 +539,7 @@ func (c *Catalog) TankStats(tankID, level, strength int) (Row, error) {
 		return stats, nil
 	}
 
-	row, err := c.TableRow("TankStrengthenTemplate_table.xml", map[string]string{
+	row, err := c.TableRowRef("TankStrengthenTemplate_table.xml", map[string]string{
 		"nTankId":    tid,
 		"nTankLevel": lv,
 		"nLevel":     strconv.Itoa(strength),

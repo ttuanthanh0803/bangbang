@@ -97,9 +97,20 @@
       var entry = document.getElementById('entry');
       var mode = 'login';
       var pending = null;
+      var assetBase = '';
       // Allow loading directly from 127.0.0.1, localhost, or private host
 
       function trim(v) { return String(v || '').replace(/^\s+|\s+$/g, ''); }
+      var configPromise = fetch('/api/client-config', {credentials:'same-origin'})
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          var u = d && d.assetBaseUrl ? trim(d.assetBaseUrl) : '';
+          if (u && u.charAt(u.length - 1) !== '/') u += '/';
+          assetBase = u;
+          if (assetBase) document.body.style.backgroundImage = "url('" + assetBase + "assets/f_000022.jpg')";
+          return assetBase;
+        })
+        .catch(function () { assetBase = ''; return ''; });
       function enc(v) { return encodeURIComponent(String(v)); }
       function origin() { return location.protocol + '//' + location.host + '/'; }
       function message(node, value, ok) { node.textContent = value || ''; node.className = 'message' + (ok ? ' success' : ''); }
@@ -144,23 +155,24 @@
       }
       function mountGame() {
         if (!pending) { show(loginForm); return; }
+        var base = assetBase || origin();
         var vars = 'userId=' + enc(pending.username)
           + '&accessToken=' + enc(pending.loginToken)
           + '&sid=299001&cm=1&ch=website&bblaunch=1'
-          + '&rezbase=' + enc(origin())
+          + '&rezbase=' + enc(base)
           + '&version=CRYSTALS-20261014'
           + '&resConfigMd5=resConfigShop20261013.cub'
           + '&offlineBuild=PVP-SHOP-FRAGMENTS-R197-20260909'
           + '&cacheBust=' + Date.now();
-        var movie = 'TankLoaderR150.swf?cacheBust=' + Date.now();
+        var movie = base + 'TankLoaderR150.swf?cacheBust=' + Date.now();
         document.getElementById('game').innerHTML =
           '<object id="bangbang" type="application/x-shockwave-flash" data="' + movie + '" width="100%" height="100%">'
           + '<param name="movie" value="' + movie + '">'
           + '<param name="FlashVars" value="' + vars + '">'
-          + '<param name="allowScriptAccess" value="sameDomain">'
+          + '<param name="allowScriptAccess" value="always">'
           + '<param name="allowFullScreen" value="true">'
           + '<param name="wmode" value="direct">'
-          + '<embed src="' + movie + '" FlashVars="' + vars + '" width="100%" height="100%" type="application/x-shockwave-flash" allowFullScreen="true" wmode="direct">'
+          + '<embed src="' + movie + '" FlashVars="' + vars + '" width="100%" height="100%" type="application/x-shockwave-flash" allowScriptAccess="always" allowFullScreen="true" wmode="direct">'
           + '</object>';
         pending = null;
         entry.style.display = 'none';
@@ -211,7 +223,8 @@
         var btn = this;
         if (!pending) { show(loginForm); return; }
         btn.disabled = true; btn.textContent = 'Đang vào game…';
-        post('/api/session', {}).then(function (r) {
+        Promise.all([post('/api/session', {}), configPromise]).then(function (results) {
+          var r = results[0];
           if (!r.success || !r.loginToken) throw new Error('Phiên hết hạn.');
           pending = {username: r.username || pending.username, loginToken: String(r.loginToken)};
           mountGame();

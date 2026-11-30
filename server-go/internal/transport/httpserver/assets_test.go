@@ -377,3 +377,91 @@ func TestAssetServerPreferR2HeadXMLAndAdminHeaders(t *testing.T) {
 		t.Fatalf("missing admin security headers: RP=%q CSP=%q", recAdmin.Header().Get("Referrer-Policy"), recAdmin.Header().Get("Content-Security-Policy"))
 	}
 }
+
+func TestAssetServerEmptyBattleFallbacks(t *testing.T) {
+	t.Parallel()
+	www := t.TempDir()
+	mux := NewMux(Options{WWWDir: www})
+
+	recPNG := httptest.NewRecorder()
+	mux.ServeHTTP(recPNG, httptest.NewRequest(http.MethodGet, "/rez/zh_CN/tank/bullet/missing.png", nil))
+	if recPNG.Code != http.StatusOK || recPNG.Header().Get("X-Asset-Source") != "empty-fallback" || !bytes.HasPrefix(recPNG.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("missing battle png = (%d, %q, len=%d)", recPNG.Code, recPNG.Header().Get("X-Asset-Source"), recPNG.Body.Len())
+	}
+
+	recSWF := httptest.NewRecorder()
+	mux.ServeHTTP(recSWF, httptest.NewRequest(http.MethodGet, "/rez/zh_CN/swf/skills/missing.swf", nil))
+	if recSWF.Code != http.StatusOK || recSWF.Header().Get("X-Asset-Source") != "empty-fallback" || !bytes.HasPrefix(recSWF.Body.Bytes(), []byte("FWS")) {
+		t.Fatalf("missing battle swf = (%d, %q, len=%d)", recSWF.Code, recSWF.Header().Get("X-Asset-Source"), recSWF.Body.Len())
+	}
+
+	recOther := httptest.NewRecorder()
+	mux.ServeHTTP(recOther, httptest.NewRequest(http.MethodGet, "/rez/zh_CN/other/missing.png", nil))
+	if recOther.Code != http.StatusNotFound {
+		t.Fatalf("non-battle missing png = %d, want 404", recOther.Code)
+	}
+}
+
+func TestAssetServerR2RedirectAndClientConfig(t *testing.T) {
+	t.Parallel()
+	www := t.TempDir()
+	localPath := filepath.Join(www, "rez", "local.png")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("local-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := NewMux(Options{
+		WWWDir:          www,
+		AssetR2URL:      "https://assets.ttuanthanh.tech",
+		AssetPreferR2:   true,
+		AssetR2Redirect: true,
+		AdvertiseHost:   "tcp.ttuanthanh.tech",
+	})
+
+	// Public host redirects static R2 assets with 302 and query preserved.
+	reqPub := httptest.NewRequest(http.MethodGet, "/rez/local.png?v=123", nil)
+	reqPub.Host = "bangbang.ttuanthanh.tech"
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, reqPub)
+	if recPub.Code != http.StatusFound || recPub.Header().Get("Location") != "https://assets.ttuanthanh.tech/rez/local.png?v=123" {
+		t.Fatalf("public R2 redirect = (%d, %q)", recPub.Code, recPub.Header().Get("Location"))
+	}
+
+	// Dynamic server.cub is never redirected even on public host.
+	reqCub := httptest.NewRequest(http.MethodGet, "/rez/server.cub", nil)
+	reqCub.Host = "bangbang.ttuanthanh.tech"
+	recCub := httptest.NewRecorder()
+	mux.ServeHTTP(recCub, reqCub)
+	if recCub.Code != http.StatusOK || !strings.Contains(recCub.Body.String(), "<serverIp>tcp.ttuanthanh.tech</serverIp>") {
+		t.Fatalf("dynamic server.cub = (%d, %q)", recCub.Code, recCub.Body.String())
+	}
+
+	// Loopback host serves local file without redirect (keeps offline dev working).
+	reqLocal := httptest.NewRequest(http.MethodGet, "/rez/local.png", nil)
+	reqLocal.Host = "127.0.0.1:19083"
+	recLocal := httptest.NewRecorder()
+	mux.ServeHTTP(recLocal, reqLocal)
+	if recLocal.Code != http.StatusOK || recLocal.Body.String() != "local-bytes" {
+		t.Fatalf("loopback asset = (%d, %q)", recLocal.Code, recLocal.Body.String())
+	}
+
+	// /api/client-config returns assetBaseUrl on public host and empty on loopback.
+	cfgPubReq := httptest.NewRequest(http.MethodGet, "/api/client-config", nil)
+	cfgPubReq.Host = "bangbang.ttuanthanh.tech"
+	cfgPubRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgPubRec, cfgPubReq)
+	if cfgPubRec.Code != http.StatusOK || !strings.Contains(cfgPubRec.Body.String(), `"assetBaseUrl":"https://assets.ttuanthanh.tech/"`) {
+		t.Fatalf("public client-config = (%d, %q)", cfgPubRec.Code, cfgPubRec.Body.String())
+	}
+
+	cfgLocalReq := httptest.NewRequest(http.MethodGet, "/api/client-config", nil)
+	cfgLocalReq.Host = "localhost:19083"
+	cfgLocalRec := httptest.NewRecorder()
+	mux.ServeHTTP(cfgLocalRec, cfgLocalReq)
+	if cfgLocalRec.Code != http.StatusOK || !strings.Contains(cfgLocalRec.Body.String(), `"assetBaseUrl":""`) {
+		t.Fatalf("loopback client-config = (%d, %q)", cfgLocalRec.Code, cfgLocalRec.Body.String())
+	}
+}

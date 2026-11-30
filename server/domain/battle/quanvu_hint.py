@@ -12,7 +12,7 @@ INSTANCE_BASE = 0x7E000000
 def survives_execute(target, now):
     """Read-only counterparts of the existing commit_hp(0) rescue branches."""
     tank = target.info['tank_id']
-    if target.info.get('execute_immune') or D(target.info.get('death_floor', 0)) != 0:
+    if target.info.get('execute_immune') or D(target.info.get('death_floor', 0)) != 0 or target.has_buff(359301, now):
         return True
     if tank in (10000096, 10000055, 10000046):  # Kirito, Kakashi, Luffy
         return now >= target.passive_ready_at

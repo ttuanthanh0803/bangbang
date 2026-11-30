@@ -722,8 +722,8 @@ func TestGuardBlowfishZeroPaddingToleration(t *testing.T) {
 		t.Fatal("expected C60 with non-zero bytes to fail")
 	}
 
-	// 6. VIP opcodes (C74, C89, C90, C164, C167, C362, C250 kind=6 GBT_OPEN_VIP) on synced GATE
-	for _, mid := range []uint16{89, 90, 167, 362} {
+	// 6. VIP & Cashback opcodes (C74, C80, C89, C90, C164, C167, C362, C250 kind=6/11) on synced GATE
+	for _, mid := range []uint16{80, 89, 90, 167, 362} {
 		if _, err := gate().Feed(ctx, protocol.EncodeFrame(mid, zeroPad)); err != nil {
 			t.Fatalf("expected C%d with zero padding to be accepted, got: %v", mid, err)
 		}
@@ -751,5 +751,17 @@ func TestGuardBlowfishZeroPaddingToleration(t *testing.T) {
 	w250Vip.WriteI32(100)        // value
 	if _, err := gate().Feed(ctx, protocol.EncodeFrame(250, w250Vip.Bytes())); err != nil {
 		t.Fatalf("expected C250 GBT_OPEN_VIP to be accepted, got: %v", err)
+	}
+	w250CB := protocol.NewWriter(40)
+	w250CB.WriteI32(11)        // GBT_CASH_BACK
+	w250CB.WriteU32(402600008) // goods_id
+	w250CB.WriteU32(1)         // COIN_CASH
+	w250CB.WriteI32(200)       // price
+	w250CB.WriteI32(1)         // count
+	w250CB.WriteU16(1)         // 1 coin entry
+	w250CB.WriteU32(1)         // COIN_CASH
+	w250CB.WriteI32(200)       // value
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(250, w250CB.Bytes())); err != nil {
+		t.Fatalf("expected C250 GBT_CASH_BACK to be accepted, got: %v", err)
 	}
 }

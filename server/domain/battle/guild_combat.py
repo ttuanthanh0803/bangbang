@@ -363,7 +363,7 @@ def extra_shots(actor, flight, now):
     if flight['template'] != int(base['nBullet']):
         return []
     for buff in actor.buff_started:
-        if buff in (203, 204, 510301, 510401) or not actor.has_buff(buff, now):
+        if buff in (30103, 30104, 510301, 510401) or not actor.has_buff(buff, now):
             continue
         if int(table_row('BuffTemplate_table.xml', nBuffId=buff)['nEffectType']) in (24, 25, 52):
             return []

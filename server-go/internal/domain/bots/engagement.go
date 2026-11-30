@@ -104,7 +104,7 @@ func PrepareEngagement(
 		return retreat
 	}
 	var allies []*arena.TankActor
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.ID == actor.ID || !other.Alive || other.Camp != actor.Camp || other.IsNPC || other.IsSummon {
 			continue
 		}

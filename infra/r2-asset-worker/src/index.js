@@ -3,7 +3,46 @@
 
 const EMPTY_XML =
   '<?xml version="1.0" encoding="utf-8"?><config><localDatas></localDatas></config>';
+const EMPTY_PNG = Uint8Array.from(
+  atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII='),
+  (c) => c.charCodeAt(0)
+);
+const EMPTY_SWF = Uint8Array.from(atob('RldTChkAAAB4AATiAAATiAAAGAEAQAAAAA=='), (c) =>
+  c.charCodeAt(0)
+);
 const DEFAULT_MAX_FALLBACK_BYTES = 20 * 1024 * 1024;
+
+function isBattleFallbackAssetPath(path) {
+  return (
+    path.startsWith('/rez/zh_CN/tank/') ||
+    path.startsWith('/rez/zh_CN/swf/') ||
+    path.startsWith('/rez/zh_CN/avatar/micro/')
+  );
+}
+
+function emptyBattleFallback(decodedPath, isHead) {
+  if (!isBattleFallbackAssetPath(decodedPath)) return null;
+  const ext = extOf(decodedPath);
+  let body = null;
+  let contentType = '';
+  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg') {
+    body = EMPTY_PNG;
+    contentType = 'image/png';
+  } else if (ext === '.swf') {
+    body = EMPTY_SWF;
+    contentType = 'application/x-shockwave-flash';
+  }
+  if (!body) return null;
+  return new Response(isHead ? null : body, {
+    status: 200,
+    headers: {
+      'Content-Type': contentType,
+      'Content-Length': String(body.byteLength),
+      'Cache-Control': 'public, max-age=60',
+      'X-Asset-Source': 'empty-fallback',
+    },
+  });
+}
 
 const CONTENT_TYPES = {
   '.png': 'image/png',
@@ -220,6 +259,8 @@ export async function handleRequest(request, env, ctx, deps = {}) {
       },
     });
   }
+  const battleFallback = emptyBattleFallback(decodedPath, isHead);
+  if (battleFallback) return battleFallback;
   return notFound();
 }
 

@@ -5,16 +5,20 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/app/auth"
+	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/app/lobby"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/gamedata"
+	"github.com/bangbang/server-go/internal/netutil"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 	"github.com/bangbang/server-go/internal/transport/wsbridge"
 )
@@ -30,6 +34,7 @@ type Options struct {
 	WWWDir             string
 	AssetR2URL         string
 	AssetPreferR2      bool
+	AssetR2Redirect    bool
 	AssetFallbackURL   string
 	AssetCacheFallback bool
 	AssetHTTPClient    *http.Client
@@ -37,9 +42,12 @@ type Options struct {
 	AdvertiseHost      string
 	TCPPort            uint16
 	SecureCookies      bool
-	EnableAdminBuff    bool
-	AdminKey           string
-	StartedAt          func() int64
+	EnableAdminBuff         bool
+	AdminKey                string
+	TrustedProxies          []netip.Prefix
+	LeaderboardCacheTTL     time.Duration
+	DisableLeaderboardCache bool
+	StartedAt               func() int64
 }
 
 // NewMux constructs the complete HTTP/WS router preserving health, auth, WS, /capi*,
@@ -54,10 +62,12 @@ func NewMux(opts Options) http.Handler {
 		logger = slog.Default()
 	}
 	startedAt := clk.Now()
+	capi := newCAPIHandler(opts.Pool, opts.Catalog, clk, opts.LeaderboardCacheTTL, opts.DisableLeaderboardCache)
 	assets := newAssetServer(assetConfig{
 		WWWDir:        opts.WWWDir,
 		R2URL:         opts.AssetR2URL,
 		PreferR2:      opts.AssetPreferR2,
+		RedirectR2:    opts.AssetR2Redirect,
 		FallbackURL:   opts.AssetFallbackURL,
 		CacheFallback: opts.AssetCacheFallback,
 		HTTPClient:    opts.AssetHTTPClient,
@@ -98,8 +108,19 @@ func NewMux(opts Options) http.Handler {
 		})
 	})
 
+	r2Base := strings.TrimRight(opts.AssetR2URL, "/")
+	mux.HandleFunc("GET /api/client-config", func(w http.ResponseWriter, r *http.Request) {
+		assetBaseURL := ""
+		if r2Base != "" && opts.AssetR2Redirect && !isLoopbackHostHeader(r.Host) {
+			assetBaseURL = r2Base + "/"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"assetBaseUrl": assetBaseURL,
+		})
+	})
+
 	if opts.AuthSvc != nil {
-		RegisterAuthRoutes(mux, opts.AuthSvc, opts.SecureCookies, logger)
+		RegisterAuthRoutesWithProxies(mux, opts.AuthSvc, opts.SecureCookies, opts.TrustedProxies, logger)
 		if opts.Pool != nil {
 			RegisterBotSetupRoutes(mux, opts.AuthSvc, opts.Pool, logger)
 		}
@@ -138,8 +159,12 @@ func NewMux(opts Options) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if !isLoopbackRequest(r) {
+		if !isDirectLoopbackAdminRequest(r) {
 			http.Error(w, "Admin endpoint is loopback-only", http.StatusForbidden)
+			return
+		}
+		if opts.AdminKey == "" || !economy.VerifyAdminKey(opts.AdminKey, extractAdminKeyHeader(r)) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 		if opts.Pool == nil || opts.Catalog == nil {
@@ -178,12 +203,12 @@ func NewMux(opts Options) http.Handler {
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if isAdminPath(r.URL.Path) {
-			if !isLoopbackRequest(r) || !opts.EnableAdminBuff {
-				status := http.StatusForbidden
-				if !opts.EnableAdminBuff && isLoopbackRequest(r) {
-					status = http.StatusNotFound
-				}
-				http.Error(w, "Forbidden", status)
+			if !isDirectLoopbackAdminRequest(r) {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			if !opts.EnableAdminBuff {
+				http.Error(w, "Not Found", http.StatusNotFound)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
@@ -194,7 +219,7 @@ func NewMux(opts Options) http.Handler {
 		}
 
 		if r.Method == http.MethodGet || r.Method == http.MethodPost {
-			if handleCAPI(w, r, opts.Pool, opts.Catalog, clk) {
+			if capi.handle(w, r) {
 				return
 			}
 		}
@@ -215,13 +240,27 @@ func isAdminPath(raw string) bool {
 		decoded = raw
 	}
 	norm := path.Clean("/" + decoded)
-	return norm == "/admin/buff" || strings.HasPrefix(norm, "/admin/buff/") || strings.HasPrefix(norm, "/api/admin/")
+	return norm == "/admin" || strings.HasPrefix(norm, "/admin/") ||
+		norm == "/api/admin" || strings.HasPrefix(norm, "/api/admin/")
 }
 
-func isLoopbackRequest(r *http.Request) bool {
+func isDirectLoopbackAdminRequest(r *http.Request) bool {
+	if netutil.HasProxyHeaders(r.Header) {
+		return false
+	}
 	ipStr := ClientIP(r)
 	ip := net.ParseIP(ipStr)
 	return ip != nil && ip.IsLoopback()
+}
+
+func extractAdminKeyHeader(r *http.Request) string {
+	if provided := r.Header.Get("X-Admin-Key"); provided != "" {
+		return provided
+	}
+	if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
+		return strings.TrimPrefix(authHdr, "Bearer ")
+	}
+	return ""
 }
 
 func unmarshalRaw(raw json.RawMessage, dst any) error {

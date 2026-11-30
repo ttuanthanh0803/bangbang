@@ -480,6 +480,13 @@ func applyBoxOpen(
 					}
 					res = cardRes
 					return nil
+				case "42":
+					cardRes, cErr := useCashbackCard(ctx, q, cat, clock.NewReal(), profileID, profile, target, itemRow)
+					if cErr != nil {
+						return cErr
+					}
+					res = cardRes
+					return nil
 				}
 			}
 		}
@@ -845,6 +852,9 @@ func tryNormalShopBuy(
 	}
 	if vipRes, vipHandled := buyOpenVIP(ctx, pool, cat, clk, profileID, pkt); vipHandled {
 		return vipRes, true
+	}
+	if cbRes, cbHandled := buyCashbackCard(ctx, pool, cat, clk, profileID, pkt); cbHandled {
+		return cbRes, true
 	}
 	shopCat, err := LoadNormalShopCatalog(cat)
 	if err != nil {

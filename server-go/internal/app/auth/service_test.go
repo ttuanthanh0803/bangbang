@@ -2,8 +2,11 @@ package auth_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -165,5 +168,138 @@ func TestRegisterLoginRefreshLogoutAndReset(t *testing.T) {
 	login3, err := coldSvc.Login(ctx, "127.0.0.4", "tanker_alpha", "newsecret456")
 	if err != nil || !login3.Body.Success {
 		t.Fatalf("login with new password failed: %+v (%v)", login3, err)
+	}
+}
+
+func TestAuthHashSemaphoreBoundsConcurrencyAndReturns503OnTimeout(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+
+	burstCfg := auth.DefaultConfig()
+	burstCfg.RegisterIPLimit = 100
+	burstCfg.Hasher = auth.DefaultHasher() // 64 MiB Argon2id takes >50ms per hash
+	burstCfg.HashConcurrency = 2
+	burstCfg.HashWaitTimeout = 10 * time.Millisecond
+	burstSvc := auth.NewService(pool, cache, clk, burstCfg)
+
+	var wg sync.WaitGroup
+	var okCount, busyCount atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := burstSvc.Register(ctx, "10.0.0.1", "burst_u_"+string(rune('a'+idx)), "secret123")
+			if err != nil {
+				t.Errorf("Register(%d) unexpected error: %v", idx, err)
+				return
+			}
+			switch res.StatusCode {
+			case http.StatusOK:
+				if res.Body.Success {
+					okCount.Add(1)
+				}
+			case http.StatusServiceUnavailable:
+				if res.Body.Success {
+					t.Errorf("503 body should have Success=false")
+				}
+				busyCount.Add(1)
+			default:
+				t.Errorf("unexpected status %d", res.StatusCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if okCount.Load() < 2 || busyCount.Load() == 0 {
+		t.Fatalf("expected >=2 succeeded and >=1 503 busy under saturation, got ok=%d busy=%d", okCount.Load(), busyCount.Load())
+	}
+}
+
+func TestAuthLoginBurstMemoryBound(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 200-request Argon2id burst test in -short mode")
+	}
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+
+	cfg := auth.DefaultConfig()
+	cfg.Hasher = auth.DefaultHasher() // Real 64 MiB Argon2id parameters
+	cfg.HashConcurrency = 4
+	cfg.HashWaitTimeout = 40 * time.Millisecond
+	cfg.RegisterIPLimit = 1000
+	cfg.LoginIPLimit = 1000
+	svc := auth.NewService(pool, cache, clk, cfg)
+
+	// Seed 10 users with fast hash first so 200 concurrent Login requests verify against real 64MiB parameters
+	// or real Register hashes; use Register on 200 distinct accounts + Login on pre-seeded accounts.
+	seedUser := "burst_seed_0"
+	if res, err := svc.Register(ctx, "10.0.0.1", seedUser, "secret123"); err != nil || !res.Body.Success {
+		t.Fatalf("seed Register failed: %+v (%v)", res, err)
+	}
+
+	var beforeMem, afterMem runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&beforeMem)
+
+	const totalRequests = 200
+	var wg sync.WaitGroup
+	var okCount, busyCount, errCount atomic.Int32
+	wg.Add(totalRequests)
+	for i := 0; i < totalRequests; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			ip := fmt.Sprintf("10.1.%d.%d", idx/200, 1+(idx%200))
+			var res auth.Result
+			var err error
+			if idx%2 == 0 {
+				res, err = svc.Login(ctx, ip, seedUser, "secret123")
+			} else {
+				res, err = svc.Register(ctx, ip, fmt.Sprintf("burst200_u%03d", idx), "secret123")
+			}
+			if err != nil {
+				errCount.Add(1)
+				t.Errorf("request %d unexpected error: %v", idx, err)
+				return
+			}
+			switch res.StatusCode {
+			case http.StatusOK:
+				if res.Body.Success {
+					okCount.Add(1)
+				}
+			case http.StatusServiceUnavailable:
+				if res.Body.Success {
+					t.Errorf("503 response should have Success=false")
+				}
+				busyCount.Add(1)
+			default:
+				errCount.Add(1)
+				t.Errorf("request %d unexpected status %d", idx, res.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+
+	runtime.GC()
+	runtime.ReadMemStats(&afterMem)
+	peak := svc.PeakHashConcurrency()
+	t.Logf("Auth 200-request burst: ok=%d busy503=%d err=%d peakHash=%d heapInuseMB=%.1f->%.1f",
+		okCount.Load(), busyCount.Load(), errCount.Load(), peak,
+		float64(beforeMem.HeapInuse)/(1024*1024), float64(afterMem.HeapInuse)/(1024*1024))
+
+	if errCount.Load() != 0 {
+		t.Fatalf("expected 0 errors across 200 burst requests, got %d", errCount.Load())
+	}
+	if peak < 1 || peak > cfg.HashConcurrency {
+		t.Fatalf("expected PeakHashConcurrency in [1..%d], got %d", cfg.HashConcurrency, peak)
+	}
+	if okCount.Load() < int32(cfg.HashConcurrency) {
+		t.Fatalf("expected at least %d succeeded requests, got %d", cfg.HashConcurrency, okCount.Load())
+	}
+	if busyCount.Load() == 0 {
+		t.Fatalf("expected saturated 200-request burst (timeout=40ms) to shed excess load with 503")
 	}
 }

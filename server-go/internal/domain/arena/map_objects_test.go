@@ -113,7 +113,7 @@ func TestMapObjectsPickupsAndShield30101(t *testing.T) {
 	st.Drops.Set(7, arena.MapDropItem{ID: 7, Template: 30110, Pos: geometry.IntPoint{X: 444, Y: 612}})
 	arena.TickMapObjects(ar, st, nowMS+10)
 
-	if p1.MapAmmoTemplate != 105 || p1.MapAmmoRemaining != 15 || !p1.HasBuff(203, nowMS+10) {
+	if p1.MapAmmoTemplate != 105 || p1.MapAmmoRemaining != 15 || !p1.HasBuff(30103, nowMS+10) {
 		t.Fatalf("105 ammo pickup mismatch: tpl=%d rem=%d", p1.MapAmmoTemplate, p1.MapAmmoRemaining)
 	}
 	for _, buffID := range []int{30102, 30108, 30109, 30105, 30106} {
@@ -133,6 +133,13 @@ func TestMapObjectsPickupsAndShield30101(t *testing.T) {
 	}, nowMS+20)
 	if p1.MapAmmoRemaining != 14 {
 		t.Fatalf("expected MapAmmoRemaining=14 after triple-shot in non-PK arena, got %d", p1.MapAmmoRemaining)
+	}
+
+	// 106 burst-shot grants 30104 and replaces 30103
+	st.Drops.Set(8, arena.MapDropItem{ID: 8, Template: 106, Pos: geometry.IntPoint{X: 444, Y: 612}})
+	arena.TickMapObjects(ar, st, nowMS+30)
+	if p1.MapAmmoTemplate != 106 || p1.MapAmmoRemaining != 15 || !p1.HasBuff(30104, nowMS+30) || p1.HasBuff(30103, nowMS+30) {
+		t.Fatalf("106 ammo pickup mismatch: tpl=%d rem=%d has30104=%v has30103=%v", p1.MapAmmoTemplate, p1.MapAmmoRemaining, p1.HasBuff(30104, nowMS+30), p1.HasBuff(30103, nowMS+30))
 	}
 }
 

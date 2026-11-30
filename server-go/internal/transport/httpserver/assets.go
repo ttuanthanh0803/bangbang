@@ -5,7 +5,9 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,10 +23,35 @@ const (
 	maxNegativeEntries      = 4096
 )
 
+var (
+	// 1x1 transparent RGBA PNG used when missing battle sprite sheets would stall preload at 99%.
+	emptyBattlePNGBytes = []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
+		0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8,
+		0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+		0xae, 0x42, 0x60, 0x82,
+	}
+
+	// Minimal valid Flash 9 AS3 FileAttributes + ShowFrame + End uncompressed SWF (23 bytes).
+	emptyBattleSWFBytes = []byte{
+		0x46, 0x57, 0x53, 0x09, 0x17, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x18, 0x01, 0x00,
+		0x44, 0x11, 0x08, 0x00, 0x00, 0x00,
+		0x40, 0x00,
+		0x00, 0x00,
+	}
+)
+
 type assetConfig struct {
 	WWWDir           string
 	R2URL            string
 	PreferR2         bool
+	RedirectR2       bool
 	FallbackURL      string
 	CacheFallback    bool
 	HTTPClient       *http.Client
@@ -39,6 +66,7 @@ type assetServer struct {
 	wwwDir           string
 	r2URL            string
 	preferR2         bool
+	redirectR2       bool
 	fallbackURL      string
 	cacheFallback    bool
 	client           *http.Client
@@ -81,6 +109,7 @@ func newAssetServer(cfg assetConfig) *assetServer {
 		wwwDir:           cfg.WWWDir,
 		r2URL:            strings.TrimRight(cfg.R2URL, "/"),
 		preferR2:         cfg.PreferR2,
+		redirectR2:       cfg.RedirectR2,
 		fallbackURL:      strings.TrimRight(cfg.FallbackURL, "/"),
 		cacheFallback:    cfg.CacheFallback,
 		client:           client,
@@ -109,6 +138,10 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.preferR2 && s.r2URL != "" && isR2AssetPath(cleaned) {
+		if s.shouldRedirectR2(r) {
+			s.redirectToR2(w, r, cleaned)
+			return
+		}
 		if s.serveFromR2(w, r, cleaned) {
 			return
 		}
@@ -140,6 +173,9 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				target = index
 				info = indexInfo
 			}
+			if cleaned == "/index.html" {
+				w.Header().Set("Cache-Control", "no-store")
+			}
 			// Avoid Go's http.ServeFile 301 redirect when URL ends with /index.html;
 			// Python's SimpleHTTPRequestHandler serves /index.html directly with 200 OK.
 			if strings.HasSuffix(r.URL.Path, "/index.html") {
@@ -158,6 +194,10 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.preferR2 && s.r2URL != "" && isR2AssetPath(cleaned) {
+		if s.shouldRedirectR2(r) {
+			s.redirectToR2(w, r, cleaned)
+			return
+		}
 		if s.serveFromR2(w, r, cleaned) {
 			return
 		}
@@ -191,6 +231,10 @@ func (s *assetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if serveEmptyBattleFallback(w, r, cleaned) {
+		return
+	}
+
 	if s.wwwDir == "" && s.r2URL == "" && s.fallbackURL == "" {
 		http.NotFound(w, r)
 		return
@@ -216,6 +260,7 @@ func (s *assetServer) serveFromR2(w http.ResponseWriter, r *http.Request, cleane
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		s.logger.Debug("r2 asset non-200", slog.String("path", cleaned), slog.Int("status", resp.StatusCode))
 		return false
 	}
 
@@ -236,6 +281,73 @@ func (s *assetServer) serveFromR2(w http.ResponseWriter, r *http.Request, cleane
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, resp.Body)
+	}
+	return true
+}
+
+func (s *assetServer) shouldRedirectR2(r *http.Request) bool {
+	if !s.redirectR2 || s.r2URL == "" {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return !isLoopbackHostHeader(r.Host)
+}
+
+func (s *assetServer) redirectToR2(w http.ResponseWriter, r *http.Request, cleaned string) {
+	loc := s.r2URL + cleaned
+	if r.URL.RawQuery != "" {
+		loc += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-Asset-Source", "r2-redirect")
+	w.Header().Set("Location", loc)
+	w.WriteHeader(http.StatusFound)
+}
+
+func isLoopbackHostHeader(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return true
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.IsLoopback()
+	}
+	return false
+}
+
+func serveEmptyBattleFallback(w http.ResponseWriter, r *http.Request, cleaned string) bool {
+	if !strings.HasPrefix(cleaned, "/rez/zh_CN/tank/") && !strings.HasPrefix(cleaned, "/rez/zh_CN/swf/") {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(cleaned))
+	var data []byte
+	var ctype string
+	switch ext {
+	case ".png":
+		data = emptyBattlePNGBytes
+		ctype = "image/png"
+	case ".swf":
+		data = emptyBattleSWFBytes
+		ctype = "application/x-shockwave-flash"
+	default:
+		return false
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-Asset-Source", "empty-fallback")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
 	}
 	return true
 }

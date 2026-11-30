@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -191,7 +193,15 @@ func (s *ClientSession) popNext() ([]byte, bool) {
 }
 
 func (s *ClientSession) writeLoop() {
-	defer s.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("client session writeLoop panic recovered", slog.Any("err", rec), slog.String("stack", string(debug.Stack())))
+			s.Close(websocket.StatusInternalError, "internal error")
+			_ = s.conn.Close(websocket.StatusInternalError, "internal error")
+			s.cancel()
+		}
+		s.wg.Done()
+	}()
 	for {
 		for {
 			msg, ok := s.popNext()
@@ -224,7 +234,13 @@ func (s *ClientSession) writeLoop() {
 }
 
 func (s *ClientSession) readLoop(onBinary func(payload []byte) (websocket.StatusCode, string, error)) {
-	defer s.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("client session readLoop panic recovered", slog.Any("err", rec), slog.String("stack", string(debug.Stack())))
+			s.Close(websocket.StatusInternalError, "internal error")
+		}
+		s.wg.Done()
+	}()
 	for {
 		readCtx, cancel := context.WithTimeout(s.ctx, s.idleTimeout)
 		typ, payload, err := s.conn.Read(readCtx)

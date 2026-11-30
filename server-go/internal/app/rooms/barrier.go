@@ -177,6 +177,7 @@ func (h *Hub) EndBattle(roomID uint32) (*RoomView, error) {
 	h.restoreRoomAfterMatchLocked(room)
 	h.changedLocked(room, "battle_ended", 0, true)
 	h.broadcastRoomLocked(room, PeerEvent{Kind: "battle_ended", RoomID: roomID})
+	h.collectDisconnectedPeersLocked()
 	view := h.publicRoomLocked(room)
 	return &view, nil
 }

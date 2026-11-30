@@ -408,12 +408,15 @@ class BattleArena:
             for _, (x, y) in wall['blocks']
         )
 
-    def clip_motion(self, start, dest, now):
+    def clip_motion(self, start, dest, now, *, allow_pass_water=False):
         dest = self.geometry.clip_tank_motion(start, dest)
         water = self.water_rects(now)
-        hit = rect_contact(start, dest, water, 36 - 0.001)
+        hit = rect_contact(dest if allow_pass_water else start, dest, water, 36 - 0.001)
         if hit is not None:
-            dest = tuple(round(v) for v in point_at(start, dest, max(0, hit - 0.0001)))
+            if allow_pass_water:
+                hit = rect_contact(start, dest, water, 36 - 0.001)
+            if hit is not None:
+                dest = tuple(round(v) for v in point_at(start, dest, max(0, hit - 0.0001)))
         return self.geometry.clear_tank_landing(
             self.geometry.clamp_tank_position(start), dest, water
         )

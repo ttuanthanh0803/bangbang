@@ -114,3 +114,11 @@ func EncodeDrawGiftResult(giftType, res uint8, errMsg string) []byte {
 	w.WritePString(errMsg)
 	return EncodeFrame(MsgSDrawGiftResult, w.Bytes())
 }
+
+// EncodeNotifyCashbackInfo encodes MsgSNotifyCashbackInfo (81: <II, 8 bytes).
+func EncodeNotifyCashbackInfo(cashbackTimes, cashbackPicked uint32) []byte {
+	w := NewWriter(8)
+	w.WriteU32(cashbackTimes)
+	w.WriteU32(cashbackPicked)
+	return EncodeFrame(MsgSNotifyCashbackInfo, w.Bytes())
+}

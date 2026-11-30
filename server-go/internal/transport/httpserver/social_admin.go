@@ -241,7 +241,7 @@ func buildGuildListRow(ctx context.Context, q *sqlcdb.Queries, catalog *gamedata
 	members, _ := q.ListGuildMembersByGuild(ctx, g.ID)
 	teamCount := 1
 	if catalog != nil {
-		if row, err := catalog.TableRow("GuildTemplate_table.xml", map[string]string{
+		if row, err := catalog.TableRowRef("GuildTemplate_table.xml", map[string]string{
 			"nLevel": strconv.Itoa(int(g.Level)),
 		}); err == nil {
 			if n, err := strconv.Atoi(row["nTeamCount"]); err == nil && n > 0 {
@@ -353,16 +353,11 @@ func NewSocialAdminHandler(pool *pgxpool.Pool, catalog *gamedata.Catalog, clk cl
 	mux := http.NewServeMux()
 	guard := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if !enabled || !isLoopbackRequest(r) {
+			if !enabled || !isDirectLoopbackAdminRequest(r) {
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			provided := r.Header.Get("X-Admin-Key")
-			if provided == "" {
-				if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-					provided = strings.TrimPrefix(auth, "Bearer ")
-				}
-			}
+			provided := extractAdminKeyHeader(r)
 			if !economy.VerifyAdminKey(adminKey, provided) {
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
@@ -545,7 +540,7 @@ func isAllowedAdminHost(host string) bool {
 }
 
 func adminCookieGuard(r *http.Request, mutation bool) (int, string, string) {
-	if !isLoopbackRequest(r) {
+	if !isDirectLoopbackAdminRequest(r) {
 		return http.StatusForbidden, "local_only", "Web quản trị chỉ mở trên máy chạy server."
 	}
 	if !isAllowedAdminHost(r.Host) {

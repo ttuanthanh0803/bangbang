@@ -1,21 +1,22 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
@@ -24,6 +25,52 @@ import (
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
+
+const (
+	defaultLeaderboardCacheTTL = 20 * time.Second
+	maxLeaderboardCacheEntries = 256
+)
+
+type cachedLeaderboardEntry struct {
+	body      []byte
+	expiresAt time.Time
+}
+
+type capiHandler struct {
+	pool     *pgxpool.Pool
+	catalog  *gamedata.Catalog
+	clk      clock.Clock
+	cacheTTL time.Duration
+
+	seasonMu      sync.Mutex
+	seasonReady   bool
+	currentSeason int32
+	seasonStarts  int64
+	seasonEnds    int64
+
+	lbMu    sync.RWMutex
+	lbCache map[string]cachedLeaderboardEntry
+	sf      singleflight.Group
+}
+
+func newCAPIHandler(pool *pgxpool.Pool, catalog *gamedata.Catalog, clk clock.Clock, cacheTTL time.Duration, disableCache bool) *capiHandler {
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	ttl := cacheTTL
+	if disableCache {
+		ttl = 0
+	} else if ttl <= 0 {
+		ttl = defaultLeaderboardCacheTTL
+	}
+	return &capiHandler{
+		pool:     pool,
+		catalog:  catalog,
+		clk:      clk,
+		cacheTTL: ttl,
+		lbCache:  make(map[string]cachedLeaderboardEntry),
+	}
+}
 
 var characterHTTPRoutes = map[string]struct{}{
 	"observechar.php":         {},
@@ -34,7 +81,7 @@ var characterHTTPRoutes = map[string]struct{}{
 	"crankstatus.php":         {},
 }
 
-func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, catalog *gamedata.Catalog, clk clock.Clock) bool {
+func (h *capiHandler) handle(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
 	name := strings.ToLower(path[strings.LastIndex(path, "/")+1:])
 	qs := r.URL.Query()
@@ -48,12 +95,12 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 	}
 
 	if _, isCharRoute := characterHTTPRoutes[name]; isCharRoute {
-		writeCharacterInfoResponse(w, r.Context(), pool, catalog, clk, name, qs)
+		h.writeCharacterInfoResponse(w, r.Context(), name, qs)
 		return true
 	}
 
 	if isGuildHTTPRoute(name) {
-		handleGuildHTTP(w, r, pool, catalog, clk, name, qs)
+		handleGuildHTTP(w, r, h.pool, h.catalog, h.clk, name, qs)
 		return true
 	}
 
@@ -62,7 +109,7 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 	}
 
 	if name == "goodsshopquery.php" || (name == "cshopquery.php" && qs.Has("gt")) {
-		rawXML := economy.BuildCosmeticShopXML(catalog, qs, clk.Now().Unix())
+		rawXML := economy.BuildCosmeticShopXML(h.catalog, qs, h.clk.Now().Unix())
 		writeRaw(w, http.StatusOK, "application/xml; charset=utf-8", rawXML)
 		return true
 	}
@@ -71,7 +118,7 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 	case "ongamestart.php", "ongamestart":
 		writeJSON(w, http.StatusOK, map[string]any{
 			"state":      1,
-			"servertime": clk.Now().Unix(),
+			"servertime": h.clk.Now().Unix(),
 			"opentime":   0,
 		})
 		return true
@@ -91,14 +138,14 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 		})
 		return true
 	case "normalshopquery.php":
-		if shopCat, err := economy.LoadNormalShopCatalog(catalog); err == nil {
+		if shopCat, err := economy.LoadNormalShopCatalog(h.catalog); err == nil {
 			writeJSON(w, http.StatusOK, shopCat.PublicCatalogPayload())
 			return true
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"state": 1, "rows": []any{}})
 		return true
 	case "cshopquery.php":
-		if raw, ok := readHTTPBootstrap(catalog,
+		if raw, ok := readHTTPBootstrap(h.catalog,
 			"live_netzone.id.vn_capi_cShopQuery.php_",
 			"live_netzone.id.vn_8080_capi_cShopQuery.php_",
 		); ok {
@@ -106,7 +153,7 @@ func handleCAPI(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool, cata
 			return true
 		}
 	case "ctankrentlist.php":
-		if raw, ok := readHTTPBootstrap(catalog,
+		if raw, ok := readHTTPBootstrap(h.catalog,
 			"live_netzone.id.vn_capi_cTankRentList.php_noCache=1",
 			"live_netzone.id.vn_8080_capi_cTankRentList.php_noCache=1",
 		); ok {
@@ -171,9 +218,9 @@ func characterEmptyFallback(name string) any {
 	}
 }
 
-func writeCharacterInfoResponse(w http.ResponseWriter, ctx context.Context, pool *pgxpool.Pool, catalog *gamedata.Catalog, clk clock.Clock, name string, qs url.Values) {
+func (h *capiHandler) writeCharacterInfoResponse(w http.ResponseWriter, ctx context.Context, name string, qs url.Values) {
 	if name == "observechar.php" {
-		writeJSON(w, http.StatusOK, observeCharacter(ctx, pool, qs.Get("charoid")))
+		writeJSON(w, http.StatusOK, observeCharacter(ctx, h.pool, qs.Get("charoid")))
 		return
 	}
 	if name == "ctoppowertanklist.php" {
@@ -181,101 +228,144 @@ func writeCharacterInfoResponse(w http.ResponseWriter, ctx context.Context, pool
 		return
 	}
 	if name == "crankstatus.php" || name == "cchallengerankquery.php" || ((name == "crankquery.php" || name == "ccharrankquery.php") && qs.Get("rt") == "4") {
-		writeJSON(w, http.StatusOK, handleRankedHTTP(ctx, pool, clk, name, qs))
+		h.writeRankedHTTP(w, ctx, name, qs)
 		return
 	}
 	if name == "crankquery.php" || name == "ccharrankquery.php" {
-		writeJSON(w, http.StatusOK, handleMilitaryRankHTTP(ctx, pool, catalog, name, qs))
+		h.writeMilitaryRankHTTP(w, ctx, name, qs)
 		return
 	}
 	writeJSON(w, http.StatusOK, characterEmptyFallback(name))
 }
 
-func handleMilitaryRankHTTP(ctx context.Context, pool *pgxpool.Pool, catalog *gamedata.Catalog, name string, qs url.Values) any {
+func (h *capiHandler) writeCachedJSON(w http.ResponseWriter, key string, build func() (any, error)) {
+	if h.cacheTTL <= 0 || key == "" {
+		payload, err := build()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
+
+	now := h.clk.Now()
+	h.lbMu.RLock()
+	if ent, ok := h.lbCache[key]; ok && now.Before(ent.expiresAt) {
+		h.lbMu.RUnlock()
+		writeRawJSON(w, ent.body)
+		return
+	}
+	h.lbMu.RUnlock()
+
+	v, err, _ := h.sf.Do(key, func() (any, error) {
+		nowInner := h.clk.Now()
+		h.lbMu.RLock()
+		if ent, ok := h.lbCache[key]; ok && nowInner.Before(ent.expiresAt) {
+			h.lbMu.RUnlock()
+			return ent.body, nil
+		}
+		h.lbMu.RUnlock()
+
+		payload, bErr := build()
+		if bErr != nil {
+			return nil, bErr
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if eErr := enc.Encode(payload); eErr != nil {
+			return nil, eErr
+		}
+		raw := buf.Bytes()
+
+		h.lbMu.Lock()
+		if len(h.lbCache) >= maxLeaderboardCacheEntries {
+			for k, ent := range h.lbCache {
+				if !nowInner.Before(ent.expiresAt) {
+					delete(h.lbCache, k)
+				}
+			}
+			if len(h.lbCache) >= maxLeaderboardCacheEntries {
+				clear(h.lbCache)
+			}
+		}
+		h.lbCache[key] = cachedLeaderboardEntry{
+			body:      raw,
+			expiresAt: nowInner.Add(h.cacheTTL),
+		}
+		h.lbMu.Unlock()
+		return raw, nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+		return
+	}
+	writeRawJSON(w, v.([]byte))
+}
+
+func writeRawJSON(w http.ResponseWriter, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (h *capiHandler) writeMilitaryRankHTTP(w http.ResponseWriter, ctx context.Context, name string, qs url.Values) {
 	empty := characterEmptyFallback(name)
-	if pool == nil {
-		return empty
+	if h.pool == nil {
+		writeJSON(w, http.StatusOK, empty)
+		return
 	}
 	rt, err := parseQueryIntStrict(qs, "rt", 0)
 	if err != nil || rt != 11 {
-		return empty
+		writeJSON(w, http.StatusOK, empty)
+		return
 	}
 	if name == "crankquery.php" {
 		rd := qs.Get("rd")
 		if rd != "" && rd != "0" {
-			return empty
+			writeJSON(w, http.StatusOK, empty)
+			return
 		}
 	}
 
-	profiles, err := loadAllProfiles(ctx, pool)
-	if err != nil {
-		return empty
-	}
-	q := sqlcdb.New(pool)
-
-	type militaryRankedRow struct {
-		stars    int
-		when     int64
-		profile  sqlcdb.Profile
-		mainTank sqlcdb.GarageTank
-	}
-	rankedRows := make([]militaryRankedRow, 0, len(profiles))
-	for _, p := range profiles {
-		tanks, tErr := q.ListGarageTanksByProfile(ctx, p.ProfileID)
-		if tErr != nil || len(tanks) == 0 {
-			continue
-		}
-		sortGarageTanksSelectedFirst(tanks, p)
-		stars := economy.CountMilitaryStars(tanks)
-		when := int64(math.MaxInt64)
-		if stamp, sErr := q.GetMilitaryRankStamp(ctx, p.ProfileID); sErr == nil && int(stamp.Stars) == stars {
-			when = stamp.AchievedAtNs
-		}
-		rankedRows = append(rankedRows, militaryRankedRow{
-			stars:    stars,
-			when:     when,
-			profile:  p,
-			mainTank: tanks[0],
-		})
-	}
-	sort.SliceStable(rankedRows, func(i, j int) bool {
-		if rankedRows[i].stars != rankedRows[j].stars {
-			return rankedRows[i].stars > rankedRows[j].stars
-		}
-		if rankedRows[i].when != rankedRows[j].when {
-			return rankedRows[i].when < rankedRows[j].when
-		}
-		return rankedRows[i].profile.ProfileID < rankedRows[j].profile.ProfileID
-	})
-
+	q := sqlcdb.New(h.pool)
 	if name == "ccharrankquery.php" {
-		found, ok := findProfileByIdentity(profiles, qs.Get("char"))
+		ident := qs.Get("char")
 		rank := 0
-		if ok {
-			for i, row := range rankedRows {
-				if row.profile.ProfileID == found.ProfileID {
-					rank = i + 1
-					break
-				}
+		if ident != "" && len(ident) <= 200 {
+			var parsedID int64
+			if id, pErr := strconv.ParseInt(ident, 10, 64); pErr == nil && id > 0 {
+				parsedID = id
+			}
+			if pos, qErr := q.GetMilitaryRankPositionByIdentity(ctx, sqlcdb.GetMilitaryRankPositionByIdentityParams{
+				ProfileID: parsedID,
+				CharUuid:  ident,
+			}); qErr == nil && pos > 0 {
+				rank = int(pos)
 			}
 		}
-		return map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"today_rank":    rank,
 			"yestoday_rank": 0,
 			"total_rank":    rank,
-		}
+		})
+		return
 	}
 
 	page, err := parseQueryIntStrict(qs, "p", 0)
 	if err != nil {
-		return empty
+		writeJSON(w, http.StatusOK, empty)
+		return
 	}
 	if page < 0 {
 		page = 0
 	}
 	size, err := parseQueryIntStrict(qs, "limit", 10)
 	if err != nil {
-		return empty
+		writeJSON(w, http.StatusOK, empty)
+		return
 	}
 	if size < 1 {
 		size = 1
@@ -283,154 +373,222 @@ func handleMilitaryRankHTTP(ctx context.Context, pool *pgxpool.Pool, catalog *ga
 		size = 100
 	}
 
-	start := page * size
-	end := start + size
-	rows := make([]map[string]any, 0)
-	if start < len(rankedRows) {
-		if end > len(rankedRows) {
-			end = len(rankedRows)
+	cacheKey := fmt.Sprintf("mil:%d:%d", page, size)
+	h.writeCachedJSON(w, cacheKey, func() (any, error) {
+		start := page * size
+		dbRows, qErr := q.ListMilitaryRankPage(ctx, sqlcdb.ListMilitaryRankPageParams{
+			Limit:  int32(size),
+			Offset: int32(start),
+		})
+		if qErr != nil {
+			return nil, qErr
 		}
-		for i := start; i < end; i++ {
-			item := rankedRows[i]
-			row := buildPublicProfileMap(ctx, q, item.profile)
+		var total int64
+		if len(dbRows) > 0 {
+			total = dbRows[0].TotalCount
+		} else if start > 0 {
+			total, qErr = q.CountMilitaryRankEntries(ctx)
+			if qErr != nil {
+				return nil, qErr
+			}
+		}
+
+		rows := make([]map[string]any, 0, len(dbRows))
+		for i, item := range dbRows {
+			row := buildPublicProfileFields(
+				item.ProfileID,
+				item.CharUuid,
+				item.CharName,
+				item.CharLevel,
+				item.CharAvatar,
+				item.CharDecorate,
+				item.GuildID,
+				item.GuildLevel,
+				item.GuildName,
+				item.TeamID,
+				item.TeamLevel,
+				item.TeamName,
+			)
 			milName := ""
-			if catalog != nil {
-				if b, bErr := economy.BuildMilitaryRank(catalog, item.stars); bErr == nil {
+			if h.catalog != nil {
+				if b, bErr := economy.BuildMilitaryRank(h.catalog, int(item.Stars)); bErr == nil {
 					milName = b.Name
 				}
 			}
-			teamName, _ := row["team_name"].(string)
-			row["char_rank"] = i + 1
-			row["char_point"] = item.stars
-			row["all_point"] = item.stars
+			row["char_rank"] = start + i + 1
+			row["char_point"] = item.Stars
+			row["all_point"] = item.Stars
 			row["military_name"] = milName
-			row["char_teamname"] = teamName
-			row["char_maintank"] = item.mainTank.TankID
-			row["char_maintank_l"] = item.mainTank.Level
-			row["char_maintank_e"] = item.mainTank.ExternalID
-			row["halo_id"] = item.mainTank.HaloID
+			row["char_teamname"] = item.TeamName
+			row["char_maintank"] = item.MainTankID
+			row["char_maintank_l"] = item.MainTankLevel
+			row["char_maintank_e"] = item.MainTankExt
+			row["halo_id"] = item.MainTankHaloID
 			rows = append(rows, row)
 		}
-	}
-	return map[string]any{
-		"amount": len(rankedRows),
-		"rank":   rows,
-	}
+		return map[string]any{
+			"amount": total,
+			"rank":   rows,
+		}, nil
+	})
 }
 
-func handleRankedHTTP(ctx context.Context, pool *pgxpool.Pool, clk clock.Clock, name string, qs url.Values) any {
-	if pool == nil {
-		return characterEmptyFallback(name)
+func (h *capiHandler) ensureCurrentSeason(ctx context.Context, nowUnix int64) (int32, int64, int64, error) {
+	h.seasonMu.Lock()
+	if h.seasonReady && nowUnix >= h.seasonStarts && nowUnix < h.seasonEnds {
+		cur, sAt, eAt := h.currentSeason, h.seasonStarts, h.seasonEnds
+		h.seasonMu.Unlock()
+		return cur, sAt, eAt, nil
 	}
-	nowUnix := time.Now().Unix()
-	if clk != nil {
-		nowUnix = clk.Now().Unix()
+	h.seasonMu.Unlock()
+
+	var current int32
+	var startsAt, endsAt int64
+	if err := pgstore.WithTx(ctx, h.pool, func(ctx context.Context, q *sqlcdb.Queries) error {
+		var err error
+		current, startsAt, endsAt, err = maintainRankSeasonsTx(ctx, q, nowUnix)
+		return err
+	}); err != nil {
+		return 0, 0, 0, err
 	}
 
-	var result any = map[string]any{"amount": 0, "rank": []any{}}
-	err := pgstore.WithTx(ctx, pool, func(ctx context.Context, q *sqlcdb.Queries) error {
-		current, _, _, err := maintainRankSeasonsTx(ctx, q, nowUnix)
+	h.seasonMu.Lock()
+	h.seasonReady = true
+	h.currentSeason = current
+	h.seasonStarts = startsAt
+	h.seasonEnds = endsAt
+	h.seasonMu.Unlock()
+	return current, startsAt, endsAt, nil
+}
+
+func (h *capiHandler) writeRankedHTTP(w http.ResponseWriter, ctx context.Context, name string, qs url.Values) {
+	if h.pool == nil {
+		writeJSON(w, http.StatusOK, characterEmptyFallback(name))
+		return
+	}
+	nowUnix := h.clk.Now().Unix()
+
+	current, _, _, err := h.ensureCurrentSeason(ctx, nowUnix)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+		return
+	}
+
+	q := sqlcdb.New(h.pool)
+	var ownerID int64
+	if ident := qs.Get("char"); ident != "" && len(ident) <= 200 {
+		if p, pErr := lookupProfileByIdentity(ctx, q, ident); pErr == nil {
+			ownerID = p.ProfileID
+		}
+	}
+
+	if name == "crankstatus.php" {
+		if ownerID <= 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"error": "Không tìm thấy nhân vật."})
+			return
+		}
+		rows, err := buildRankedRows(ctx, q, current, ownerID)
 		if err != nil {
-			return err
+			writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+			return
 		}
-		var ownerID int64
-		if ident := qs.Get("char"); ident != "" && len(ident) <= 200 {
-			if p, pErr := lookupProfileByIdentity(ctx, q, ident); pErr == nil {
-				ownerID = p.ProfileID
-			}
-		}
+		writeJSON(w, http.StatusOK, buildRankStatus(ctx, q, current, ownerID, nowUnix, rows))
+		return
+	}
 
-		if name == "crankstatus.php" {
-			if ownerID <= 0 {
-				result = map[string]any{"error": "Không tìm thấy nhân vật."}
-				return nil
-			}
-			rows, err := buildRankedRows(ctx, q, current, ownerID)
-			if err != nil {
-				return err
-			}
-			result = buildRankStatus(ctx, q, current, ownerID, nowUnix, rows)
-			return nil
-		}
+	requested := qs.Get("season")
+	season := current
+	if requested == "previous" {
+		season = current - 1
+	}
 
-		requested := qs.Get("season")
-		season := current
-		if requested == "previous" {
-			season = current - 1
-		}
+	if name == "ccharrankquery.php" {
 		rows, err := buildRankedRows(ctx, q, season, ownerID)
 		if err != nil {
-			return err
+			writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+			return
 		}
-
-		switch name {
-		case "ccharrankquery.php":
-			totalRank := 0
-			if ownerID > 0 {
-				for _, r := range rows {
-					if isBot, _ := r["is_bot"].(bool); !isBot {
-						if oid, _ := r["char_oid"].(int64); oid == ownerID {
-							totalRank, _ = r["char_rank"].(int)
-							break
-						}
+		totalRank := 0
+		if ownerID > 0 {
+			for _, r := range rows {
+				if isBot, _ := r["is_bot"].(bool); !isBot {
+					if oid, _ := r["char_oid"].(int64); oid == ownerID {
+						totalRank, _ = r["char_rank"].(int)
+						break
 					}
 				}
 			}
-			result = map[string]any{
-				"total_rank":    totalRank,
-				"today_rank":    0,
-				"yestoday_rank": 0,
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"total_rank":    totalRank,
+			"today_rank":    0,
+			"yestoday_rank": 0,
+		})
+		return
+	}
+
+	if name == "cchallengerankquery.php" {
+		cacheKey := fmt.Sprintf("chal:%d:%d", season, ownerID)
+		h.writeCachedJSON(w, cacheKey, func() (any, error) {
+			rows, rErr := buildRankedRows(ctx, q, season, ownerID)
+			if rErr != nil {
+				return nil, rErr
 			}
-		case "cchallengerankquery.php":
 			winners := make([]map[string]any, 0)
 			for _, r := range rows {
 				if isCh, _ := r["challenger"].(bool); isCh {
 					winners = append(winners, r)
 				}
 			}
-			result = map[string]any{
+			return map[string]any{
 				"amount": len(winners),
 				"datas":  winners,
-			}
-		default:
-			page, err := parseQueryIntStrict(qs, "p", 0)
-			if err != nil {
-				return err
-			}
-			if page < 0 {
-				page = 0
-			}
-			size, err := parseQueryIntStrict(qs, "limit", 10)
-			if err != nil {
-				return err
-			}
-			if size < 1 {
-				size = 1
-			} else if size > 100 {
-				size = 100
-			}
-			start := page * size
-			end := start + size
-			sliced := make([]map[string]any, 0)
-			if start < len(rows) {
-				if end > len(rows) {
-					end = len(rows)
-				}
-				sliced = rows[start:end]
-			}
-			result = map[string]any{
-				"amount":         len(rows),
-				"rank":           sliced,
-				"season_id":      season,
-				"current_season": current,
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return map[string]any{"amount": 0, "rank": []any{}}
+			}, nil
+		})
+		return
 	}
-	return result
+
+	page, err := parseQueryIntStrict(qs, "p", 0)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+		return
+	}
+	if page < 0 {
+		page = 0
+	}
+	size, err := parseQueryIntStrict(qs, "limit", 10)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"amount": 0, "rank": []any{}})
+		return
+	}
+	if size < 1 {
+		size = 1
+	} else if size > 100 {
+		size = 100
+	}
+
+	cacheKey := fmt.Sprintf("elo:%d:%d:%d:%d:%d", season, current, ownerID, page, size)
+	h.writeCachedJSON(w, cacheKey, func() (any, error) {
+		rows, rErr := buildRankedRows(ctx, q, season, ownerID)
+		if rErr != nil {
+			return nil, rErr
+		}
+		start := page * size
+		end := start + size
+		sliced := make([]map[string]any, 0)
+		if start < len(rows) {
+			if end > len(rows) {
+				end = len(rows)
+			}
+			sliced = rows[start:end]
+		}
+		return map[string]any{
+			"amount":         len(rows),
+			"rank":           sliced,
+			"season_id":      season,
+			"current_season": current,
+		}, nil
+	})
 }
 
 func buildRankedRows(ctx context.Context, q *sqlcdb.Queries, season int32, ownerID int64) ([]map[string]any, error) {
@@ -438,7 +596,7 @@ func buildRankedRows(ctx context.Context, q *sqlcdb.Queries, season int32, owner
 	if ownerFilter <= 0 {
 		ownerFilter = -1
 	}
-	entries, err := q.ListRankEntriesForOwner(ctx, sqlcdb.ListRankEntriesForOwnerParams{
+	entries, err := q.ListRankedEntriesWithProfile(ctx, sqlcdb.ListRankedEntriesWithProfileParams{
 		SeasonID: season,
 		OwnerID:  ownerFilter,
 	})
@@ -460,17 +618,17 @@ func buildRankedRows(ctx context.Context, q *sqlcdb.Queries, season int32, owner
 			_ = json.Unmarshal(r.Data, &data)
 		}
 		if !r.IsBot {
-			if p, pErr := q.GetProfileByID(ctx, r.ProfileID); pErr == nil {
-				data["char_oid"] = p.ProfileID
-				data["char_uuid"] = p.CharUuid
-				data["char_name"] = p.Name
-				data["char_level"] = p.Level
-				data["char_avatar"] = p.Avatar
-				data["char_decorate"] = p.DecorateID
-				data["char_maintank"] = p.TankID
-				data["char_maintank_l"] = p.TankLevel
-				data["char_maintank_e"] = p.TankExt
-				data["halo_id"] = p.HaloID
+			if r.ProfID > 0 {
+				data["char_oid"] = r.ProfID
+				data["char_uuid"] = r.ProfCharUuid
+				data["char_name"] = r.ProfName
+				data["char_level"] = r.ProfLevel
+				data["char_avatar"] = r.ProfAvatar
+				data["char_decorate"] = r.ProfDecorateID
+				data["char_maintank"] = r.ProfTankID
+				data["char_maintank_l"] = r.ProfTankLevel
+				data["char_maintank_e"] = r.ProfTankExt
+				data["halo_id"] = r.ProfHaloID
 			}
 		} else {
 			if av, ok := data["char_avatar"]; !ok || av == nil {
@@ -589,48 +747,6 @@ func buildRankStatus(ctx context.Context, q *sqlcdb.Queries, current int32, owne
 	}
 }
 
-func loadAllProfiles(ctx context.Context, pool *pgxpool.Pool) ([]sqlcdb.Profile, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id,
-		       inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext,
-		       halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point,
-		       created_at, updated_at
-		FROM profiles
-		ORDER BY profile_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]sqlcdb.Profile, 0)
-	for rows.Next() {
-		var p sqlcdb.Profile
-		if err := rows.Scan(
-			&p.ProfileID, &p.Username, &p.CharUuid, &p.Name, &p.Level, &p.Sex, &p.VipLevel,
-			&p.Avatar, &p.DecorateID, &p.InventorySlots, &p.SelectedTankUuid, &p.TankID,
-			&p.TankLevel, &p.TankStrength, &p.TankExt, &p.HaloID, &p.SkinFrameType,
-			&p.Gold, &p.Silver, &p.Voucher, &p.Honor, &p.Crystal, &p.PresentPoint,
-			&p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
-func findProfileByIdentity(profiles []sqlcdb.Profile, identity string) (sqlcdb.Profile, bool) {
-	if identity == "" || len(identity) > 200 {
-		return sqlcdb.Profile{}, false
-	}
-	for _, p := range profiles {
-		if identity == strconv.FormatInt(p.ProfileID, 10) || identity == p.CharUuid {
-			return p, true
-		}
-	}
-	return sqlcdb.Profile{}, false
-}
-
 func lookupProfileByIdentity(ctx context.Context, q *sqlcdb.Queries, identity string) (sqlcdb.Profile, error) {
 	if identity == "" || len(identity) > 200 {
 		return sqlcdb.Profile{}, pgx.ErrNoRows
@@ -694,14 +810,44 @@ func buildPublicProfileMap(ctx context.Context, q *sqlcdb.Queries, profile sqlcd
 			}
 		}
 	}
+	return buildPublicProfileFields(
+		profile.ProfileID,
+		profile.CharUuid,
+		profile.Name,
+		profile.Level,
+		profile.Avatar,
+		profile.DecorateID,
+		guildID,
+		guildLevel,
+		guildName,
+		teamID,
+		teamLevel,
+		teamName,
+	)
+}
+
+func buildPublicProfileFields(
+	profileID int64,
+	charUUID string,
+	name string,
+	level int16,
+	avatar int32,
+	decorateID int32,
+	guildID int64,
+	guildLevel int32,
+	guildName string,
+	teamID int64,
+	teamLevel int32,
+	teamName string,
+) map[string]any {
 	return map[string]any{
-		"char_oid":            profile.ProfileID,
-		"account_oid":         profile.ProfileID,
-		"char_uuid":           profile.CharUuid,
-		"char_name":           profile.Name,
-		"char_level":          profile.Level,
-		"char_avatar":         profile.Avatar,
-		"char_decorate":       profile.DecorateID,
+		"char_oid":            profileID,
+		"account_oid":         profileID,
+		"char_uuid":           charUUID,
+		"char_name":           name,
+		"char_level":          level,
+		"char_avatar":         avatar,
+		"char_decorate":       decorateID,
 		"char_vip_time":       0,
 		"char_vippoint":       0,
 		"char_super_vip_time": 0,

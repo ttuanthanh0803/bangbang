@@ -28,6 +28,7 @@ import (
 	"github.com/bangbang/server-go/internal/app/rooms"
 	"github.com/bangbang/server-go/internal/clock"
 	"github.com/bangbang/server-go/internal/domain/modes"
+	"github.com/bangbang/server-go/internal/domain/ranked"
 	"github.com/bangbang/server-go/internal/domain/tanks"
 	"github.com/bangbang/server-go/internal/domain/vip"
 	"github.com/bangbang/server-go/internal/gamedata"
@@ -50,6 +51,7 @@ type Service struct {
 	logger            *slog.Logger
 	advertiseHost     string
 	advertisePort     uint16
+	queryURL          string
 	cleanupReg        func(cs *session.ClientSession, fn func())
 	roomHub           *rooms.Hub
 	battleMgr         *battle.Manager
@@ -58,7 +60,9 @@ type Service struct {
 	connMu            sync.Mutex
 	connTokens        map[*session.ClientSession]uint32
 	finalSyncs        map[*session.ClientSession]bool
+	loginSnaps        map[*session.ClientSession]loginSnapEntry
 	shopSessions      map[*session.ClientSession]*economy.ShopSession
+	roomsV1Subs       map[*session.ClientSession]bool
 	peerSessions      map[int64]*session.ClientSession
 	peerGens          map[int64]string
 	hallWatchers      map[int64]bool
@@ -66,6 +70,14 @@ type Service struct {
 	friendSvc         *economy.FriendService
 	soloPvERooms      map[int64]int
 	postBattleRooms   map[int64]postBattleInfo
+}
+
+const loginSnapTTL = 15 * time.Second
+
+type loginSnapEntry struct {
+	profileID int64
+	snap      LobbySnapshot
+	expiresAt time.Time
 }
 
 type postBattleInfo struct {
@@ -114,7 +126,9 @@ func NewService(
 		supportedTanks: supported,
 		connTokens:     make(map[*session.ClientSession]uint32),
 		finalSyncs:     make(map[*session.ClientSession]bool),
+		loginSnaps:     make(map[*session.ClientSession]loginSnapEntry),
 		shopSessions:   make(map[*session.ClientSession]*economy.ShopSession),
+		roomsV1Subs:    make(map[*session.ClientSession]bool),
 		peerSessions:     make(map[int64]*session.ClientSession),
 		peerGens:         make(map[int64]string),
 		postBattleRooms:  make(map[int64]postBattleInfo),
@@ -159,6 +173,11 @@ func NewService(
 	svc.friendSvc = economy.NewFriendService(pool, clk, svc.friendPresence)
 	svc.chatSvc.SetBlocks(svc.friendSvc)
 	return svc
+}
+
+// SetQueryURL sets the HTTP base URL advertised in S1016 (NotifyCharData.m_queryUrl) for Flash .php queries.
+func (s *Service) SetQueryURL(u string) {
+	s.queryURL = strings.TrimRight(strings.TrimSpace(u), "/")
 }
 
 // ChatService returns the service's chat coordinator.
@@ -278,6 +297,16 @@ func (s *Service) handleGATE(
 	f protocol.Frame,
 ) error {
 	switch f.MsgID {
+	case protocol.MsgCVersionCheck,
+		protocol.MsgCPing,
+		protocol.MsgCBind,
+		protocol.MsgCEnterWorld,
+		protocol.MsgCClientReady,
+		protocol.MsgCFinalSync:
+	default:
+		s.clearLoginSnapshot(cs)
+	}
+	switch f.MsgID {
 	case protocol.MsgCVersionCheck:
 		return cs.Send(protocol.EncodeVersionOK())
 	case protocol.MsgCPing:
@@ -344,6 +373,7 @@ func (s *Service) handleGATE(
 		if err := validateEnterWorld(f.Payload, snap.Profile); err != nil {
 			return &wsbridge.GuardError{Code: websocket.StatusPolicyViolation, Message: err.Error()}
 		}
+		s.putLoginSnapshot(cs, boundProfile, snap)
 		batch, err := BuildC56Batch(s.catalog, snap)
 		if err != nil {
 			return err
@@ -355,13 +385,23 @@ func (s *Service) handleGATE(
 		if !bound {
 			return errors.New("missing bound profile")
 		}
-		if s.pool != nil {
-			_, _ = economy.CleanupExpiredSkins(ctx, s.pool, s.catalog, boundProfile, s.clk.Now().Unix())
+		snap, ok := s.getLoginSnapshot(cs, boundProfile)
+		if !ok {
+			var err error
+			snap, err = s.loadSnapshot(ctx, boundProfile)
+			if err != nil {
+				return err
+			}
 		}
-		snap, err := s.loadSnapshot(ctx, boundProfile)
-		if err != nil {
-			return err
+		if s.pool != nil && needsLoginSkinCleanup(snap, s.clk.Now().Unix()) {
+			if _, err := economy.CleanupExpiredSkins(ctx, s.pool, s.catalog, boundProfile, s.clk.Now().Unix()); err == nil {
+				if reloaded, rErr := s.loadSnapshot(ctx, boundProfile); rErr == nil {
+					snap = reloaded
+				}
+			}
 		}
+		s.putLoginSnapshot(cs, boundProfile, snap)
+		snap.C72ExtraFrames = nil
 		if s.pool != nil {
 			q := sqlcdb.New(s.pool)
 			if cf, cErr := economy.CrystalLoginFrames(ctx, q, boundProfile); cErr == nil {
@@ -373,6 +413,7 @@ func (s *Service) handleGATE(
 			if sf, sErr := economy.BuildSkinChipLoginFrame(ctx, q, boundProfile); sErr == nil && len(sf) > 0 {
 				snap.C72ExtraFrames = append(snap.C72ExtraFrames, sf)
 			}
+			snap.C72ExtraFrames = append(snap.C72ExtraFrames, economy.BuildCashbackLoginFrame(snap.Profile))
 		}
 		batch, err := BuildC72Batch(s.catalog, snap)
 		if err != nil {
@@ -396,9 +437,13 @@ func (s *Service) handleGATE(
 		if !bound {
 			return errors.New("missing bound profile")
 		}
-		snap, err := s.loadSnapshot(ctx, boundProfile)
-		if err != nil {
-			return err
+		snap, ok := s.takeLoginSnapshot(cs, boundProfile)
+		if !ok {
+			var err error
+			snap, err = s.loadSnapshot(ctx, boundProfile)
+			if err != nil {
+				return err
+			}
 		}
 		batch, err := BuildC165Batch(s.catalog, snap)
 		if err != nil {
@@ -825,9 +870,7 @@ func (s *Service) handleGATE(
 				break
 			}
 		}
-		if tankExt == 0 {
-			tankExt = s.lookupTankExternal(tankID, int(tankLvl))
-		}
+		tankExt = s.effectiveTankExternal(tankID, int(tankLvl), tankExt)
 		peer := s.buildPeerProfile(ctx, boundProfile, snap)
 		peer.TankID = tankID
 		peer.TankLevel = int(tankLvl)
@@ -854,6 +897,7 @@ func (s *Service) handleGATE(
 		if err != nil {
 			return cs.Send(protocol.EncodeTip(350, "Boss đang nghỉ. Đợt tiếp theo mở sau tối đa 60 giây."))
 		}
+		s.setHallWatcher(boundProfile, false)
 		pb, ob := serializeMemberBriefs(rooms.MemberData{ProfileID: boundProfile, Profile: peer})
 		cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, peer.GuildBuffs)
 		return cs.Send(protocol.EncodeStartGame(handle.SceneID, uint32(modes.WorldBossMapID), 7, [][]byte{cb}, nil, 0))
@@ -1048,6 +1092,16 @@ func (s *Service) handleGATE(
 		frames := economy.ClaimVIPStageReward(ctx, s.pool, s.catalog, s.clk, boundProfile, f.Payload, s.isProfileRestrictedForShop(boundProfile))
 		return s.sendFrames(cs, frames)
 
+	case protocol.MsgCRequestPickCashback:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		if !s.isFinalSynced(cs) {
+			return nil
+		}
+		frames := economy.ClaimCashback(ctx, s.pool, s.catalog, s.clk, boundProfile, s.isProfileRestrictedForShop(boundProfile))
+		return s.sendFrames(cs, frames)
+
 	case protocol.MsgCDrawGoldenPool:
 		if !bound {
 			return errors.New("missing bound profile")
@@ -1159,8 +1213,102 @@ func (s *Service) clearConnToken(cs *session.ClientSession) {
 	s.connMu.Lock()
 	delete(s.connTokens, cs)
 	delete(s.finalSyncs, cs)
+	delete(s.loginSnaps, cs)
 	delete(s.shopSessions, cs)
+	delete(s.roomsV1Subs, cs)
 	s.connMu.Unlock()
+}
+
+func cloneSnapshotForHandshake(snap LobbySnapshot) LobbySnapshot {
+	out := snap
+	out.C72ExtraFrames = nil
+	return out
+}
+
+func needsLoginSkinCleanup(snap LobbySnapshot, nowUnix int64) bool {
+	for _, it := range snap.Items[6] {
+		if it.Count > 0 && it.LifeTime > 0 && int64(it.LifeTime) <= nowUnix {
+			return true
+		}
+	}
+	for _, tk := range snap.Tanks {
+		if economy.IsSkinBlocked(int(tk.TankID), int(tk.ExternalID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) putLoginSnapshot(cs *session.ClientSession, profileID int64, snap LobbySnapshot) {
+	if cs == nil || profileID <= 0 {
+		return
+	}
+	now := s.clk.Now()
+	s.connMu.Lock()
+	s.loginSnaps[cs] = loginSnapEntry{
+		profileID: profileID,
+		snap:      cloneSnapshotForHandshake(snap),
+		expiresAt: now.Add(loginSnapTTL),
+	}
+	s.connMu.Unlock()
+}
+
+func (s *Service) getLoginSnapshot(cs *session.ClientSession, profileID int64) (LobbySnapshot, bool) {
+	if cs == nil || profileID <= 0 {
+		return LobbySnapshot{}, false
+	}
+	now := s.clk.Now()
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	entry, ok := s.loginSnaps[cs]
+	if !ok || entry.profileID != profileID || !now.Before(entry.expiresAt) {
+		delete(s.loginSnaps, cs)
+		return LobbySnapshot{}, false
+	}
+	return cloneSnapshotForHandshake(entry.snap), true
+}
+
+func (s *Service) takeLoginSnapshot(cs *session.ClientSession, profileID int64) (LobbySnapshot, bool) {
+	if cs == nil || profileID <= 0 {
+		return LobbySnapshot{}, false
+	}
+	now := s.clk.Now()
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	entry, ok := s.loginSnaps[cs]
+	delete(s.loginSnaps, cs)
+	if !ok || entry.profileID != profileID || !now.Before(entry.expiresAt) {
+		return LobbySnapshot{}, false
+	}
+	return cloneSnapshotForHandshake(entry.snap), true
+}
+
+func (s *Service) clearLoginSnapshot(cs *session.ClientSession) {
+	if cs == nil {
+		return
+	}
+	s.connMu.Lock()
+	delete(s.loginSnaps, cs)
+	s.connMu.Unlock()
+}
+
+func (s *Service) markRoomsV1Subscribed(cs *session.ClientSession) {
+	if cs == nil {
+		return
+	}
+	s.connMu.Lock()
+	s.roomsV1Subs[cs] = true
+	s.connMu.Unlock()
+}
+
+func (s *Service) isRoomsV1Subscribed(cs *session.ClientSession) bool {
+	if cs == nil {
+		return false
+	}
+	s.connMu.Lock()
+	ok := s.roomsV1Subs[cs]
+	s.connMu.Unlock()
+	return ok
 }
 
 func (s *Service) setFinalSynced(cs *session.ClientSession) {
@@ -1225,15 +1373,63 @@ func (s *Service) sendFrames(cs *session.ClientSession, frames [][]byte) error {
 }
 
 func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnapshot, error) {
-	nowUnix := s.clk.Now().Unix()
-	q := sqlcdb.New(s.pool)
-	profile, err := q.GetProfileByID(ctx, profileID)
-	if err != nil {
-		return LobbySnapshot{}, err
+	if s.pool == nil {
+		return LobbySnapshot{}, errors.New("load snapshot: nil pool")
 	}
+	nowUnix := s.clk.Now().Unix()
+
+	var batch pgx.Batch
+	qQueue := sqlcdb.New(&batchQueueDBTX{batch: &batch})
+	_, _ = qQueue.GetProfileByID(ctx, profileID)
+	_, _ = qQueue.ListGarageTanksByProfile(ctx, profileID)
+	_, _ = qQueue.ListInventoryItemsByProfile(ctx, profileID)
+	_, _ = qQueue.ListProfileSettingsByProfile(ctx, profileID)
+	_, _ = qQueue.GetPvEStamina(ctx, profileID)
+	_, _ = qQueue.GetPvEProgress(ctx, profileID)
+	const snapshotRankRatingSQL = `SELECT rating FROM rank_entries
+WHERE season_id = GREATEST($1::integer, COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0))
+  AND entry_key = $2`
+	batch.Queue(snapshotRankRatingSQL, ranked.SeasonNumber(nowUnix), fmt.Sprintf("human:%d", profileID))
+
+	br := s.pool.SendBatch(ctx, &batch)
+	qReplay := sqlcdb.New(&batchReplayDBTX{br: br})
+	profile, profErr := qReplay.GetProfileByID(ctx, profileID)
+	tanks, tanksErr := qReplay.ListGarageTanksByProfile(ctx, profileID)
+	rawItems, itemsErr := qReplay.ListInventoryItemsByProfile(ctx, profileID)
+	rawSettings, settingsErr := qReplay.ListProfileSettingsByProfile(ctx, profileID)
+	stam, stamErr := qReplay.GetPvEStamina(ctx, profileID)
+	pveRow, pveErr := qReplay.GetPvEProgress(ctx, profileID)
+	var rankRating int32
+	rankErr := br.QueryRow().Scan(&rankRating)
+	_ = br.Close()
+
+	if profErr != nil {
+		return LobbySnapshot{}, profErr
+	}
+	if tanksErr != nil {
+		return LobbySnapshot{}, tanksErr
+	}
+	if itemsErr != nil {
+		return LobbySnapshot{}, itemsErr
+	}
+	if settingsErr != nil {
+		return LobbySnapshot{}, settingsErr
+	}
+
 	if s.catalog != nil {
-		if synced, sErr := economy.SyncProfileVIPState(ctx, s.pool, s.catalog, s.clk, profileID); sErr == nil {
-			profile = synced
+		if economy.NeedsDailyVIPSync(s.catalog, s.clk, profile) {
+			if synced, sErr := economy.SyncProfileVIPState(ctx, s.pool, s.catalog, s.clk, profileID); sErr == nil {
+				profile = synced
+				if refreshedStam, stErr := sqlcdb.New(s.pool).GetPvEStamina(ctx, profileID); stErr == nil {
+					stam = refreshedStam
+					stamErr = nil
+				}
+			} else {
+				effectiveVIP := vip.EffectiveLevel(profile.VipExpiresAt, 0, profile.VipPoints, nowUnix, s.catalog.VIPTiers())
+				if effectiveVIP != profile.VipLevel {
+					profile.VipLevel = effectiveVIP
+				}
+			}
 		} else {
 			effectiveVIP := vip.EffectiveLevel(profile.VipExpiresAt, 0, profile.VipPoints, nowUnix, s.catalog.VIPTiers())
 			if effectiveVIP != profile.VipLevel {
@@ -1241,14 +1437,7 @@ func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnaps
 			}
 		}
 	}
-	tanks, err := q.ListGarageTanksByProfile(ctx, profileID)
-	if err != nil {
-		return LobbySnapshot{}, err
-	}
-	rawItems, err := q.ListInventoryItemsByProfile(ctx, profileID)
-	if err != nil {
-		return LobbySnapshot{}, err
-	}
+
 	items := make(map[uint32][]protocol.InventoryItem)
 	for _, it := range rawItems {
 		cont := uint32(it.Container)
@@ -1268,28 +1457,23 @@ func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnaps
 			SlotNo:     it.SlotNo,
 		})
 	}
-	rawSettings, err := q.ListProfileSettingsByProfile(ctx, profileID)
-	if err != nil {
-		return LobbySnapshot{}, err
-	}
 	settings := make(map[int32]string, len(rawSettings))
 	for _, st := range rawSettings {
 		settings[st.SettingKey] = st.Value
 	}
-	elo := 1000
-	eloSection := 1
-	if s.pool != nil {
-		if brief, bErr := battle.GetRankBrief(ctx, s.pool, profileID, s.clk.Now().Unix()); bErr == nil {
-			elo = brief.Rating
-			eloSection = brief.Section.ID
-		}
+
+	elo := ranked.InitialRating
+	if rankErr == nil && int(rankRating) >= ranked.InitialRating {
+		elo = int(rankRating)
 	}
+	eloSection := ranked.SectionForRating(elo).ID
+
 	var staminaPtr *sqlcdb.PveStamina
-	if stam, sErr := q.GetPvEStamina(ctx, profileID); sErr == nil {
+	if stamErr == nil {
 		staminaPtr = &stam
 	}
 	var pvePtr *modes.PvEProgress
-	if pveRow, pErr := q.GetPvEProgress(ctx, profileID); pErr == nil {
+	if pveErr == nil {
 		prog := modes.PvEProgress{
 			Clears:           int(pveRow.Clears),
 			BestGrade:        int(pveRow.BestGrade),
@@ -1314,6 +1498,7 @@ func (s *Service) loadSnapshot(ctx context.Context, profileID int64) (LobbySnaps
 		MilitaryStar: uint32(economy.CountMilitaryStars(tanks)),
 		ELO:          elo,
 		ELOSection:   eloSection,
+		QueryURL:     s.queryURL,
 		NowUnix:      nowUnix,
 	}, nil
 }
@@ -1561,6 +1746,10 @@ func (s *Service) handleCharacterRename(ctx context.Context, cs *session.ClientS
 	if err != nil {
 		return cs.Send(protocol.EncodeTip(75, err.Error()))
 	}
+	s.clearLoginSnapshot(cs)
+	if !sameNameInTx && s.chatSvc != nil {
+		s.chatSvc.InvalidateProfile(profileID)
+	}
 	if sameNameInTx {
 		updatedSnap, err := s.loadSnapshot(ctx, profileID)
 		if err != nil {
@@ -1648,9 +1837,7 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 			break
 		}
 	}
-	if tankExt == 0 {
-		tankExt = s.lookupTankExternal(tankID, int(tankLvl))
-	}
+	tankExt = s.effectiveTankExternal(tankID, int(tankLvl), tankExt)
 	peer := s.buildPeerProfile(ctx, boundProfile, snap)
 	peer.TankID = tankID
 	peer.TankLevel = int(tankLvl)
@@ -1678,10 +1865,12 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 	if !startNow {
 		s.clearPostBattleScene(boundProfile)
 		s.setSoloPvERoom(boundProfile, reqMapID)
+		s.setHallWatcher(boundProfile, false)
 		return cs.Send(enterPkt)
 	}
 	s.clearPostBattleScene(boundProfile)
 	s.setSoloPvERoom(boundProfile, reqMapID)
+	s.setHallWatcher(boundProfile, false)
 	matchID := fmt.Sprintf("pve-%d-%d-%d", boundProfile, canonical, s.clk.NowMillis())
 	handle, _, err := s.battleMgr.StartPvEMatch(ctx, battle.PvEMatchRequest{
 		MatchID:        matchID,

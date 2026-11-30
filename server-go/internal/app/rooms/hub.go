@@ -162,6 +162,7 @@ type Hub struct {
 	onBarrierOpen  func(roomID uint32, res BarrierResult)
 
 	peers           map[int64]*peerRecord
+	dirtyPeers      map[int64]struct{}
 	rooms           map[uint32]*roomRecord
 	membership      map[int64]uint32
 	invites         map[string]*inviteRecord
@@ -226,6 +227,7 @@ func NewHub(cfg HubConfig) *Hub {
 		reservationTTL:  rt,
 		onBarrierOpen:   cfg.OnBarrierOpen,
 		peers:           make(map[int64]*peerRecord),
+		dirtyPeers:      make(map[int64]struct{}),
 		rooms:           make(map[uint32]*roomRecord),
 		membership:      make(map[int64]uint32),
 		invites:         make(map[string]*inviteRecord),
@@ -312,7 +314,6 @@ func (h *Hub) Register(profile PeerProfile) (string, error) {
 			h.changedLocked(room, "reconnected", profile.ProfileID, false)
 		}
 	}
-	h.broadcastPresenceLocked()
 	return gen, nil
 }
 
@@ -329,7 +330,6 @@ func (h *Hub) UpdatePeer(profileID int64, generation string, prof PeerProfile) e
 		prof.Status = "lobby"
 	}
 	oldPublic := peer.public
-	oldStatus := peer.profile.Status
 	peer.primaryProfile = prof.Clone()
 
 	roomID, inRoom := h.membership[profileID]
@@ -365,9 +365,6 @@ func (h *Hub) UpdatePeer(profileID int64, generation string, prof PeerProfile) e
 		updated.MatchTankUUID = peer.profile.MatchTankUUID
 		peer.profile = updated
 		peer.public = updated.Public()
-	}
-	if oldPublic != peer.public || oldStatus != peer.profile.Status {
-		h.broadcastPresenceLocked()
 	}
 	return nil
 }
@@ -452,7 +449,7 @@ func (h *Hub) Unregister(profileID int64, generation string) bool {
 			h.emitLocked(inv.toID, PeerEvent{Kind: "invitation_changed"})
 		}
 	}
-	h.broadcastPresenceLocked()
+	h.maybeCollectPeerLocked(profileID)
 	return true
 }
 
@@ -632,6 +629,7 @@ func (h *Hub) detachLocked(profileID int64, generation, reason string, onlyIfDis
 		})
 	}
 	h.leaveLocked(profileID, room, reason, profileID)
+	h.maybeCollectPeerLocked(profileID)
 	if h.rooms[roomID] == nil {
 		return nil
 	}
@@ -659,7 +657,6 @@ func (h *Hub) closeRoomLocked(roomID uint32, reason string) bool {
 	}
 	h.broadcastRoomLocked(room, PeerEvent{Kind: "room_left", RoomID: roomID, Reason: reason, AccountID: 0})
 	h.deleteRoomLocked(room)
-	h.broadcastPresenceLocked()
 	return true
 }
 
@@ -747,6 +744,71 @@ func (h *Hub) DrainEvents(profileID int64, generation string, limit int) ([]Peer
 		peer.events = append([]PeerEvent(nil), peer.events[n:]...)
 	}
 	return out, nil
+}
+
+// PeerEventBatch holds drained events for one dirty peer.
+type PeerEventBatch struct {
+	ProfileID  int64
+	Generation string
+	Events     []PeerEvent
+}
+
+// DrainDirtyEvents drains queued events only for peers marked dirty by emitLocked, in deterministic PID order.
+func (h *Hub) DrainDirtyEvents(limit int) []PeerEventBatch {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if len(h.dirtyPeers) == 0 {
+		return nil
+	}
+	if limit <= 0 || limit > MaxPeerEvents {
+		limit = MaxPeerEvents
+	}
+	pids := make([]int64, 0, len(h.dirtyPeers))
+	for pid := range h.dirtyPeers {
+		pids = append(pids, pid)
+	}
+	clear(h.dirtyPeers)
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+
+	batches := make([]PeerEventBatch, 0, len(pids))
+	for _, pid := range pids {
+		peer := h.peers[pid]
+		if peer == nil {
+			continue
+		}
+		var out []PeerEvent
+		if peer.needsResync {
+			out = append(out, PeerEvent{Kind: "resync_required"})
+			peer.needsResync = false
+		}
+		if len(peer.events) > 0 {
+			n := limit
+			if len(peer.events) < n {
+				n = len(peer.events)
+			}
+			out = append(out, peer.events[:n]...)
+			peer.events = append([]PeerEvent(nil), peer.events[n:]...)
+			if len(peer.events) > 0 {
+				h.dirtyPeers[pid] = struct{}{}
+			}
+		}
+		if len(out) > 0 {
+			batches = append(batches, PeerEventBatch{
+				ProfileID:  pid,
+				Generation: peer.generation,
+				Events:     out,
+			})
+		}
+	}
+	return batches
+}
+
+// PeerCount returns the number of peer records currently held in memory (connected or in grace).
+func (h *Hub) PeerCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.peers)
 }
 
 // Command executes one validated RoomsV1Request atomically with per-peer request_id idempotency.
@@ -857,7 +919,6 @@ func (h *Hub) enqueueRankLocked(profileID int64, generation string) error {
 		queuedAt:   h.clk.Now(),
 	}
 	h.emitLocked(profileID, PeerEvent{Kind: "queue_changed"})
-	h.broadcastPresenceLocked()
 	return nil
 }
 
@@ -896,7 +957,6 @@ func (h *Hub) cancelRankLocked(profileID int64) bool {
 	}
 	if changed {
 		h.emitLocked(profileID, PeerEvent{Kind: "queue_changed"})
-		h.broadcastPresenceLocked()
 	}
 	return changed
 }
@@ -959,9 +1019,6 @@ func (h *Hub) ClaimRankGroups() []RankReservation {
 			CoordinatorID: entries[0].profileID,
 			Solo:          len(entries) == 1,
 		})
-	}
-	if len(out) > 0 {
-		h.broadcastPresenceLocked()
 	}
 	return out
 }
@@ -1094,7 +1151,6 @@ func (h *Hub) releaseRankGroupLocked(reservationID string) bool {
 			h.emitLocked(e.profileID, PeerEvent{Kind: "queue_changed"})
 		}
 	}
-	h.broadcastPresenceLocked()
 	return true
 }
 
@@ -1190,6 +1246,7 @@ func (h *Hub) sweepLocked(advanceBarriers bool) ([]SweepAction, []BarrierResult)
 			}
 		}
 	}
+	h.collectDisconnectedPeersLocked()
 	return actions, openedBarriers
 }
 
@@ -1936,7 +1993,6 @@ func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, acto
 	rem := humanSeats(room)
 	if len(rem) == 0 {
 		h.deleteRoomLocked(room)
-		h.broadcastPresenceLocked()
 		return
 	}
 	if room.ownerID == profileID {
@@ -1953,11 +2009,13 @@ func (h *Hub) leaveLocked(profileID int64, room *roomRecord, reason string, acto
 
 func (h *Hub) deleteRoomLocked(room *roomRecord) {
 	delete(h.rooms, room.roomID)
+	var former []int64
 	for _, s := range humanSeats(room) {
 		if h.membership[s.accountID] == room.roomID {
 			delete(h.membership, s.accountID)
 		}
 		h.restorePeerPrimaryLocked(s.accountID)
+		former = append(former, s.accountID)
 	}
 	for _, obs := range room.observers {
 		if obs != nil {
@@ -1965,6 +2023,7 @@ func (h *Hub) deleteRoomLocked(room *roomRecord) {
 				delete(h.membership, obs.accountID)
 			}
 			h.restorePeerPrimaryLocked(obs.accountID)
+			former = append(former, obs.accountID)
 		}
 	}
 	for id, inv := range h.invites {
@@ -1972,6 +2031,9 @@ func (h *Hub) deleteRoomLocked(room *roomRecord) {
 			delete(h.invites, id)
 			h.emitLocked(inv.toID, PeerEvent{Kind: "invitation_changed"})
 		}
+	}
+	for _, pid := range former {
+		h.maybeCollectPeerLocked(pid)
 	}
 }
 
@@ -2016,7 +2078,6 @@ func (h *Hub) changedLocked(room *roomRecord, reason string, actorID int64, rese
 		Reason:    reason,
 		AccountID: actorID,
 	})
-	h.broadcastPresenceLocked()
 }
 
 func (h *Hub) broadcastRoomLocked(room *roomRecord, ev PeerEvent) {
@@ -2032,11 +2093,60 @@ func (h *Hub) broadcastRoomLocked(room *roomRecord, ev PeerEvent) {
 	}
 }
 
-func (h *Hub) broadcastPresenceLocked() {
-	for pid, peer := range h.peers {
-		if peer.connected {
-			h.emitLocked(pid, PeerEvent{Kind: "presence_changed"})
+const maxSnapshotOnlinePeers = 100
+
+func (h *Hub) maybeCollectPeerLocked(pid int64) {
+	p := h.peers[pid]
+	if p == nil || p.connected {
+		return
+	}
+	if h.membership[pid] != 0 || h.queue[pid] != nil || h.reserved[pid] != "" ||
+		h.pvpQueueByPeer[pid] != "" || h.pvpReserved[pid] != "" {
+		return
+	}
+	for _, inv := range h.invites {
+		if inv.fromID == pid || inv.toID == pid {
+			return
 		}
+	}
+	delete(h.peers, pid)
+	delete(h.dirtyPeers, pid)
+}
+
+func (h *Hub) collectDisconnectedPeersLocked() {
+	hasDisconnected := false
+	for _, p := range h.peers {
+		if p != nil && !p.connected {
+			hasDisconnected = true
+			break
+		}
+	}
+	if !hasDisconnected {
+		return
+	}
+	var invPeers map[int64]struct{}
+	if len(h.invites) > 0 {
+		invPeers = make(map[int64]struct{}, len(h.invites)*2)
+		for _, inv := range h.invites {
+			invPeers[inv.fromID] = struct{}{}
+			invPeers[inv.toID] = struct{}{}
+		}
+	}
+	for pid, p := range h.peers {
+		if p == nil || p.connected {
+			continue
+		}
+		if h.membership[pid] != 0 || h.queue[pid] != nil || h.reserved[pid] != "" ||
+			h.pvpQueueByPeer[pid] != "" || h.pvpReserved[pid] != "" {
+			continue
+		}
+		if invPeers != nil {
+			if _, busy := invPeers[pid]; busy {
+				continue
+			}
+		}
+		delete(h.peers, pid)
+		delete(h.dirtyPeers, pid)
 	}
 }
 
@@ -2061,6 +2171,7 @@ func (h *Hub) emitLocked(profileID int64, ev PeerEvent) {
 		peer.needsResync = true
 	}
 	peer.events = append(peer.events, ev)
+	h.dirtyPeers[profileID] = struct{}{}
 }
 
 func (h *Hub) statusLocked(p *peerRecord) string {
@@ -2079,24 +2190,42 @@ func (h *Hub) statusLocked(p *peerRecord) string {
 }
 
 func (h *Hub) snapshotLocked(p *peerRecord, requestID, action string, ok bool, err *RoomError) RoomsV1Reply {
-	pids := make([]int64, 0, len(h.peers))
+	type onlineCand struct {
+		pid    int64
+		peer   *peerRecord
+		status string
+	}
+	cands := make([]onlineCand, 0, len(h.peers))
 	for pid, other := range h.peers {
 		if other.connected {
-			pids = append(pids, pid)
+			cands = append(cands, onlineCand{
+				pid:    pid,
+				peer:   other,
+				status: h.statusLocked(other),
+			})
 		}
 	}
-	sort.SliceStable(pids, func(i, j int) bool { return pids[i] < pids[j] })
-	online := make([]OnlinePeerView, 0, len(pids))
-	for _, pid := range pids {
-		other := h.peers[pid]
+	sort.Slice(cands, func(i, j int) bool {
+		iLobby := cands[i].status == "lobby"
+		jLobby := cands[j].status == "lobby"
+		if iLobby != jLobby {
+			return iLobby
+		}
+		return cands[i].pid < cands[j].pid
+	})
+	if len(cands) > maxSnapshotOnlinePeers {
+		cands = cands[:maxSnapshotOnlinePeers]
+	}
+	online := make([]OnlinePeerView, 0, len(cands))
+	for _, c := range cands {
 		online = append(online, OnlinePeerView{
-			AccountID: pid,
-			Name:      other.public.Name,
-			Level:     other.public.Level,
-			AvatarID:  other.public.AvatarID,
-			Status:    h.statusLocked(other),
-			RoomID:    h.membership[pid],
-			CanInvite: h.availableLocked(other) && pid != p.profileID,
+			AccountID: c.pid,
+			Name:      c.peer.public.Name,
+			Level:     c.peer.public.Level,
+			AvatarID:  c.peer.public.AvatarID,
+			Status:    c.status,
+			RoomID:    h.membership[c.pid],
+			CanInvite: h.availableLocked(c.peer) && c.pid != p.profileID,
 		})
 	}
 

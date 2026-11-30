@@ -1,0 +1,24 @@
+[Unit]
+Description=BangBang Offline Go Server
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User=ttuanthanh
+Group=ttuanthanh
+WorkingDirectory=/opt/project/BangBang_Offline
+Environment="PATH=/home/ttuanthanh/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStartPre=/usr/bin/mkdir -p /opt/project/BangBang_Offline/logs/archive
+ExecStart=/opt/project/BangBang_Offline/choi_ngay_go.sh
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+
+StandardOutput=append:/opt/project/BangBang_Offline/logs/bangbang.log
+StandardError=append:/opt/project/BangBang_Offline/logs/bangbang.log
+SyslogIdentifier=bangbang
+
+[Install]
+WantedBy=multi-user.target

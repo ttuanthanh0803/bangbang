@@ -17,7 +17,7 @@ const (
 	DefaultRankWait       = 5 * time.Second
 	DefaultPvPWait        = 1 * time.Second
 	DefaultSelectTimeout  = 60 * time.Second
-	DefaultLoadingTimeout = 20 * time.Second
+	DefaultLoadingTimeout = 60 * time.Second
 	DefaultReconnectGrace = 120 * time.Second
 	DefaultReservationTTL = 30 * time.Second
 )

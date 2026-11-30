@@ -552,10 +552,10 @@ def tick(arena, now):
             elif item['template'] == 418:
                 packets += tank._buff(30106, now, duration=30000)
             elif item['template'] in (105, 106):
-                for buff in (203, 204):
+                for buff in (30103, 30104):
                     packets += tank.remove_buff(buff, now)
                 tank.map_ammo = dict(template=item['template'], remaining=15)
-                packets += tank._buff(203 if item['template'] == 105 else 204, now, duration=-1)
+                packets += tank._buff(30103 if item['template'] == 105 else 30104, now, duration=-1)
             else:
                 continue
             del arena.pk['drops'][ident]
@@ -598,7 +598,7 @@ def enhance_shot(actor, flight, now):
         return []  # Tsubasa's native bouncing attack.
     # Native replacement, scatter and burst attacks keep their own rules.
     for template in actor.buff_started:
-        if template in (203, 204) or not actor.has_buff(template, now):
+        if template in (30103, 30104) or not actor.has_buff(template, now):
             continue
         if int(table_row('BuffTemplate_table.xml', nBuffId=template)['nEffectType']) in (
             24,
@@ -630,7 +630,7 @@ def enhance_shot(actor, flight, now):
             actor._queue(now + i * 100, 'map_ammo_shot', extra)
     if ammo['remaining'] == 0:
         actor.map_ammo = None
-        packets += actor.remove_buff(203 if ammo['template'] == 105 else 204, now)
+        packets += actor.remove_buff(30103 if ammo['template'] == 105 else 30104, now)
     return packets
 
 

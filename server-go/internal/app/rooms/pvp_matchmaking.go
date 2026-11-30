@@ -482,7 +482,6 @@ func (h *Hub) EnqueuePvP(profileID int64, generation string) ([]int64, error) {
 		}
 		h.pvpQueueByPeer[profileID] = key
 		h.emitLocked(profileID, PeerEvent{Kind: "queue_changed"})
-		h.broadcastPresenceLocked()
 		return []int64{profileID}, nil
 	}
 
@@ -532,7 +531,6 @@ func (h *Hub) EnqueuePvP(profileID int64, generation string) ([]int64, error) {
 		h.pvpQueueByPeer[pid] = key
 		h.emitLocked(pid, PeerEvent{Kind: "queue_changed"})
 	}
-	h.broadcastPresenceLocked()
 	return memberIDs, nil
 }
 
@@ -559,7 +557,6 @@ func (h *Hub) cancelPvPForRoomLocked(roomID uint32, emitNotify bool) []int64 {
 				h.emitLocked(pid, PeerEvent{Kind: "pvp_queue_cancelled", RoomID: roomID})
 			}
 		}
-		h.broadcastPresenceLocked()
 		return append([]int64(nil), entry.memberIDs...)
 	}
 	for resID, res := range h.pvpReservations {
@@ -583,7 +580,6 @@ func (h *Hub) cancelPvPLocked(profileID int64, emitNotify bool) ([]int64, bool) 
 					h.emitLocked(pid, PeerEvent{Kind: "pvp_queue_cancelled", RoomID: entry.roomID})
 				}
 			}
-			h.broadcastPresenceLocked()
 			return append([]int64(nil), entry.memberIDs...), true
 		}
 		delete(h.pvpQueueByPeer, profileID)
@@ -641,7 +637,6 @@ func (h *Hub) cancelPvPReservationLocked(resID, cancelKey string, emitNotify boo
 			}
 		}
 	}
-	h.broadcastPresenceLocked()
 	return cancelledIDs
 }
 
@@ -781,9 +776,6 @@ func (h *Hub) ClaimPvPGroups() []PvPReservation {
 			CoordinatorID: team1IDs[0],
 			ModeMask:      commonMask,
 		})
-	}
-	if len(out) > 0 {
-		h.broadcastPresenceLocked()
 	}
 	return out
 }
@@ -965,7 +957,6 @@ func (h *Hub) releasePvPGroupLocked(reservationID string) bool {
 			}
 		}
 	}
-	h.broadcastPresenceLocked()
 	return true
 }
 

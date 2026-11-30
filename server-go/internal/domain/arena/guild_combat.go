@@ -148,7 +148,7 @@ func ApplyGuildPassives(cat *gamedata.Catalog, dc *pycompat.DecimalContext, stat
 	}
 	one := pycompat.DecimalFromInt(1)
 	for _, skill := range build.PassiveIDs() {
-		row, err := cat.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(skill)})
+		row, err := cat.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(skill)})
 		if err != nil {
 			continue
 		}
@@ -204,7 +204,7 @@ func GuildWeakenFactor(a *Arena, actor *TankActor, attributes map[int]bool, nowM
 		if !IsGuildWeakenBuff(b.TemplateID) || !actor.HasBuff(b.TemplateID, nowMS) {
 			continue
 		}
-		row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)})
+		row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)})
 		if err != nil {
 			continue
 		}
@@ -423,7 +423,7 @@ func CastGuildSkill(a *Arena, st *GuildActorState, actor *TankActor, dest geomet
 
 	var skillRow gamedata.Row
 	if a.Catalog != nil {
-		if r, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skill)}); err == nil {
+		if r, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skill)}); err == nil {
 			skillRow = r
 		}
 	}
@@ -500,7 +500,7 @@ func CastGuildSkill(a *Arena, st *GuildActorState, actor *TankActor, dest geomet
 			ally.ApplyBuff(a, BuffSpec{TemplateID: 510110, SourceID: actor.ID}, nowMS)
 		}
 	case 1500:
-		if buffRow, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(effect)}); err == nil {
+		if buffRow, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(effect)}); err == nil {
 			valA := statDecimalOrDefault(buffRow, "fEffectValA", "0")
 			fixParam := statDecimalOrDefault(buffRow, "fFixParam", "0")
 			var scaled, amt apd.Decimal
@@ -689,7 +689,7 @@ func EnhanceGuildExtraShots(a *Arena, st *GuildActorState, actor *TankActor, pro
 		return
 	}
 	for _, b := range actor.Buffs.Values() {
-		if b.TemplateID == 203 || b.TemplateID == 204 || b.TemplateID == 510301 || b.TemplateID == 510401 || !b.End.Active || b.End.AtMS <= nowMS {
+		if b.TemplateID == 30103 || b.TemplateID == 30104 || b.TemplateID == 510301 || b.TemplateID == 510401 || !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
 		if !b.xmlCached && a.Catalog != nil {

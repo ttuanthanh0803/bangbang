@@ -104,6 +104,15 @@ func (m *OrderedMap[K, V]) Values() []V {
 	return slices.Clone(m.vals)
 }
 
+// ValuesView returns the internal ordered value slice directly without cloning.
+// Callers MUST NOT mutate the returned slice or insert/delete entries in m while iterating it.
+func (m *OrderedMap[K, V]) ValuesView() []V {
+	if m == nil {
+		return nil
+	}
+	return m.vals
+}
+
 // All returns an iterator over key-value pairs in insertion order.
 func (m *OrderedMap[K, V]) All() iter.Seq2[K, V] {
 	return func(yield func(K, V) bool) {

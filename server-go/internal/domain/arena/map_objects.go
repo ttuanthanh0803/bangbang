@@ -138,7 +138,7 @@ func InstallMapObjectsWithBombGuard(a *Arena, bombGuard func(def geometry.MapNPC
 		}
 		var row gamedata.Row
 		if a.Catalog != nil {
-			if r, err := a.Catalog.TableRow("NpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(def.Template)}); err == nil {
+			if r, err := a.Catalog.TableRowRef("NpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(def.Template)}); err == nil {
 				row = r
 			}
 		}
@@ -216,7 +216,7 @@ func InstallMapObjectsWithBombGuard(a *Arena, bombGuard func(def geometry.MapNPC
 			tb.RemoveWall = true
 			tb.UnlockedBy = unlockedBy
 			if a.Catalog != nil {
-				if skRow, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skillID)}); err == nil {
+				if skRow, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skillID)}); err == nil {
 					if lt := statIntOrDefault(skRow, "iLifeTime", 480); lt > 0 {
 						tb.ShotLifetimeMS = lt
 					}
@@ -454,13 +454,13 @@ func TickMapObjects(a *Arena, st *MapObjectsState, nowMS int64) {
 			case 418:
 				tank.ApplyBuff(a, BuffSpec{TemplateID: 30106, SourceID: tank.ID, DurationMS: 30000, HasDuration: true}, nowMS)
 			case 105, 106:
-				tank.RemoveBuffByTemplate(a, 203, nowMS)
-				tank.RemoveBuffByTemplate(a, 204, nowMS)
+				tank.RemoveBuffByTemplate(a, 30103, nowMS)
+				tank.RemoveBuffByTemplate(a, 30104, nowMS)
 				tank.MapAmmoTemplate = item.Template
 				tank.MapAmmoRemaining = 15
-				buffID := 204
+				buffID := 30104
 				if item.Template == 105 {
-					buffID = 203
+					buffID = 30103
 				}
 				tank.ApplyBuff(a, BuffSpec{TemplateID: buffID, SourceID: tank.ID, DurationMS: -1, HasDuration: true}, nowMS)
 			default:

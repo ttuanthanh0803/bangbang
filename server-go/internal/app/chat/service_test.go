@@ -482,3 +482,101 @@ func TestChatConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestChatSenderCacheHitAndInvalidation(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	clk := clock.NewFake(time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC))
+	svc := chat.NewService(chat.Config{
+		Pool:           pool,
+		Clock:          clk,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		NormalCooldown: time.Second,
+		OtherCooldown:  time.Second,
+	})
+	p1 := seedProfile(t, pool, "cache_u1", "OldNick", 0)
+	_, c1 := attachChatSession(t, svc, p1.ProfileID)
+	_ = c1.drainFrames(t)
+
+	// 1. Prime senderCache and rename directly in DB without invalidating: cache hit within 30s keeps OldNick.
+	if err := svc.HandleMessage(ctx, p1.ProfileID, encodeC450Payload(protocol.ChatChannelNormal, 0, "", "", "first")); err != nil {
+		t.Fatalf("HandleMessage #1: %v", err)
+	}
+	f1 := c1.drainFrames(t)
+	if len(f1) != 1 || f1[0].MsgID != protocol.MsgSChatMessage {
+		t.Fatalf("expected S450 #1, got %+v", f1)
+	}
+	m1, err := protocol.DecodeChatMessage(f1[0].Payload)
+	if err != nil || m1.Contents.Sender != "OldNick" {
+		t.Fatalf("expected sender OldNick, got %+v err=%v", m1.Contents, err)
+	}
+
+	q := sqlcdb.New(pool)
+	if err := q.UpdateProfileName(ctx, sqlcdb.UpdateProfileNameParams{
+		ProfileID: p1.ProfileID,
+		Name:      "NewNick",
+	}); err != nil {
+		t.Fatalf("UpdateProfileName: %v", err)
+	}
+	clk.Advance(2 * time.Second)
+	if err := svc.HandleMessage(ctx, p1.ProfileID, encodeC450Payload(protocol.ChatChannelNormal, 0, "", "", "cached")); err != nil {
+		t.Fatalf("HandleMessage #2: %v", err)
+	}
+	f2 := c1.drainFrames(t)
+	if len(f2) != 1 {
+		t.Fatalf("expected 1 cached frame, got %d", len(f2))
+	}
+	m2, _ := protocol.DecodeChatMessage(f2[0].Payload)
+	if m2.Contents.Sender != "OldNick" {
+		t.Fatalf("expected cached sender OldNick within TTL, got %q", m2.Contents.Sender)
+	}
+
+	// 2. MuteProfile immediately invalidates senderCache within TTL.
+	if err := svc.MuteProfile(ctx, p1.ProfileID, clk.Now().Unix()+300, "abuse", "admin"); err != nil {
+		t.Fatalf("MuteProfile: %v", err)
+	}
+	clk.Advance(2 * time.Second)
+	if err := svc.HandleMessage(ctx, p1.ProfileID, encodeC450Payload(protocol.ChatChannelNormal, 0, "", "", "muted")); err != nil {
+		t.Fatalf("HandleMessage muted: %v", err)
+	}
+	fMute := c1.drainFrames(t)
+	if len(fMute) != 1 || fMute[0].MsgID != protocol.MsgSChatErrorInfo {
+		t.Fatalf("expected immediate mute S3500 inside cache TTL, got %+v", fMute)
+	}
+
+	// 3. UnmuteProfile immediately invalidates cache and picks up NewNick.
+	if err := svc.UnmuteProfile(ctx, p1.ProfileID); err != nil {
+		t.Fatalf("UnmuteProfile: %v", err)
+	}
+	clk.Advance(2 * time.Second)
+	if err := svc.HandleMessage(ctx, p1.ProfileID, encodeC450Payload(protocol.ChatChannelNormal, 0, "", "", "unmuted")); err != nil {
+		t.Fatalf("HandleMessage unmuted: %v", err)
+	}
+	f3 := c1.drainFrames(t)
+	if len(f3) != 1 || f3[0].MsgID != protocol.MsgSChatMessage {
+		t.Fatalf("expected immediate unmute S450 inside cache TTL, got %+v", f3)
+	}
+	m3, _ := protocol.DecodeChatMessage(f3[0].Payload)
+	if m3.Contents.Sender != "NewNick" {
+		t.Fatalf("expected updated sender NewNick after cache invalidation, got %q", m3.Contents.Sender)
+	}
+
+	// 4. Explicit InvalidateProfile updates renamed nick before TTL expires.
+	if err := q.UpdateProfileName(ctx, sqlcdb.UpdateProfileNameParams{
+		ProfileID: p1.ProfileID,
+		Name:      "RenamedNick",
+	}); err != nil {
+		t.Fatalf("UpdateProfileName #2: %v", err)
+	}
+	svc.InvalidateProfile(p1.ProfileID)
+	clk.Advance(2 * time.Second)
+	_ = svc.HandleMessage(ctx, p1.ProfileID, encodeC450Payload(protocol.ChatChannelNormal, 0, "", "", "after-inv"))
+	f4 := c1.drainFrames(t)
+	if len(f4) != 1 || f4[0].MsgID != protocol.MsgSChatMessage {
+		t.Fatalf("expected S450 after InvalidateProfile, got %+v", f4)
+	}
+	m4, _ := protocol.DecodeChatMessage(f4[0].Payload)
+	if m4.Contents.Sender != "RenamedNick" {
+		t.Fatalf("expected RenamedNick after InvalidateProfile, got %q", m4.Contents.Sender)
+	}
+}

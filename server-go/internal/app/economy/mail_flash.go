@@ -222,6 +222,7 @@ func HandleFlashMailSend(
 			}
 			wt := garageTankToWire(garage[foundIdx], sender)
 			attachedTank = &wt
+			prevStars := CountMilitaryStars(garage)
 			if err := q.DeleteGarageTankByUUID(ctx, sqlcdb.DeleteGarageTankByUUIDParams{
 				ProfileID: sender.ProfileID,
 				Uuid:      req.TankUUID,
@@ -230,6 +231,15 @@ func HandleFlashMailSend(
 			}
 			garage = append(garage[:foundIdx], garage[foundIdx+1:]...)
 			garageChanged = true
+			if len(garage) > 0 {
+				newStars := CountMilitaryStars(garage)
+				if err := RecordMilitaryStarsTx(ctx, q, sender.ProfileID, newStars, int64(nowSec)*1_000_000_000); err != nil {
+					return err
+				}
+				if newStars != prevStars {
+					callerFrames = append(callerFrames, protocol.EncodeMilitaryStarUpdate(uint32(newStars)))
+				}
+			}
 		}
 
 		if isCOD && len(attachedItems) == 0 && attachedTank == nil {
@@ -769,9 +779,19 @@ func pickupFlashMailAttachment(
 			}); err != nil {
 				return err
 			}
+			prevStars := CountMilitaryStars(garage)
 			garage = append(garage, gt)
 			attachedTank = nil
 			m.TankJson = nil
+			if len(garage) > 0 {
+				newStars := CountMilitaryStars(garage)
+				if err := RecordMilitaryStarsTx(ctx, q, profileID, newStars, int64(nowSec)*1_000_000_000); err != nil {
+					return err
+				}
+				if newStars != prevStars {
+					frames = append(frames, protocol.EncodeMilitaryStarUpdate(uint32(newStars)))
+				}
+			}
 			frames = append(frames, encodeGarageFrame(profile, garage, cat))
 
 		case protocol.MailOpPickUpItem:

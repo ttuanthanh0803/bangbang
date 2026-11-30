@@ -538,7 +538,7 @@ func (c *Controller) Observe(
 	nextLast := make(map[int]geometry.Point, 8)
 	var out []ContactSample
 	actorPos := actor.PositionAt(nowMS)
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.Camp == actor.Camp || !other.Alive || other.IsUntargetable(a, nowMS) {
 			continue
 		}
@@ -687,7 +687,7 @@ func (c *Controller) ObserveElite(
 			target.DamageImmune(a, actor, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
 		var controlMS int64
 		if target.Buffs != nil {
-			for _, b := range target.Buffs.Values() {
+			for _, b := range target.Buffs.ValuesView() {
 				if b.SourceID == 0 || !b.End.Active || b.End.AtMS <= nowMS {
 					continue
 				}
@@ -1402,7 +1402,7 @@ func (c *Controller) walk(
 func (c *Controller) nearbyAllies(a *arena.Arena, actor *arena.TankActor, radius float64, nowMS int64) []*arena.TankActor {
 	pos := actor.PositionAt(nowMS)
 	var out []*arena.TankActor
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.Alive && other.Camp == actor.Camp && !other.IsNPC && !other.IsSummon && !other.IsMapObject {
 			if geometry.Dist(pos, other.PositionAt(nowMS)) < radius {
 				out = append(out, other)
@@ -1414,7 +1414,7 @@ func (c *Controller) nearbyAllies(a *arena.Arena, actor *arena.TankActor, radius
 
 func (c *Controller) livingAllyPositions(a *arena.Arena, actor *arena.TankActor, nowMS int64) []geometry.Point {
 	var out []geometry.Point
-	for _, other := range a.ActorsInOrder() {
+	for _, other := range a.ActorsView() {
 		if other.ID != actor.ID && other.Alive && other.Camp == actor.Camp && !other.IsNPC && !other.IsSummon && !other.IsMapObject {
 			out = append(out, other.PositionAt(nowMS))
 		}
@@ -1623,7 +1623,7 @@ func safeEndpoint(a *arena.Arena, actor *arena.TankActor, seen []ContactSample, 
 	}
 	friends := 0
 	if a != nil {
-		for _, other := range a.ActorsInOrder() {
+		for _, other := range a.ActorsView() {
 			if other.Alive && other.Camp == actor.Camp && !other.IsNPC && !other.IsSummon {
 				if geometry.Dist(end, other.PositionAt(nowMS)) <= 480 {
 					friends++
@@ -1882,7 +1882,7 @@ func engagementGoal(a *arena.Arena, pos, target geometry.Point, desired float64,
 
 func pickLegacyTarget(pos geometry.Point, cands []ContactSample, c *Controller, selfID, camp int, objective *geometry.Point) ContactSample {
 	focusCounts := make(map[int]int, len(cands))
-	for _, actor := range c.arena.ActorsInOrder() {
+	for _, actor := range c.arena.ActorsView() {
 		if actor.ID == selfID || actor.Camp != camp {
 			continue
 		}

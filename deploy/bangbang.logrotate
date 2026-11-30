@@ -1,0 +1,15 @@
+/opt/project/BangBang_Offline/logs/bangbang.log {
+    su ttuanthanh ttuanthanh
+    daily
+    rotate 7
+    maxsize 100M
+    missingok
+    notifempty
+    copytruncate
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d
+    olddir /opt/project/BangBang_Offline/logs/archive
+    createolddir 0755 ttuanthanh ttuanthanh
+}

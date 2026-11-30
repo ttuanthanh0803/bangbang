@@ -198,7 +198,7 @@ func BuildEntrySnapshotWithRuntime(
 			if cd.Charges != nil {
 				count = int8(cd.Charges.Available)
 			} else if a.Catalog != nil && cd.SkillID > 0 {
-				if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(cd.SkillID)}); err == nil {
+				if row, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(cd.SkillID)}); err == nil {
 					if c, convErr := strconv.Atoi(row["iStackCount"]); convErr == nil {
 						count = int8(c)
 					}
@@ -306,7 +306,7 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 
 	var baseRow map[string]string
 	if a.Catalog != nil && viewer.TankID > 0 {
-		if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(viewer.TankID)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(viewer.TankID)}); err == nil {
 			baseRow = row
 		}
 	}
@@ -325,7 +325,7 @@ func buildSelfDataPacket(a *arena.Arena, pk *PKState, viewer *arena.TankActor, n
 		}
 		count := int8(-1)
 		if a.Catalog != nil {
-			if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(sid)}); err == nil {
+			if row, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(sid)}); err == nil {
 				if c, convErr := strconv.Atoi(row["iStackCount"]); convErr == nil {
 					count = int8(c)
 				}

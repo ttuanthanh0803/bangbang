@@ -139,6 +139,16 @@ func EncodeTip(reqMsgID uint32, message string) []byte {
 
 // EncodeHallDisplayList builds S1724 (0x06BC) hall room/scene display list.
 func EncodeHallDisplayList(rooms, scenes [][]byte, site int32, roomType uint8) []byte {
+	frame, err := EncodeHallDisplayListSafe(rooms, scenes, site, roomType)
+	if err != nil {
+		panic(fmt.Sprintf("sixcube frame too large: %v", err))
+	}
+	return frame
+}
+
+// EncodeHallDisplayListSafe builds S1724 (0x06BC) hall room/scene display list, returning
+// ErrFrameTooLarge instead of panicking if the encoded frame exceeds MaxFrameSize.
+func EncodeHallDisplayListSafe(rooms, scenes [][]byte, site int32, roomType uint8) ([]byte, error) {
 	w := NewWriter(32)
 	w.WriteU16(uint16(len(rooms)))
 	for _, r := range rooms {
@@ -150,7 +160,7 @@ func EncodeHallDisplayList(rooms, scenes [][]byte, site int32, roomType uint8) [
 	}
 	w.WriteI32(site)
 	w.WriteU8(roomType)
-	return EncodeFrame(MsgSHallDisplayList, w.Bytes())
+	return EncodeFrameSafe(MsgSHallDisplayList, w.Bytes())
 }
 
 // EncodeGaragePayload encodes S1150 NotifyTankList body from tank records and trailer bytes.

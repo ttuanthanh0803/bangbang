@@ -250,7 +250,7 @@ func ch69TableRow(cat *gamedata.Catalog, table string, key string, id int) (game
 	if cat == nil {
 		return nil, false
 	}
-	row, err := cat.TableRow(table, map[string]string{key: pycompatIntStr(id)})
+	row, err := cat.TableRowRef(table, map[string]string{key: pycompatIntStr(id)})
 	if err != nil {
 		return nil, false
 	}

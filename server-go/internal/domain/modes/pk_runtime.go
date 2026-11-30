@@ -229,8 +229,11 @@ func InstallPKRuntime(a *arena.Arena, pk *PKState, nowMS int64) *PKRuntime {
 		if actor.IsRobo {
 			return 30000
 		}
-		if actor.IsMapObject || actor.IsMapTurret || actor.IsSummon {
+		if actor.IsMapObject || actor.IsMapTurret || actor.IsSummon || actor.OwnerID != 0 {
 			return -1
+		}
+		if actor.IsNPC {
+			return actor.RespawnDelayMS
 		}
 		if IsDeathModeMap(ar.MapID) {
 			if actor.Human {
@@ -324,7 +327,7 @@ func installMapObjectsAndRobos(a *arena.Arena, nowMS int64) {
 		}
 		var row gamedata.Row
 		if a.Catalog != nil {
-			row, _ = a.Catalog.TableRow("NpcTemplate_table.xml", map[string]string{
+			row, _ = a.Catalog.TableRowRef("NpcTemplate_table.xml", map[string]string{
 				"nTemplateId": strconv.Itoa(npc.Template),
 			})
 		}
@@ -705,13 +708,13 @@ func (rt *PKRuntime) tickMapObjects(a *arena.Arena, nowMS int64) {
 			case 418:
 				tank.ApplyBuff(a, arena.BuffSpec{TemplateID: 30106, SourceID: tank.ID, DurationMS: 30000, HasDuration: true}, nowMS)
 			case 105, 106:
-				tank.RemoveBuffByTemplate(a, 203, nowMS)
-				tank.RemoveBuffByTemplate(a, 204, nowMS)
+				tank.RemoveBuffByTemplate(a, 30103, nowMS)
+				tank.RemoveBuffByTemplate(a, 30104, nowMS)
 				tank.MapAmmoTemplate = item.Template
 				tank.MapAmmoRemaining = 15
-				buffID := 204
+				buffID := 30104
 				if item.Template == 105 {
-					buffID = 203
+					buffID = 30103
 				}
 				tank.ApplyBuff(a, arena.BuffSpec{TemplateID: buffID, SourceID: tank.ID, DurationMS: -1, HasDuration: true}, nowMS)
 			case 30110:

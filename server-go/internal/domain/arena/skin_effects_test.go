@@ -248,3 +248,41 @@ func TestPresentPacketsPipeline(t *testing.T) {
 		t.Fatalf("fire event = %+v, want SkillTemplate=411100", sc.Fires[0])
 	}
 }
+
+func TestTranslateSkinPacketsSpider10142Override(t *testing.T) {
+	cat := loadTestCatalog(t)
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "spider-skin-10142",
+		SceneID: 43,
+		Map:     loadMap101(t, cat),
+		Catalog: cat,
+		Clock:   clock.NewFake(time.UnixMilli(1000)),
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	fighters := map[int]arena.SkinFighter{
+		1: {TankID: 10000008, TankExt: 10142},
+	}
+	in := []arena.Packet{
+		arena.EncodeSceneUpdate(arena.SceneUpdate{
+			Fires: []arena.FireEvent{
+				{BulletID: 1, Owner: 1, SX: 100, SY: 100, DX: 200, DY: 100, Speed: 500, SkillTemplate: 303100},
+				{BulletID: 2, Owner: 1, SX: 100, SY: 100, DX: 200, DY: 100, Speed: 500, SkillTemplate: 303131},
+				{BulletID: 3, Owner: 1, SX: 100, SY: 100, DX: 200, DY: 100, Speed: 500, SkillTemplate: 303401},
+			},
+		}),
+	}
+	out := arena.TranslateSkinPackets(in, fighters, ar, nil)
+	if len(out) != 1 {
+		t.Fatalf("TranslateSkinPackets returned %d packets, want 1", len(out))
+	}
+	sc, err := arena.DecodeSceneUpdate(out[0].Payload)
+	if err != nil || len(sc.Fires) != 3 {
+		t.Fatalf("DecodeSceneUpdate = (%+v, %v), want 3 fires", sc, err)
+	}
+	if sc.Fires[0].SkillTemplate != 403100 || sc.Fires[1].SkillTemplate != 303131 || sc.Fires[2].SkillTemplate != 303401 {
+		t.Fatalf("translated SkillTemplates = [%d, %d, %d], want [403100, 303131, 303401]",
+			sc.Fires[0].SkillTemplate, sc.Fires[1].SkillTemplate, sc.Fires[2].SkillTemplate)
+	}
+}

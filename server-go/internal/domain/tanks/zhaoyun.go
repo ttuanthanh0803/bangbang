@@ -21,6 +21,7 @@ type zhaoDash struct {
 	end        arena.Deadline
 	power      *apd.Decimal
 	hits       map[arena.ActorGenKey]bool
+	dragged    []arena.ActorGenKey
 	generation int
 }
 
@@ -28,7 +29,6 @@ type zhaoCast struct {
 	slot       int
 	start      geometry.Point
 	dest       geometry.Point
-	power      *apd.Decimal
 	generation int
 	end        arena.Deadline
 	aimPending bool
@@ -143,15 +143,6 @@ func (t *ZhaoYunBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (t *ZhaoYunBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
-	if attr == 2 && self.HasBuff(342102, nowMS) {
-		stacks := 0
-		for _, b := range self.Buffs.Values() {
-			if b.TemplateID == 342102 {
-				stacks = b.Stacks
-			}
-		}
-		return decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.05")
-	}
 	return pycompat.DecimalFromInt(0)
 }
 
@@ -168,11 +159,48 @@ func (t *ZhaoYunBehavior) lifesteal(a *arena.Arena, self *arena.TankActor, basic
 	if basic {
 		base = pycompat.MustDecimal("0.25")
 	}
-	return decAdd(a.DecCtx, base, decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(cnt)), "0.15"))
+	return decAdd(a.DecCtx, base, decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(cnt)), "0.1"))
+}
+
+// DamageLifesteal computes Zhao Yun's passive lifesteal at hit time (25% basic / 50% skill + 10% per stack).
+func (t *ZhaoYunBehavior) DamageLifesteal(a *arena.Arena, self, _ *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
+	if !self.Alive {
+		return pycompat.DecimalFromInt(0)
+	}
+	if opts.Reflected || opts.ResolvedDamage != nil {
+		return nil
+	}
+	return t.lifesteal(a, self, opts.Basic, nowMS)
 }
 
 func (t *ZhaoYunBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
-	// Lifesteal is passed at Shoot time on ZhaoYun.
+	// Lifesteal is evaluated at hit time via DamageLifesteal.
+}
+
+func (t *ZhaoYunBehavior) applyChargeCDR(a *arena.Arena, self *arena.TankActor, slot int, countPtr *int, nextDL *arena.Deadline, reduceMS, nowMS int64) {
+	if reduceMS <= 0 || *countPtr >= 2 || !nextDL.Active {
+		return
+	}
+	rem := nextDL.AtMS - nowMS
+	if rem > reduceMS {
+		nextDL.Set(nextDL.AtMS - reduceMS)
+	} else {
+		leftover := reduceMS - max64(0, rem)
+		*countPtr++
+		if *countPtr < 2 {
+			chargeDur := self.SkillCooldown(a, 8000, -1)
+			if leftover >= chargeDur {
+				*countPtr++
+				nextDL.Clear()
+			} else {
+				nextDL.Set(nowMS + chargeDur - leftover)
+			}
+		} else {
+			nextDL.Clear()
+		}
+	}
+	t.syncCharges(self)
+	t.emitCD(a, self, slot)
 }
 
 func (t *ZhaoYunBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
@@ -202,16 +230,9 @@ func (t *ZhaoYunBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor
 		cnt, _ := q.Int64()
 		if cnt > 0 {
 			t.rageDamage = decSub(a.DecCtx, t.rageDamage, decMul(a.DecCtx, pycompat.DecimalFromInt(cnt), step))
-			if t.eNextCharge.Active {
-				t.eNextCharge.Set(max64(nowMS, t.eNextCharge.AtMS-500*cnt))
-				t.syncCharges(self)
-				t.emitCD(a, self, 1)
-			}
-			if t.rNextCharge.Active {
-				t.rNextCharge.Set(max64(nowMS, t.rNextCharge.AtMS-500*cnt))
-				t.syncCharges(self)
-				t.emitCD(a, self, 10)
-			}
+			reduceMS := 500 * cnt
+			t.applyChargeCDR(a, self, 1, &t.eCount, &t.eNextCharge, reduceMS, nowMS)
+			t.applyChargeCDR(a, self, 10, &t.rCount, &t.rNextCharge, reduceMS, nowMS)
 		}
 	}
 }
@@ -236,6 +257,20 @@ func (t *ZhaoYunBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 				origin = self.Motion.Start
 			}
 			pos = ptFromInt(self.MoveDestination(a, origin, pos, nowMS))
+			for _, k := range t.dash.dragged {
+				tgt, ok := a.Actor(k.ID)
+				if !ok || !tgt.Alive || tgt.Generation != k.Generation || tgt.Motion == nil || tgt.Motion.Kind != 1 {
+					continue
+				}
+				motionEnd := tgt.Motion.End.AtMS
+				stopPos := tgt.StopPosition(a, nowMS, false)
+				if tgt.ForcedUntil.Active && tgt.ForcedUntil.AtMS == motionEnd {
+					tgt.ForcedUntil.Set(nowMS)
+				}
+				tgt.Position = stopPos
+				tgt.Motion = nil
+				a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(tgt.ID), int16(stopPos.X), int16(stopPos.Y)))
+			}
 		}
 		self.Position = intPoint(pos)
 		self.Motion = nil
@@ -290,12 +325,9 @@ func (t *ZhaoYunBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 }
 
 func (t *ZhaoYunBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, _ int64) bool {
-	if t.channel == nil {
-		return false
-	}
 	switch msgID {
 	case protocol.MsgCBattleAttack:
-		if t.channel.aimPending && len(payload) >= 12 {
+		if t.channel != nil && t.channel.aimPending && len(payload) >= 12 {
 			sceneID := binary.LittleEndian.Uint32(payload[0:4])
 			if sceneID == a.SceneID {
 				x := int16(binary.LittleEndian.Uint16(payload[8:10]))
@@ -305,8 +337,8 @@ func (t *ZhaoYunBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msg
 			}
 		}
 		return true
-	case protocol.MsgCBattleSkill:
-		if len(payload) == 8 {
+	case protocol.MsgCBattleAim:
+		if t.channel != nil && len(payload) == 8 {
 			sceneID := binary.LittleEndian.Uint32(payload[0:4])
 			if sceneID == a.SceneID {
 				x := int16(binary.LittleEndian.Uint16(payload[4:6]))
@@ -321,9 +353,6 @@ func (t *ZhaoYunBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msg
 
 func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
 	slot := req.Slot
-	if slot == 0 && req.TargetID == 0 {
-		return true
-	}
 	skillID, ok := zhaoYunSlots[slot]
 	if !ok || self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) {
 		return false
@@ -360,7 +389,6 @@ func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			Basic:         true,
 			Raw:           power,
 			Start:         &start,
-			Lifesteal:     t.lifesteal(a, self, true, nowMS),
 		}, nowMS)
 		return true
 	}
@@ -403,7 +431,6 @@ func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		ch := &zhaoCast{
 			slot:       10,
 			dest:       dest,
-			power:      power,
 			generation: self.Generation,
 			aimPending: self.Human,
 		}
@@ -422,15 +449,15 @@ func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				}
 				t.rVisual = ch
 				emitSkillScene(ar, cur, 342401, cStart, ch.dest, 0)
+				livePower := cur.CombatStat(ar, "iAttack", dueMS)
 				for _, tgt := range coneEnemyTargets(ar, cur, cStart, ch.dest, 240, 90, dueMS) {
-					raw := decMulStr(ar.DecCtx, ch.power, "0.5")
+					raw := decMulStr(ar.DecCtx, livePower, "0.5")
 					if tgt.HasBuff(342208, dueMS) && tgt.BuffSource(342208) == cur.ID {
 						raw = decMulStr(ar.DecCtx, raw, "1.25")
 					}
 					_, _ = cur.Damage(ar, tgt, raw, arena.DamageOptions{
-						School:    combatmath.SchoolPhysical,
-						SkillID:   342401,
-						Lifesteal: t.lifesteal(ar, cur, false, dueMS),
+						School:  combatmath.SchoolPhysical,
+						SkillID: 342401,
 					}, dueMS)
 				}
 				if sIdx == 5 {
@@ -472,10 +499,21 @@ func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			return
 		}
 		t.ready = nil
-		for _, tgt := range stripEnemyTargets(ar, cur, cast.start, cast.dest, 480, 192, dueMS) {
-			ver := tgt.BuffVersion(342304)
-			applyBuffIDs(ar, cur, tgt, dueMS, 342304)
-			if tgt.BuffVersion(342304) != ver {
+		fieldPower := cur.CombatStat(ar, "iAttack", dueMS)
+		rawField := decMulStr(ar.DecCtx, fieldPower, "2.57")
+		for _, tgt := range ar.ActorsInOrder() {
+			if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) {
+				continue
+			}
+			if !geometry.InStrip(tgt.PositionAt(dueMS), cast.start, cast.dest, 480, 192) {
+				continue
+			}
+			_, _ = cur.Damage(ar, tgt, rawField, arena.DamageOptions{
+				School:  combatmath.SchoolPhysical,
+				SkillID: 342301,
+			}, dueMS)
+			if tgt.Alive {
+				applyBuffIDs(ar, cur, tgt, dueMS, 342304)
 				cast.targets = append(cast.targets, arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation})
 			}
 		}
@@ -485,23 +523,60 @@ func (t *ZhaoYunBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				return
 			}
 			center := geometry.PointAt(cast.start, cast.dest, 0.5)
+			seen := make(map[arena.ActorGenKey]bool, len(cast.targets))
+			var pullTargets []*arena.TankActor
 			for _, k := range cast.targets {
-				tgt, okT := a2.Actor(k.ID)
-				if !okT || !tgt.Alive || tgt.Generation != k.Generation || !tgt.IsAreaTargetable(a2, pMS) || tgt.CCImmune(a2, false, pMS) {
+				if seen[k] {
 					continue
 				}
+				seen[k] = true
+				if tgt, okT := a2.Actor(k.ID); okT && tgt.Alive && tgt.Generation == k.Generation && tgt.IsAreaTargetable(a2, pMS) {
+					pullTargets = append(pullTargets, tgt)
+				}
+			}
+			for _, tgt := range a2.ActorsInOrder() {
+				if !tgt.Alive || tgt.Camp == c2.Camp || !tgt.IsAreaTargetable(a2, pMS) {
+					continue
+				}
+				if !geometry.InStrip(tgt.PositionAt(pMS), cast.start, cast.dest, 480, 192) {
+					continue
+				}
+				k := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
+				if !seen[k] {
+					seen[k] = true
+					pullTargets = append(pullTargets, tgt)
+				}
+			}
+			for _, tgt := range pullTargets {
+				if !tgt.Alive || !tgt.IsAreaTargetable(a2, pMS) || tgt.IsMapObject || tgt.CCImmune(a2, false, pMS) {
+					continue
+				}
+				pos := ptFromInt(tgt.StopPosition(a2, pMS, false))
+				estDur := max64(0, pycompat.Round(geometry.Dist(pos, center)*1000.0/1200.0))
+				if estDur <= 1 {
+					estDur = 0
+				}
 				ver := tgt.BuffVersion(342304)
-				applyBuffIDs(a2, c2, tgt, pMS, 342304)
+				applyBuffDur(a2, c2, tgt, 342304, 1000+estDur, pMS)
 				if tgt.BuffVersion(342304) == ver || !tgt.Alive || !tgt.IsAreaTargetable(a2, pMS) || tgt.CCImmune(a2, false, pMS) {
 					continue
 				}
 				if tgt.Behavior != nil {
 					tgt.Behavior.Interrupt(a2, tgt, "pull", pMS)
 				}
-				pos := ptFromInt(tgt.StopPosition(a2, pMS, false))
-				tgt.Position = tgt.MoveDestination(a2, pos, center, pMS)
-				tgt.Motion = nil
-				a2.EmitPacket(arena.EncodeStopMove(a2.SceneID, uint32(tgt.ID), int16(tgt.Position.X), int16(tgt.Position.Y)))
+				pos = ptFromInt(tgt.StopPosition(a2, pMS, false))
+				dur := tgt.SetMotion(a2, pos, center, 1200, 8, 1, pMS)
+				tgt.ForcedUntil.Set(pMS + dur)
+				if tgt.Motion != nil {
+					a2.QueueSceneUpdate().Moves = append(a2.QueueSceneUpdate().Moves, arena.MoveEvent{
+						Owner:     uint32(tgt.ID),
+						X:         int16(pycompat.Round(tgt.Motion.Dest.X)),
+						Y:         int16(pycompat.Round(tgt.Motion.Dest.Y)),
+						Speed:     1200,
+						Direction: 8,
+						Kind:      1,
+					})
+				}
 			}
 		})
 		cur.SyncSpeed(ar, dueMS)
@@ -520,7 +595,7 @@ func (t *ZhaoYunBehavior) stepDash(a *arena.Arena, ownerID int, dash *zhaoDash, 
 		start := cur.PositionAt(dash.previous.AtMS)
 		end := cur.PositionAt(dueMS)
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.InStasis(dueMS) {
+			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) || tgt.IsMapObject {
 				continue
 			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
@@ -532,9 +607,8 @@ func (t *ZhaoYunBehavior) stepDash(a *arena.Arena, ownerID int, dash *zhaoDash, 
 			}
 			dash.hits[key] = true
 			_, _ = cur.Damage(ar, tgt, decMulStr(ar.DecCtx, dash.power, "2.06"), arena.DamageOptions{
-				School:    combatmath.SchoolPhysical,
-				SkillID:   342201,
-				Lifesteal: t.lifesteal(ar, cur, false, dueMS),
+				School:  combatmath.SchoolPhysical,
+				SkillID: 342201,
 			}, dueMS)
 			applyBuffIDs(ar, cur, tgt, dueMS, 342205, 342206, 342208)
 			applyBuffDur(ar, cur, cur, 342207, 3000, dueMS)
@@ -544,6 +618,7 @@ func (t *ZhaoYunBehavior) stepDash(a *arena.Arena, ownerID int, dash *zhaoDash, 
 				}
 				dur := tgt.SetMotion(ar, tgt.PositionAt(dueMS), cur.Motion.Dest, 600, 8, 1, dueMS)
 				tgt.ForcedUntil.Set(dueMS + dur)
+				dash.dragged = append(dash.dragged, key)
 				if tgt.Motion != nil {
 					ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
 						Owner:     uint32(tgt.ID),
@@ -562,6 +637,12 @@ func (t *ZhaoYunBehavior) stepDash(a *arena.Arena, ownerID int, dash *zhaoDash, 
 			ar.EmitPacket(arena.EncodeStopMove(ar.SceneID, uint32(cur.ID), int16(cur.Position.X), int16(cur.Position.Y)))
 			t.dash = nil
 			cur.ForcedUntil.Set(dueMS)
+			for _, tgt := range ar.ActorsInOrder() {
+				key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
+				if dash.hits[key] && tgt.Alive {
+					applyBuffDur(ar, cur, tgt, 342208, 1500, dueMS)
+				}
+			}
 			removeBuffIDs(ar, cur, dueMS, 342211, 50353)
 			return
 		}

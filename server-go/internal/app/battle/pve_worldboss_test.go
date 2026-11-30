@@ -551,9 +551,10 @@ func TestStartPvEMatchSnapshotObjectsSkillsAndIntro(t *testing.T) {
 			t.Fatalf("expected Human=true on PvE player")
 		}
 		skillPkts = a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
-			Slot: 1,
-			DX:   int16(actor.Position.X + 100),
-			DY:   int16(actor.Position.Y),
+			SceneID: a.SceneID,
+			Slot:    1,
+			DX:      int16(actor.Position.X + 100),
+			DY:      int16(actor.Position.Y),
 		}), a.Clock.NowMillis())
 	}) {
 		t.Fatalf("Arena.Do failed")

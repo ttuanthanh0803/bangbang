@@ -164,3 +164,29 @@ test('path traversal is rejected', async () => {
   }
   assert.equal(calls.length, 0);
 });
+
+test('missing battle PNG and SWF return valid non-blocking empty fallbacks without R2 write', async () => {
+  const bucket = makeBucket();
+  const { run } = setup({
+    bucket,
+    fetcher: async () => new Response('no', { status: 404 }),
+  });
+
+  const pngRes = await run('/rez/zh_CN/tank/bullet/missing_bullet.png');
+  assert.equal(pngRes.status, 200);
+  assert.equal(pngRes.headers.get('X-Asset-Source'), 'empty-fallback');
+  assert.equal(pngRes.headers.get('Content-Type'), 'image/png');
+  const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+  assert.equal(pngBytes[0], 0x89);
+  assert.equal(pngBytes[1], 0x50);
+
+  const swfRes = await run('/rez/zh_CN/swf/skills/missing_blow.swf');
+  assert.equal(swfRes.status, 200);
+  assert.equal(swfRes.headers.get('X-Asset-Source'), 'empty-fallback');
+  assert.equal(swfRes.headers.get('Content-Type'), 'application/x-shockwave-flash');
+  const swfBytes = new Uint8Array(await swfRes.arrayBuffer());
+  assert.equal(swfBytes[0], 0x46); // 'F'
+  assert.equal(swfBytes[1], 0x57); // 'W'
+  assert.equal(swfBytes[2], 0x53); // 'S'
+  assert.equal(bucket.puts.length, 0);
+});

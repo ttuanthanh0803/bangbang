@@ -417,6 +417,9 @@ func ApplyTankSkin(
 			if !ok || tplType != 29 || tplTankID != int(tank.TankID) {
 				return errors.New("skin không thuộc tank này")
 			}
+			if IsSkinBlocked(int(tank.TankID), ext) {
+				return errors.New("skin này đang được bảo trì và tạm khóa sử dụng")
+			}
 			if !skinEffectSupported(cat, int(skinItem.TemplateID), int(tank.TankID), ext) {
 				return errors.New("skin này chưa được kiểm tra tài nguyên")
 			}
@@ -542,7 +545,6 @@ type tankSkinKey struct {
 }
 
 var approvedOverrideSkinItems = map[tankSkinKey]map[int]bool{
-	{10000008, 10142}:   {2900802: true, 2910002: true},
 	{10000107, 865}:     {2970211: true},
 	{10000094, 10689}:   {2909413: true},
 	{10000079, 10651}:   {2907913: true},
@@ -559,9 +561,15 @@ var approvedOverrideSkinItems = map[tankSkinKey]map[int]bool{
 }
 
 var blockedSkinExts = map[tankSkinKey]bool{
+	{10000008, 10142}: true,
 	{10000052, 10701}: true,
 	{10000074, 10701}: true,
 	{10000078, 10648}: true,
+}
+
+// IsSkinBlocked reports whether a (tankID, external) cosmetic exterior is temporarily locked from battle use.
+func IsSkinBlocked(tankID, external int) bool {
+	return external > 0 && blockedSkinExts[tankSkinKey{tankID: tankID, external: external}]
 }
 
 func grantTankLevelAwardSkinTx(
@@ -650,13 +658,10 @@ func isTankLevelAwardSkin(cat *gamedata.Catalog, templateID, tankID int) bool {
 }
 
 func skinEffectSupported(cat *gamedata.Catalog, templateID, tankID, external int) bool {
-	if external <= 0 {
+	if external <= 0 || IsSkinBlocked(tankID, external) {
 		return false
 	}
 	key := tankSkinKey{tankID: tankID, external: external}
-	if blockedSkinExts[key] {
-		return false
-	}
 	if allowed, ok := approvedOverrideSkinItems[key]; ok {
 		return allowed[templateID]
 	}

@@ -55,6 +55,12 @@ func EncodeFrame(msgID uint16, payload []byte) []byte {
 	return buf
 }
 
+// EncodeFrameSafe serializes msgID and payload into a standalone Sixcube wire frame,
+// returning ErrFrameTooLarge instead of panicking when the frame exceeds MaxFrameSize.
+func EncodeFrameSafe(msgID uint16, payload []byte) ([]byte, error) {
+	return AppendFrame(nil, msgID, payload)
+}
+
 // AppendFrame appends a Sixcube wire frame to dst and returns the extended slice.
 func AppendFrame(dst []byte, msgID uint16, payload []byte) ([]byte, error) {
 	totalLen := HeaderSize + len(payload)

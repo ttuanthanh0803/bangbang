@@ -200,3 +200,67 @@ func TestSkinGachaFramesTimedAndConvertE2E(t *testing.T) {
 		t.Fatalf("expected SkinFrameType=1 (qualities 2+5) after timed skin expired, got %d", tk.SkinFrameType)
 	}
 }
+
+func TestBlockedSkin10142MaintenanceLockAndCleanup(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedProfileForEconomy(t, ctx, pool, "spider_lock_u", 0, 10000, 0)
+	if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
+		ProfileID: prof.ProfileID, Ordinal: 1, Uuid: "spider-tank-1", TankID: 10000008, Level: 1,
+		ExtFlag: 2, ExternalID: 10142, OwnTime: 1700000000,
+	}); err != nil {
+		t.Fatalf("InsertGarageTank: %v", err)
+	}
+	if err := q.UpdateProfileSelectedTank(ctx, sqlcdb.UpdateProfileSelectedTankParams{
+		ProfileID: prof.ProfileID, SelectedTankUuid: "spider-tank-1", TankID: 10000008, TankLevel: 1, TankExt: 10142,
+	}); err != nil {
+		t.Fatalf("UpdateProfileSelectedTank: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: prof.ProfileID, Container: 6, Uuid: "spider-skin-2900802", TemplateID: 2900802,
+		ExtFlag: 1, Count: 1, LifeTime: 0, CreateTime: 1700000000, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem: %v", err)
+	}
+
+	// 1. C207 refuses to equip maintenance-locked skin 10142.
+	w207 := protocol.NewWriter(8 + len("spider-tank-1") + len("spider-skin-2900802"))
+	w207.WritePString("spider-tank-1")
+	w207.WritePString("spider-skin-2900802")
+	w207.WriteU8(0)
+	if eq := economy.ApplyTankSkin(ctx, pool, cat, clk, prof.ProfileID, w207.Bytes(), false); eq.ErrorMsg == "" {
+		t.Fatal("expected C207 to reject maintenance-locked skin 10142")
+	}
+
+	// 2. CleanupExpiredSkins clears already-equipped 10142 from tank and profile, while keeping skin in bag.
+	cleanFrames, err := economy.CleanupExpiredSkins(ctx, pool, cat, prof.ProfileID, clk.Now().Unix())
+	if err != nil {
+		t.Fatalf("CleanupExpiredSkins: %v", err)
+	}
+	if !hasFrameMsgID(cleanFrames, protocol.MsgSTankUpdate) {
+		t.Fatalf("expected S1151 tank update when clearing blocked skin")
+	}
+	tk, _ := q.GetGarageTankByUUID(ctx, sqlcdb.GetGarageTankByUUIDParams{ProfileID: prof.ProfileID, Uuid: "spider-tank-1"})
+	if tk.ExternalID != 0 {
+		t.Fatalf("garage tank ExternalID = %d, want 0", tk.ExternalID)
+	}
+	gotProf, _ := q.GetProfileByID(ctx, prof.ProfileID)
+	if gotProf.TankExt != 0 {
+		t.Fatalf("profile TankExt = %d, want 0", gotProf.TankExt)
+	}
+	items, _ := q.ListInventoryItemsByProfile(ctx, prof.ProfileID)
+	kept := false
+	for _, it := range items {
+		if it.Container == 6 && it.Uuid == "spider-skin-2900802" && it.Count > 0 {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("expected blocked skin item 2900802 to remain preserved in container 6")
+	}
+}

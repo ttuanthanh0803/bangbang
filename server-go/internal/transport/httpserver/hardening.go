@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/netutil"
 )
 
 const (
@@ -32,6 +34,7 @@ type HardeningConfig struct {
 	RateLimitBurst    int
 	DisableRateLimit  bool
 	TrustProxyHeaders bool
+	TrustedProxies    []netip.Prefix
 	Clock             clock.Clock
 	Pool              *pgxpool.Pool
 	ReadyCheck        func(ctx context.Context) error
@@ -230,6 +233,9 @@ func WrapWithHardening(next http.Handler, cfg HardeningConfig) http.Handler {
 
 		if limiter != nil {
 			ip := ClientIPWithProxy(r, cfg.TrustProxyHeaders)
+			if len(cfg.TrustedProxies) > 0 {
+				ip = netutil.ExtractHTTPClientIP(r, cfg.TrustedProxies)
+			}
 			if !limiter.allow(ip) {
 				cfg.Metrics.HTTPRateLimitedTotal.Add(1)
 				w.Header().Set("Retry-After", "1")

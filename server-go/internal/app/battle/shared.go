@@ -480,8 +480,11 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 				if actor.IsRobo {
 					return 30000
 				}
-				if actor.IsMapObject || actor.IsMapTurret || actor.IsSummon {
+				if actor.IsMapObject || actor.IsMapTurret || actor.IsSummon || actor.OwnerID != 0 {
 					return -1
+				}
+				if actor.IsNPC {
+					return actor.RespawnDelayMS
 				}
 				if modes.IsDeathModeMap(a.MapID) {
 					if actor.Human {
@@ -1006,13 +1009,12 @@ func populatePvPRewards(roomType uint8, rankedMatch, won bool, kills, assists in
 	}
 	out := base
 	if out.CharExp == 0 && out.TankExp == 0 && out.PvPCoin == 0 && len(out.Items) == 0 {
-		isRanked := rankedMatch || roomType == 9
+		out.Gold = 0
+		out.TankExp = 0
+		out.PvPCoin = 0
 		if won {
-			out.Gold = 0
 			out.Silver = 5000
 			out.CharExp = 360 + kills*20 + assists*10
-			out.TankExp = 0
-			out.PvPCoin = 0
 			out.Items = []protocol.AwardEntry{
 				{TemplateID: 3000051, Count: 100},
 				{TemplateID: 3000001, Count: 100},
@@ -1021,17 +1023,11 @@ func populatePvPRewards(roomType uint8, rankedMatch, won bool, kills, assists in
 				out.Items = append(out.Items, drop)
 			}
 		} else {
-			out.CharExp = 200 + kills*15 + assists*8
-			out.TankExp = 140 + kills*10 + assists*5
-			out.PvPCoin = 80 + kills*5
-			if isRanked {
-				out.PvPCoin = 100 + kills*5
-			}
+			out.Silver = 2500
+			out.CharExp = 180 + kills*10 + assists*5
 			out.Items = []protocol.AwardEntry{
-				{TemplateID: 4050011, Count: 5},
-				{TemplateID: 3000001, Count: 15},
-				{TemplateID: 3000051, Count: 15},
-				{TemplateID: 3800001, Count: 1},
+				{TemplateID: 3000051, Count: 50},
+				{TemplateID: 3000001, Count: 50},
 			}
 		}
 	}

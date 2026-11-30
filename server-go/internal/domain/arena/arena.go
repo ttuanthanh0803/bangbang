@@ -387,7 +387,7 @@ func (a *Arena) RegisterDeadline(deadlines ...*Deadline) {
 // AddActor inserts an actor into deterministic actor order and triggers OnSpawn.
 func (a *Arena) AddActor(actor *TankActor, nowMS int64) {
 	if actor != nil && !actor.IsNPC && actor.TankID > 0 && a.Catalog != nil && (actor.BasicSkillID == 0 || actor.BasicSkillID == 1000001) {
-		if row, err := a.Catalog.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(actor.TankID)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(actor.TankID)}); err == nil {
 			if nb, convErr := strconv.Atoi(row["nBullet"]); convErr == nil && nb > 0 {
 				actor.BasicSkillID = nb
 			}
@@ -516,7 +516,7 @@ func (a *Arena) TeamVisible(actor, target *TankActor, nowMS int64) bool {
 	if invisible && !revealed {
 		return false
 	}
-	for _, scout := range a.actors.Values() {
+	for _, scout := range a.actors.ValuesView() {
 		if !scout.Alive || scout.Camp != actor.Camp || scout.IsNPC {
 			continue
 		}
@@ -560,6 +560,12 @@ func (a *Arena) ActorsInOrder() []*TankActor {
 	return a.actors.Values()
 }
 
+// ActorsView returns the internal actor slice directly without cloning for read-only iteration.
+// Callers MUST NOT mutate the slice or spawn/remove actors during iteration.
+func (a *Arena) ActorsView() []*TankActor {
+	return a.actors.ValuesView()
+}
+
 // SpawnSummon creates a temporary summon or NPC actor with an ObjectTypeRobo ID.
 func (a *Arena) SpawnSummon(owner *TankActor, cfg SummonConfig, nowMS int64) (*TankActor, error) {
 	if a.Catalog == nil {
@@ -586,18 +592,19 @@ func (a *Arena) SpawnSummon(owner *TankActor, cfg SummonConfig, nowMS int64) (*T
 		ownerID = owner.ID
 	}
 	actor := NewTankActor(TankActorConfig{
-		ID:           id,
-		Name:         cfg.Name,
-		TankID:       cfg.TankID,
-		TankLevel:    level,
-		TankStrength: cfg.Strength,
-		Camp:         camp,
-		IsSummon:     !cfg.IsNPC,
-		IsNPC:        cfg.IsNPC,
-		OwnerID:      ownerID,
-		Position:     cfg.Position,
-		Stats:        stats,
-		Behavior:     cfg.Behavior,
+		ID:             id,
+		Name:           cfg.Name,
+		TankID:         cfg.TankID,
+		TankLevel:      level,
+		TankStrength:   cfg.Strength,
+		Camp:           camp,
+		IsSummon:       true,
+		IsNPC:          cfg.IsNPC,
+		OwnerID:        ownerID,
+		Position:       cfg.Position,
+		RespawnDelayMS: -1,
+		Stats:          stats,
+		Behavior:       cfg.Behavior,
 	})
 	a.AddActor(actor, nowMS)
 	if cfg.DurationMS > 0 {
@@ -625,12 +632,34 @@ func (a *Arena) WaterWallRects(nowMS int64) []geometry.Rect {
 
 // ClipMotion constrains dest inside map bounds, temporary water walls, and static obstacle clearances.
 func (a *Arena) ClipMotion(start, dest geometry.Point, nowMS int64) geometry.IntPoint {
+	return a.clipMotionWithWaterMode(start, dest, nowMS, false)
+}
+
+// ClipDashMotion allows dashes that ignore obstacles to pass through temporary water walls
+// while still preventing the endpoint from landing inside walls or water walls.
+func (a *Arena) ClipDashMotion(start, dest geometry.Point, nowMS int64) geometry.IntPoint {
+	return a.clipMotionWithWaterMode(start, dest, nowMS, true)
+}
+
+func (a *Arena) clipMotionWithWaterMode(start, dest geometry.Point, nowMS int64, allowPassWater bool) geometry.IntPoint {
 	clipped := a.Map.ClipTankMotion(start, dest)
 	water := a.WaterWallRects(nowMS)
-	if hit, ok := geometry.RectContact(start, geometry.Point{X: float64(clipped.X), Y: float64(clipped.Y)}, water, geometry.TankMoveHalf-0.001); ok {
-		frac := math.Max(0, hit-0.0001)
-		p := geometry.PointAt(start, geometry.Point{X: float64(clipped.X), Y: float64(clipped.Y)}, frac)
-		clipped = geometry.IntPoint{X: int(pycompat.Round(p.X)), Y: int(pycompat.Round(p.Y))}
+	if len(water) > 0 {
+		clippedPt := geometry.Point{X: float64(clipped.X), Y: float64(clipped.Y)}
+		hitStart := start
+		if allowPassWater {
+			hitStart = clippedPt
+		}
+		if hit, ok := geometry.RectContact(hitStart, clippedPt, water, geometry.TankMoveHalf-0.001); ok {
+			if allowPassWater {
+				if rayHit, ok2 := geometry.RectContact(start, clippedPt, water, geometry.TankMoveHalf-0.001); ok2 {
+					hit = rayHit
+				}
+			}
+			frac := math.Max(0, hit-0.0001)
+			p := geometry.PointAt(start, clippedPt, frac)
+			clipped = geometry.IntPoint{X: int(pycompat.Round(p.X)), Y: int(pycompat.Round(p.Y))}
+		}
 	}
 	clampedStart := a.Map.ClampTankPosition(start)
 	return a.Map.ClearTankLanding(
@@ -1046,7 +1075,7 @@ func (a *Arena) evaluateMatchEnd(nowMS int64) {
 	winnerCamp := 0
 	if a.KillTarget > 0 && a.matchEndHook == nil {
 		campKills := [3]int{}
-		for _, actor := range a.actors.Values() {
+		for _, actor := range a.actors.ValuesView() {
 			if actor.Camp == 1 || actor.Camp == 2 {
 				campKills[actor.Camp] += actor.Kills
 			}
@@ -1072,7 +1101,7 @@ func (a *Arena) evaluateMatchEnd(nowMS int64) {
 
 func (a *Arena) leadingCampByKills() int {
 	campKills := [3]int{}
-	for _, actor := range a.actors.Values() {
+	for _, actor := range a.actors.ValuesView() {
 		if actor.Camp == 1 || actor.Camp == 2 {
 			campKills[actor.Camp] += actor.Kills
 		}
@@ -1311,6 +1340,14 @@ func (a *Arena) Start(ctx context.Context) (stop func()) {
 					a.onPanic(a.MatchID, r, stack)
 				}
 				a.finishMatch(0, nowMS, true)
+			} else if !a.finished {
+				nowMS := a.lastStepMS
+				if a.Clock != nil {
+					if clkMS := a.Clock.NowMillis(); clkMS > nowMS {
+						nowMS = clkMS
+					}
+				}
+				a.finishMatch(0, nowMS, false)
 			}
 		}()
 

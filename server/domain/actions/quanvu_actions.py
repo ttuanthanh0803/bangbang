@@ -44,9 +44,18 @@ class QuanVuActions(TankActions):
         self.r_count = int(self.skills[331221]['iStackCount'])
         self.r_next_charge = 0
         self.dash_id = 0
+        self.dash_raw = D(0)
+        self.dash_generation = 0
 
     def damage_bonus(self, target):
         return 1 + (D(self.buffs[331102]['fEffectValA']) if target.hp * 2 < target.max_hp else D(0))
+
+    def projectile_targetable(self, flight, target, now):
+        if not super().projectile_targetable(flight, target, now):
+            return False
+        if flight.get('kind') == 'dash':
+            return not target.info.get('npc_template') and not target.info.get('map_object')
+        return True
 
     def on_death(self):
         self.e_second_until = 0
@@ -55,7 +64,7 @@ class QuanVuActions(TankActions):
     def on_dash_hit(self, position, target, now):
         # Damage contact can be inside a narrow map NPC. Resolve the full
         # 72px body from the original dash start, not the last 20ms segment.
-        position = self.stop_position(now, position)
+        position = self.stop_position(now, position, allow_pass_water=True)
         self.position, self.motion, self.forced_until = position, None, now
         packets = [
             stop_move(self.scene_id, self.id, position),
@@ -65,6 +74,30 @@ class QuanVuActions(TankActions):
         ]
         if target.alive:
             packets.extend(self._buff(331204, now, target.id))
+        if self.arena.pk and self.arena.pk['finished']:
+            return packets
+        aoe_range = int(self.effects[331203].get('iRange1') or 168)
+        for other in list(self.arena.actors.values()):
+            if (
+                other.id == target.id
+                or not other.alive
+                or other.camp == self.camp
+                or not other.is_area_targetable()
+                or math.dist(position, other.position_at(now)) > aoe_range
+            ):
+                continue
+            packets.extend(
+                self.damage(
+                    self.dash_raw,
+                    now,
+                    target=other,
+                    source_generation=self.dash_generation,
+                )[0]
+            )
+            if self.arena.pk and self.arena.pk['finished']:
+                break
+            if other.alive:
+                packets.extend(self._buff(331204, now, other.id))
         return packets
 
     def _cooldown(self, slot: int, changed=False):
@@ -83,23 +116,64 @@ class QuanVuActions(TankActions):
             (1579, body) if changed and self.id == 1 else (1572, body + struct.pack('<I', self.id))
         )
 
+    def _knockback_space_target(self, target, push_origin, fallback_origin, now):
+        if not target.alive or target.cc_immune(now):
+            return []
+        current = target.position_at(now)
+        origin = target.stop_position(now)
+        distance = math.dist(push_origin, origin)
+        if distance == 0 and push_origin != fallback_origin:
+            push_origin = fallback_origin
+            distance = math.dist(push_origin, origin)
+        if not distance:
+            return []
+        packets = []
+        # Finish the victim's previous dash before replacing its motion.
+        if origin != current:
+            target.position, target.motion = origin, None
+        packets.extend(target.interrupt(now))
+        if origin != current:
+            packets.append(stop_move(target.scene_id, target.id, origin))
+        effect = self.effects[331303]
+        dest = point_at(push_origin, origin, 1 + int(effect['nEffectValB']) / distance)
+        wall = self.arena.geometry.wall_contact(origin, dest, TANK_CONTACT_RADIUS)
+        if wall is not None:
+            dest = point_at(origin, dest, max(0, wall - 0.001))
+        dest = tuple(round(x) for x in dest)
+        speed = int(effect['fEffectVal'])
+        duration = target._set_motion(origin, dest, speed, now, kind=3)
+        dest = target.motion[1]
+        target.forced_until = now + duration
+        packets.append(scene(moves=(self._move_event(dest, speed, 3, target.id),)))
+        return packets
+
     def _space_hit(self, start, now, victim=None):
         victim = victim or self.enemy
+        victim_pos = victim.position_at(now)
         bot = victim.info
         threshold = D(self.effects[331301]['fEffectVal'])
         execute = victim.hp <= victim.max_hp * threshold
+        is_tank = not bot.get('npc_template') and not bot.get('map_object')
+        can_execute = (
+            execute
+            and is_tank
+            and not bot.get('execute_immune')
+            and D(bot.get('death_floor', 0)) == 0
+            and not victim.has_buff(359301, now)
+        )
         packets = []
-        if execute:
+        execute_rescued = False
+        if can_execute:
             # General damage immunity is NOT execute immunity (V1 D07).
-            if not bot.get('execute_immune') and D(bot.get('death_floor', 0)) == 0:
-                victim.damage_credit = (self.id, self.generation)
-                try:
-                    packets.extend(victim.commit_hp(0, now))
-                finally:
-                    victim.damage_credit = None
-                if victim.alive:
-                    # Ghost's first lethal hit changes form, not a successful kill.
-                    return packets
+            victim.damage_credit = (self.id, self.generation)
+            try:
+                packets.extend(victim.commit_hp(0, now))
+            finally:
+                victim.damage_credit = None
+            if victim.alive:
+                # Ghost's first lethal hit changes form, not a successful kill.
+                execute_rescued = True
+            else:
                 # Original passive presentation: skill331101 -> exhibit568 ->
                 # qinglongzhihun.swf + longyin.mp3. Resetting HP/CD alone never
                 # tells EffectLayer to play this successful-execute feedback.
@@ -128,28 +202,23 @@ class QuanVuActions(TankActions):
             )
         if self.arena.pk and self.arena.pk['finished']:
             return packets
-        if victim.alive and not victim.cc_immune(now):
-            current = victim.position_at(now)
-            origin = victim.stop_position(now)
-            distance = math.dist(start, origin)
-            if distance:
-                # Finish the victim's previous dash before replacing its motion.
-                if origin != current:
-                    victim.position, victim.motion = origin, None
-                packets.extend(victim.interrupt(now))
-                if origin != current:
-                    packets.append(stop_move(victim.scene_id, victim.id, origin))
-                effect = self.effects[331303]
-                dest = point_at(start, origin, 1 + int(effect['nEffectValB']) / distance)
-                wall = self.arena.geometry.wall_contact(origin, dest, TANK_CONTACT_RADIUS)
-                if wall is not None:
-                    dest = point_at(origin, dest, max(0, wall - 0.001))
-                dest = tuple(round(x) for x in dest)
-                speed = int(effect['fEffectVal'])
-                duration = victim._set_motion(origin, dest, speed, now, kind=3)
-                dest = victim.motion[1]
-                victim.forced_until = now + duration
-                packets.append(scene(moves=(self._move_event(dest, speed, 3, victim.id),)))
+        if victim.alive and not execute_rescued:
+            packets.extend(self._knockback_space_target(victim, start, start, now))
+        aoe_range = int(self.effects[331302]['iRange1'])
+        aoe_raw = self.combat_stat('iAttack', now) * D(self.effects[331302]['fAddVal'])
+        for other in list(self.arena.actors.values()):
+            if (
+                other.id == victim.id
+                or not other.alive
+                or other.camp == self.camp
+                or not other.is_area_targetable()
+                or math.dist(victim_pos, other.position_at(now)) > aoe_range
+            ):
+                continue
+            packets.extend(self.damage(aoe_raw, now, target=other)[0])
+            if self.arena.pk and self.arena.pk['finished']:
+                return packets
+            packets.extend(self._knockback_space_target(other, victim_pos, start, now))
         return packets
 
     def update(self, now):
@@ -207,6 +276,7 @@ class QuanVuActions(TankActions):
             dest = self.blink_destination(start, dest)
             self.dash_id += 1  # Cancel an unfinished E1 flight if E2 interrupts it.
             self.e_second_until = 0
+            self.cooldowns[1] = now + self.skill_cooldown(int(self.skills[331211]['iCoolTime']), 1)
             self.position, self.motion, self.forced_until = dest, None, 0
             packets.extend(
                 (
@@ -243,7 +313,7 @@ class QuanVuActions(TankActions):
             dest = tuple(round(a + (b - a) * length / distance) for a, b in zip(start, dest))
             # Description explicitly allows E's dash through map obstructions.
             speed = int(float(self.dash_effect['fEffectVal']))
-            duration = self._set_motion(start, dest, speed, now, kind=3)
+            duration = self._set_motion(start, dest, speed, now, kind=3, allow_pass_water=True)
             dest = self.motion[1]
             self.forced_until = now + duration
             self.cooldowns[1] = now + self.skill_cooldown(int(self.skills[331201]['iCoolTime']), 1)
@@ -258,13 +328,15 @@ class QuanVuActions(TankActions):
             packets.extend(self._buff(331206, now))
             packets.append(self._cooldown(1, changed=True))
             self.dash_id += 1
+            self.dash_raw = self.combat_stat('iAttack', now) * D(self.effects[331203]['fAddVal'])
+            self.dash_generation = self.generation
             self._launch(
                 'dash',
                 self.dash_id,
                 start,
                 dest,
                 duration,
-                self.combat_stat('iAttack', now) * D(self.effects[331203]['fAddVal']),
+                self.dash_raw,
                 now,
             )
         elif slot == 10:
@@ -283,6 +355,7 @@ class QuanVuActions(TankActions):
                 )
             )
             any_damage = False
+            tank_hits = 0
             for victim in list(self.arena.actors.values()):
                 if not (
                     victim.alive
@@ -296,18 +369,22 @@ class QuanVuActions(TankActions):
                     self.combat_stat('iAttack', now) * D(self.effects[331221]['fAddVal']),
                     now,
                     target=victim,
+                    include_shield=True,
                 )
                 packets.extend(hit_packets)
                 any_damage |= damaged
+                if damaged and not victim.info.get('npc_template') and not victim.info.get('map_object'):
+                    tank_hits += 1
                 if victim.alive:
                     packets.extend(self._buff(331222, now, victim.id))
-            if any_damage:
+            if tank_hits > 0:
                 self.cooldowns[1] = (
-                    max(now, self.cooldowns[1] - 1000)
+                    max(now, self.cooldowns[1] - 1000 * tank_hits)
                     if self.cooldowns[1] > now
                     else self.cooldowns[1]
                 )
                 packets.append(self._cooldown(1))
+            if any_damage:
                 packets.extend(self._buff(331224, now))
         elif slot == 2:
             self.cooldowns[2] = now + self.skill_cooldown(int(self.skills[331301]['iCoolTime']), 2)

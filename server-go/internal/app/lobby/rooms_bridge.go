@@ -245,20 +245,23 @@ func (s *Service) ensureRegistered(ctx context.Context, profileID int64, cs *ses
 
 func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap LobbySnapshot) rooms.PeerProfile {
 	p := snap.Profile
-	ext := int(p.TankExt)
-	if ext == 0 {
-		ext = s.lookupTankExternal(int(p.TankID), int(p.TankLevel))
-	}
+	ext := s.effectiveTankExternal(int(p.TankID), int(p.TankLevel), int(p.TankExt))
 	elo := ranked.InitialRating
 	eloSection := 1
+	if snap.ELO > 0 && snap.ELOSection > 0 {
+		elo = snap.ELO
+		eloSection = snap.ELOSection
+	}
 	boosterAtk := 0
 	var btBrief economy.ActiveBoosterBrief
 	var guildBuffs []uint32
 	var commandSkill uint32
 	if s.pool != nil {
-		if brief, err := battle.GetRankBrief(ctx, s.pool, profileID, s.clk.Now().Unix()); err == nil {
-			elo = brief.Rating
-			eloSection = brief.Section.ID
+		if snap.ELO <= 0 || snap.ELOSection <= 0 {
+			if brief, err := battle.GetRankBrief(ctx, s.pool, profileID, s.clk.Now().Unix()); err == nil {
+				elo = brief.Rating
+				eloSection = brief.Section.ID
+			}
 		}
 		if b, err := economy.GetActiveBoosterBrief(ctx, sqlcdb.New(s.pool), s.catalog, profileID); err == nil {
 			btBrief = b
@@ -311,6 +314,13 @@ func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap Lo
 	}
 }
 
+func (s *Service) effectiveTankExternal(tankID, level, rawExt int) int {
+	if rawExt == 0 || economy.IsSkinBlocked(tankID, rawExt) {
+		return s.lookupTankExternal(tankID, level)
+	}
+	return rawExt
+}
+
 func (s *Service) lookupTankExternal(tankID, level int) int {
 	if s.catalog == nil || tankID <= 0 {
 		return 0
@@ -329,6 +339,11 @@ func (s *Service) lookupTankExternal(tankID, level int) int {
 	return v
 }
 
+const (
+	maxHallDisplayRooms        = 300
+	maxHallDisplayPayloadBytes = 60000
+)
+
 func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) error {
 	reqType := uint8(0)
 	site := int32(0)
@@ -343,10 +358,14 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 		respType = 1
 	}
 	if s.roomHub == nil {
-		return cs.Send(protocol.EncodeHallDisplayList(nil, nil, site, respType))
+		frame, err := protocol.EncodeHallDisplayListSafe(nil, nil, site, respType)
+		if err != nil {
+			return nil
+		}
+		return cs.Send(frame)
 	}
 	waiting := s.roomHub.ListRooms()
-	items := make([][]byte, 0, len(waiting))
+	filtered := make([]rooms.RoomView, 0, len(waiting))
 	for _, r := range waiting {
 		if reqType == 1 && r.RoomType != 1 {
 			continue
@@ -357,6 +376,32 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 		if reqType == 3 && r.RoomType != 3 {
 			continue
 		}
+		filtered = append(filtered, r)
+	}
+	slices.SortStableFunc(filtered, func(a, b rooms.RoomView) int {
+		aOpen := a.HumanCount < a.MaxPlayers
+		bOpen := b.HumanCount < b.MaxPlayers
+		if aOpen != bOpen {
+			if aOpen {
+				return -1
+			}
+			return 1
+		}
+		if a.HasPassword != b.HasPassword {
+			if !a.HasPassword {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.RoomID, b.RoomID)
+	})
+	if len(filtered) > maxHallDisplayRooms {
+		filtered = filtered[:maxHallDisplayRooms]
+	}
+
+	items := make([][]byte, 0, len(filtered))
+	payloadBytes := 9 // 2B room count + 2B scene count + 4B site + 1B roomType
+	for _, r := range filtered {
 		maxNum := uint32(r.MaxPlayers)
 		if maxNum == 0 {
 			maxNum = 10
@@ -365,7 +410,7 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 		if r.HasPassword {
 			isValidate = 1
 		}
-		items = append(items, protocol.SerializeRoomInfo(protocol.RoomInfo{
+		raw := protocol.SerializeRoomInfo(protocol.RoomInfo{
 			RoomID:     r.RoomID,
 			Num:        uint32(r.HumanCount),
 			MaxNum:     maxNum,
@@ -375,9 +420,19 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 			IsValidate: isValidate,
 			RoomType:   uint8(r.RoomType),
 			Name:       r.Name,
-		}))
+		})
+		if payloadBytes+len(raw) > maxHallDisplayPayloadBytes {
+			break
+		}
+		payloadBytes += len(raw)
+		items = append(items, raw)
 	}
-	return cs.Send(protocol.EncodeHallDisplayList(items, nil, site, respType))
+	frame, err := protocol.EncodeHallDisplayListSafe(items, nil, site, respType)
+	if err != nil {
+		s.logger.Warn("encode S1724 hall display failed", slog.Any("err", err), slog.Int("rooms", len(items)))
+		return nil
+	}
+	return cs.Send(frame)
 }
 
 func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession, profileID int64, f protocol.Frame) error {
@@ -427,10 +482,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if chosenTank == nil || !s.supportedTanks[int(chosenTank.TankID)] {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Hãy chọn xe đang sở hữu trong kho."))
 		}
-		ext := int(chosenTank.ExternalID)
-		if ext == 0 {
-			ext = s.lookupTankExternal(int(chosenTank.TankID), int(chosenTank.Level))
-		}
+		ext := s.effectiveTankExternal(int(chosenTank.TankID), int(chosenTank.Level), int(chosenTank.ExternalID))
 		if err := q.UpdateProfileSelectedTank(ctx, sqlcdb.UpdateProfileSelectedTankParams{
 			ProfileID:        profileID,
 			SelectedTankUuid: chosenTank.Uuid,
@@ -491,13 +543,26 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		} else if req.Action == "rank_queue" {
 			s.refreshPeerProfile(ctx, profileID, gen)
 		}
+		s.markRoomsV1Subscribed(cs)
 		reply, cmdErr := s.roomHub.Command(profileID, gen, req, createCfg, createBots, addBot)
 		if cmdErr != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), cmdErr.Error()))
 		}
 		frame, encErr := rooms.EncodeRoomsV1Reply(reply)
 		if encErr != nil {
-			return encErr
+			s.logger.Warn("encode S60007 reply failed", slog.Int64("profile_id", profileID), slog.String("action", req.Action), slog.Any("err", encErr))
+			fallback := rooms.RoomsV1Reply{
+				V:            rooms.RoomsV1Version,
+				RequestID:    req.RequestID,
+				Action:       req.Action,
+				OK:           false,
+				ServerTimeMS: s.clk.NowMillis(),
+				Error:        &rooms.RoomError{Code: "reply_too_large", Message: "Phản hồi phòng vượt giới hạn kích thước."},
+			}
+			if fbFrame, fbErr := rooms.EncodeRoomsV1Reply(fallback); fbErr == nil {
+				_ = cs.Send(fbFrame)
+			}
+			return nil
 		}
 		if err := cs.Send(frame); err != nil {
 			return err
@@ -505,6 +570,12 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		switch req.Action {
 		case "leave", "ready", "team", "rank_queue", "create", "join":
 			s.clearPostBattleScene(profileID)
+		}
+		if reply.OK {
+			switch req.Action {
+			case "create", "join", "accept", "rank_queue":
+				s.setHallWatcher(profileID, false)
+			}
 		}
 		if req.Action == "rank_queue" {
 			s.tryMatchRankGroups(ctx)
@@ -634,6 +705,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if _, err := s.roomHub.Create(profileID, gen, cfg, specs); err != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
 		}
+		s.setHallWatcher(profileID, false)
 		s.flushRoomEvents(0)
 		return nil
 
@@ -742,6 +814,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 				}
 			}
 		}
+		s.setHallWatcher(profileID, false)
 		s.flushRoomEvents(0)
 		return nil
 
@@ -963,6 +1036,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			if err := s.roomHub.EnqueueRank(profileID, gen); err != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
 			}
+			s.setHallWatcher(profileID, false)
 			_ = cs.Send(protocol.EncodeStartMatch(0, protocol.PoolTypeLadder, 5, 1))
 			s.tryMatchRankGroups(ctx)
 			s.flushRoomEvents(0)
@@ -986,6 +1060,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			}
 			startPkt := protocol.EncodeStartMatch(0, protocol.PoolTypeCommon, 2, uint32(len(memberIDs)))
 			for _, pid := range memberIDs {
+				s.setHallWatcher(pid, false)
 				s.sendRawToPeer(pid, startPkt)
 			}
 			s.tryMatchPvPGroups(ctx)
@@ -1004,6 +1079,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if _, bErr := s.roomHub.BeginSelection(profileID, gen); bErr != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), bErr.Error()))
 		}
+		s.setHallWatcher(profileID, false)
 		s.flushRoomEvents(0)
 		return nil
 
@@ -1088,6 +1164,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if oErr != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), oErr.Error()))
 		}
+		s.setHallWatcher(profileID, false)
 		if rd.View.Phase == rooms.PhaseBattle && rd.SceneID != 0 {
 			s.sendStartGameFor(cs, profileID, rd)
 		}
@@ -1106,6 +1183,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if !ok {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Trận đấu đã kết thúc hoặc không tồn tại."))
 		}
+		s.setHallWatcher(profileID, false)
 		return s.sendFrames(cs, snap.Frames)
 
 	case protocol.MsgCPlayerList:
@@ -1298,6 +1376,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 					if postInfo.roomType == 9 {
 						s.refreshPeerProfile(ctx, profileID, gen)
 						if err := s.roomHub.EnqueueRank(profileID, gen); err == nil {
+							s.setHallWatcher(profileID, false)
 							_ = cs.Send(protocol.EncodeStartMatch(0, protocol.PoolTypeLadder, 5, 1))
 							s.tryMatchRankGroups(ctx)
 							s.flushRoomEvents(0)
@@ -1307,6 +1386,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 						if memberIDs, err := s.roomHub.EnqueuePvP(profileID, gen); err == nil {
 							startPkt := protocol.EncodeStartMatch(0, protocol.PoolTypeCommon, 2, uint32(len(memberIDs)))
 							for _, pid := range memberIDs {
+								s.setHallWatcher(pid, false)
 								s.sendRawToPeer(pid, startPkt)
 							}
 							s.tryMatchPvPGroups(ctx)
@@ -1352,6 +1432,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 				if exitType == 1 && wasRanked {
 					s.refreshPeerProfile(ctx, profileID, gen)
 					if err := s.roomHub.EnqueueRank(profileID, gen); err == nil {
+						s.setHallWatcher(profileID, false)
 						_ = cs.Send(protocol.EncodeStartMatch(0, protocol.PoolTypeLadder, 5, 1))
 						s.tryMatchRankGroups(ctx)
 						s.flushRoomEvents(0)
@@ -1361,6 +1442,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 					if memberIDs, err := s.roomHub.EnqueuePvP(profileID, gen); err == nil {
 						startPkt := protocol.EncodeStartMatch(0, protocol.PoolTypeCommon, 2, uint32(len(memberIDs)))
 						for _, pid := range memberIDs {
+							s.setHallWatcher(pid, false)
 							s.sendRawToPeer(pid, startPkt)
 						}
 						s.tryMatchPvPGroups(ctx)
@@ -1462,9 +1544,14 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			if postInfo, inPost := s.getPostBattleInfo(profileID); inPost && postInfo.sceneID == sceneID {
 				return nil
 			}
+			s.logger.Warn("C605 ReportLoadProgress failed", slog.Int64("profile_id", profileID), slog.Uint64("scene_id", uint64(sceneID)), slog.Uint64("progress", uint64(progress)), slog.Any("err", pErr))
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), pErr.Error()))
 		}
+		s.logger.Debug("C605 load progress", slog.Int64("profile_id", profileID), slog.Uint64("scene_id", uint64(sceneID)), slog.Uint64("progress", uint64(progress)))
 		ratePkt := protocol.EncodeLoadedRate(uint32(profileID), delay, progress)
+		for _, b := range rd.Bots {
+			ratePkt = append(ratePkt, protocol.EncodeLoadedRate(uint32(b.AccountID), 10, 100)...)
+		}
 		for _, m := range rd.Members {
 			if m.Connected {
 				s.sendRawToPeer(m.ProfileID, ratePkt)
@@ -1850,12 +1937,17 @@ func (s *Service) flushRoomEvents(skipDirectJSONFor int64) {
 }
 
 func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftFor int64) {
-	peers := s.allPeerSessions()
-	for _, p := range peers {
-		events, err := s.roomHub.DrainEvents(p.profileID, p.gen, rooms.MaxPeerEvents)
-		if err != nil || len(events) == 0 {
+	if s.roomHub == nil {
+		return
+	}
+	batches := s.roomHub.DrainDirtyEvents(rooms.MaxPeerEvents)
+	for _, batch := range batches {
+		cs, gen := s.peerSessionAndGen(batch.ProfileID)
+		if cs == nil || gen != batch.Generation {
 			continue
 		}
+		pid := batch.ProfileID
+		events := batch.Events
 		sendV1Snapshot := false
 		sentEnterRoom := false
 		sentSelectionPair := false
@@ -1868,45 +1960,45 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				sendV1Snapshot = true
 			case "resync_required":
 				sendV1Snapshot = true
-				if rd, ok := s.roomHub.RoomFor(p.profileID); ok {
+				if rd, ok := s.roomHub.RoomFor(pid); ok {
 					switch rd.View.Phase {
 					case rooms.PhaseWaiting:
-						if _, inPostBattle := s.getPostBattleScene(p.profileID); !inPostBattle && !sentEnterRoom {
-							s.sendEnterRoomOK(p.cs, rd)
+						if _, inPostBattle := s.getPostBattleScene(pid); !inPostBattle && !sentEnterRoom {
+							s.sendEnterRoomOK(cs, rd)
 							sentEnterRoom = true
 						}
 					case rooms.PhaseSelecting:
 						if !sentSelectionPair {
-							s.sendPrebattlePair(p.cs, rd)
+							s.sendPrebattlePair(cs, rd)
 							sentSelectionPair = true
 						}
 					case rooms.PhaseLoading, rooms.PhaseBattle:
 						if !sentStartGame {
-							s.sendStartGameFor(p.cs, p.profileID, rd)
+							s.sendStartGameFor(cs, pid, rd)
 							sentStartGame = true
 						}
 					}
 				}
 			case "room_changed":
 				sendV1Snapshot = true
-				if _, inPostBattle := s.getPostBattleScene(p.profileID); !inPostBattle {
-					if rd, ok := s.roomHub.RoomFor(p.profileID); ok && rd.View.Phase == rooms.PhaseWaiting {
-						s.sendRoomDeltaNotify(p.cs, p.profileID, rd, ev)
+				if _, inPostBattle := s.getPostBattleScene(pid); !inPostBattle {
+					if rd, ok := s.roomHub.RoomFor(pid); ok && rd.View.Phase == rooms.PhaseWaiting {
+						s.sendRoomDeltaNotify(cs, pid, rd, ev)
 						if !sentEnterRoom {
-							s.sendEnterRoomOK(p.cs, rd)
+							s.sendEnterRoomOK(cs, rd)
 							sentEnterRoom = true
 						}
 					}
 				}
 			case "peer_reconnected":
 				sendV1Snapshot = true
-				if ev.AccountID == p.profileID {
-					if rd, ok := s.roomHub.RoomFor(p.profileID); ok {
+				if ev.AccountID == pid {
+					if rd, ok := s.roomHub.RoomFor(pid); ok {
 						if rd.View.Phase == rooms.PhaseSelecting && !sentSelectionPair {
-							s.sendPrebattlePair(p.cs, rd)
+							s.sendPrebattlePair(cs, rd)
 							sentSelectionPair = true
 						} else if rd.View.Phase == rooms.PhaseLoading && !sentStartGame {
-							s.sendStartGameFor(p.cs, p.profileID, rd)
+							s.sendStartGameFor(cs, pid, rd)
 							sentStartGame = true
 						}
 					}
@@ -1914,32 +2006,34 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 			case "selection_cancelled":
 				sendV1Snapshot = true
 				if !sentReturnLobby {
-					_ = p.cs.Send(protocol.EncodeReturnLobby())
+					_ = cs.Send(protocol.EncodeReturnLobby())
 					sentReturnLobby = true
 				}
 			case "pvp_queue_cancelled":
-				_ = p.cs.Send(protocol.EncodeStopMatch())
+				_ = cs.Send(protocol.EncodeStopMatch())
 			case "selection_started":
-				s.clearPostBattleScene(p.profileID)
+				s.clearPostBattleScene(pid)
+				s.setHallWatcher(pid, false)
 				sendV1Snapshot = true
-				if rd, ok := s.roomHub.RoomFor(p.profileID); ok && rd.View.Phase == rooms.PhaseSelecting && !sentSelectionPair {
+				if rd, ok := s.roomHub.RoomFor(pid); ok && rd.View.Phase == rooms.PhaseSelecting && !sentSelectionPair {
 					if rd.View.Ranked || rd.View.RoomType == 2 {
-						_ = p.cs.Send(protocol.EncodeStopMatch())
+						_ = cs.Send(protocol.EncodeStopMatch())
 					}
-					s.sendPrebattlePair(p.cs, rd)
+					s.sendPrebattlePair(cs, rd)
 					sentSelectionPair = true
 				}
 			case "loading_started":
-				s.clearPostBattleScene(p.profileID)
+				s.clearPostBattleScene(pid)
+				s.setHallWatcher(pid, false)
 				sendV1Snapshot = true
-				if rd, ok := s.roomHub.RoomFor(p.profileID); ok && (rd.View.Phase == rooms.PhaseLoading || rd.View.Phase == rooms.PhaseBattle) && !sentStartGame {
-					s.sendStartGameFor(p.cs, p.profileID, rd)
+				if rd, ok := s.roomHub.RoomFor(pid); ok && (rd.View.Phase == rooms.PhaseLoading || rd.View.Phase == rooms.PhaseBattle) && !sentStartGame {
+					s.sendStartGameFor(cs, pid, rd)
 					sentStartGame = true
 				}
 			case "room_left":
 				sendV1Snapshot = true
-				postScene, wasPost := s.popPostBattleScene(p.profileID)
-				if p.profileID == skipRoomLeftFor {
+				postScene, wasPost := s.popPostBattleScene(pid)
+				if pid == skipRoomLeftFor {
 					continue
 				}
 				op := uint8(1)
@@ -1948,21 +2042,23 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				}
 				actor := ev.AccountID
 				if actor == 0 {
-					actor = p.profileID
+					actor = pid
 				}
 				leaveScene := ev.RoomID
 				if wasPost && postScene != 0 {
 					leaveScene = postScene
 				}
-				_ = p.cs.Send(protocol.EncodeLeaveBattle(leaveScene, uint32(p.profileID)))
-				_ = p.cs.Send(protocol.EncodeRoomOp(op, uint32(actor), uint32(p.profileID)))
+				_ = cs.Send(protocol.EncodeLeaveBattle(leaveScene, uint32(pid)))
+				_ = cs.Send(protocol.EncodeRoomOp(op, uint32(actor), uint32(pid)))
 			}
 		}
 
-		if sendV1Snapshot && p.profileID != skipDirectJSONFor {
-			if snap, sErr := s.roomHub.Snapshot(p.profileID, p.gen, "", "changed"); sErr == nil {
-				if frame, eErr := rooms.EncodeRoomsV1Reply(snap); eErr == nil {
-					_ = p.cs.Send(frame)
+		if sendV1Snapshot && pid != skipDirectJSONFor && s.isRoomsV1Subscribed(cs) {
+			if snap, sErr := s.roomHub.Snapshot(pid, gen, "", "changed"); sErr == nil {
+				if frame, eErr := rooms.EncodeRoomsV1Reply(snap); eErr != nil {
+					s.logger.Warn("encode S60007 push failed", slog.Int64("profile_id", pid), slog.Any("err", eErr))
+				} else {
+					_ = cs.Send(frame)
 				}
 			}
 		}
@@ -2424,13 +2520,17 @@ func serializeMemberBriefs(m rooms.MemberData) (pb, ob []byte) {
 func toProtocolGarage(rows []sqlcdb.GarageTank) []protocol.GarageTank {
 	out := make([]protocol.GarageTank, 0, len(rows))
 	for _, r := range rows {
+		ext := uint32(r.ExternalID)
+		if economy.IsSkinBlocked(int(r.TankID), int(r.ExternalID)) {
+			ext = 0
+		}
 		out = append(out, protocol.GarageTank{
 			UUID:          r.Uuid,
 			TankID:        uint32(r.TankID),
 			Level:         uint8(r.Level),
 			ExtFlag:       uint32(r.ExtFlag),
 			StthLevel:     uint8(r.StthLevel),
-			ExternalID:    uint32(r.ExternalID),
+			ExternalID:    ext,
 			ContType:      uint8(r.ContType),
 			HaloID:        uint32(r.HaloID),
 			SkinFrameType: uint8(r.SkinFrameType),

@@ -108,8 +108,6 @@ func (c *Cache) MintGameToken(profileID int64, username, cookie string, expiresA
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.pruneExpiredLocked(now)
-
 	var buf [4]byte
 	for {
 		if _, err := rand.Read(buf[:]); err != nil {
@@ -119,7 +117,7 @@ func (c *Cache) MintGameToken(profileID int64, username, cookie string, expiresA
 		if tok == 0 {
 			continue
 		}
-		if _, exists := c.gameTokens[tok]; exists {
+		if existing, exists := c.gameTokens[tok]; exists && !existing.ExpiresAt.Before(now) {
 			continue
 		}
 		c.gameTokens[tok] = GameTokenEntry{

@@ -107,7 +107,7 @@ func (t *SpiderBehavior) syncRCharge(self *arena.TankActor) {
 }
 
 func (t *SpiderBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot {
 		return
 	}
 	sk := spiderSlots[slot]

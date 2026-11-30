@@ -120,6 +120,7 @@ def main() -> int:
     parser.add_argument('--locale', type=Path, default=DEFAULT_LOCALE_JSON)
     parser.add_argument('--mo-dir', type=Path, default=DEFAULT_MO_DIR)
     parser.add_argument('--target', type=Path, default=DEFAULT_TARGET_MO)
+    parser.add_argument('--overwrite', action='store_true', help='Overwrite existing entries in target MO when M81331 has updated text')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
 
@@ -132,13 +133,20 @@ def main() -> int:
     m81331_pairs = collect_m81331_pairs(locale_data)
 
     added = 0
+    updated = 0
     for src, txt in m81331_pairs.items():
         if src not in existing_all:
             target_catalog[src] = txt
             added += 1
+        elif args.overwrite and src in target_catalog and target_catalog[src] != txt:
+            target_catalog[src] = txt
+            updated += 1
 
     if args.dry_run:
-        print(f'[DRY RUN] Would add {added} entries to {args.target} (total={len(target_catalog)})')
+        print(
+            f'[DRY RUN] Would add {added}, update {updated} entries in {args.target} '
+            f'(total={len(target_catalog)})'
+        )
         return 0
 
     mo_bytes = build_mo_bytes(target_catalog)
@@ -151,7 +159,7 @@ def main() -> int:
     assert len(verified) == len(target_catalog), (
         f'Count mismatch: {len(verified)} != {len(target_catalog)}'
     )
-    print(f'Updated {args.target}: added={added}, total={len(verified)}')
+    print(f'Updated {args.target}: added={added}, updated={updated}, total={len(verified)}')
     return 0
 
 

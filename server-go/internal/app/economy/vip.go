@@ -158,6 +158,38 @@ func grantDailyVIPStaminaTx(ctx context.Context, q *sqlcdb.Queries, gd *gamedata
 	return modes.EncodeNotifyThew(st.Thew, st.ThewBuy, st.ThewVip), nil
 }
 
+// NeedsDailyVIPSync reports whether daily VIP maintenance or daily VIP stamina grant would mutate DB state.
+func NeedsDailyVIPSync(gd *gamedata.Catalog, clk clock.Clock, p sqlcdb.Profile) bool {
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	now := clk.Now()
+	if p.SuperVipExpiresAt != 0 {
+		return true
+	}
+	m := vip.ApplyDailyMaintenance(
+		p.VipExpiresAt,
+		p.VipLevel,
+		p.VipPoints,
+		p.VipPointsToday,
+		p.VipPointsDate,
+		p.VipDecayDate,
+		now,
+		tiersOf(gd),
+	)
+	if m.Changed {
+		return true
+	}
+	if gd != nil {
+		today := vip.DateKey(now)
+		tier, active := vip.TierFor(p.VipExpiresAt, 0, p.VipPoints, now.Unix(), tiersOf(gd))
+		if active && tier.ExtraThew > 0 && p.VipThewDate != today {
+			return true
+		}
+	}
+	return false
+}
+
 // SyncProfileVIPState runs daily VIP maintenance (expired -5/day decay, today points reset, level sync, daily ExtraThew)
 // and returns the refreshed profile.
 func SyncProfileVIPState(ctx context.Context, pool *pgxpool.Pool, gd *gamedata.Catalog, clk clock.Clock, profileID int64) (sqlcdb.Profile, error) {

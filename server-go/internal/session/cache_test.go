@@ -116,8 +116,10 @@ func TestCachePruneExpired(t *testing.T) {
 		ExpiresAt: now.Add(-time.Second),
 	})
 
-	if removed := c.PruneExpired(now); removed != 2 {
-		t.Fatalf("expected 2 expired session entries pruned, got %d", removed)
+	// MintGameToken no longer prunes synchronously; PruneExpired cleans all 5 expired entries
+	// (tok-expired, cookie-expired, expired game token, tok-expired-2, cookie-expired-2).
+	if removed := c.PruneExpired(now); removed != 5 {
+		t.Fatalf("expected 5 expired entries pruned, got %d", removed)
 	}
 	if removed := c.PruneExpired(now); removed != 0 {
 		t.Fatalf("expected 0 entries pruned on second pass, got %d", removed)

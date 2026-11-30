@@ -155,3 +155,41 @@ func TestNoGoroutineLeaksAndPushDisconnect(t *testing.T) {
 		t.Fatalf("possible goroutine leak: baseline=%d after=%d", baseline, after)
 	}
 }
+
+type panicReaderConn struct {
+	*mockWSConn
+	sentOne bool
+}
+
+func (p *panicReaderConn) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	if !p.sentOne {
+		p.sentOne = true
+		return websocket.MessageBinary, []byte{1, 2, 3, 4}, nil
+	}
+	return p.mockWSConn.Read(ctx)
+}
+
+func TestClientSessionPanicRecoveryDoesNotCrashProcess(t *testing.T) {
+	conn := &panicReaderConn{mockWSConn: newMockWSConn(false)}
+	cs := session.NewClientSession(context.Background(), conn, session.ClientOptions{
+		MaxSendBytes: 1024,
+	})
+	cs.StartRead(func(_ []byte) (websocket.StatusCode, string, error) {
+		panic("boom in frame handler")
+	})
+
+	done := make(chan struct{})
+	go func() {
+		cs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ClientSession did not recover and exit cleanly after panic")
+	}
+	closed, code, _ := conn.status()
+	if !closed || code != websocket.StatusInternalError {
+		t.Fatalf("expected closed with StatusInternalError, got closed=%v code=%d", closed, code)
+	}
+}

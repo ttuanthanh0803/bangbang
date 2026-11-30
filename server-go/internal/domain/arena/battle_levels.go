@@ -95,7 +95,7 @@ func BattleExpRow(cat *gamedata.Catalog, level int) (gamedata.Row, error) {
 	if cat == nil {
 		return nil, errors.New("catalog unavailable")
 	}
-	return cat.TableRow("BattleExpTemplate_table.xml", map[string]string{
+	return cat.TableRowRef("BattleExpTemplate_table.xml", map[string]string{
 		"nMode":  "1",
 		"nLevel": strconv.Itoa(level),
 	})
@@ -388,7 +388,7 @@ func RewardBattleLevelDeath(
 	if a.Catalog == nil {
 		return nil
 	}
-	reward, err := a.Catalog.TableRow(tableName, map[string]string{
+	reward, err := a.Catalog.TableRowRef(tableName, map[string]string{
 		"nTemplateId": strconv.Itoa(tmplID),
 	})
 	if err != nil {

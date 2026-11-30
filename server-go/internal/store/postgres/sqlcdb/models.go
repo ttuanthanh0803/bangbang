@@ -274,6 +274,8 @@ type Profile struct {
 	VipDecayDate         string    `json:"vip_decay_date"`
 	VipThewDate          string    `json:"vip_thew_date"`
 	GoldenPool           int32     `json:"golden_pool"`
+	CashbackTimes        int64     `json:"cashback_times"`
+	CashbackPicked       int64     `json:"cashback_picked"`
 }
 
 type ProfileSetting struct {

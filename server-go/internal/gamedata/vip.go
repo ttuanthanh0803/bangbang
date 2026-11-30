@@ -141,7 +141,7 @@ func (c *Catalog) StageReward(stageID int) (StageRewardRow, bool) {
 	if c == nil || stageID <= 0 {
 		return StageRewardRow{}, false
 	}
-	row, err := c.TableRow("StageTemplate_table.xml", map[string]string{"nStage": strconv.Itoa(stageID)})
+	row, err := c.TableRowRef("StageTemplate_table.xml", map[string]string{"nStage": strconv.Itoa(stageID)})
 	if err != nil {
 		return StageRewardRow{}, false
 	}

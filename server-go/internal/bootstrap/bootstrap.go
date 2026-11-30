@@ -109,16 +109,29 @@ func Run(ctx context.Context, opts Options) error {
 		advPort = uint16(cfg.TCPPort)
 	}
 
+	trustedProxies, err := cfg.TrustedProxyPrefixes()
+	if err != nil {
+		return fmt.Errorf("parse trusted proxies: %w", err)
+	}
+
+	var cache *session.Cache
 	var authSvc *auth.Service
 	var lobbySvc *lobby.Service
 	var wsHandler *wsbridge.Handler
 	var tcpServer *tcpbridge.Server
 	var tcpLn net.Listener
 	var policyLn net.Listener
+	tcpCfg := tcpbridge.Config{
+		TrustedProxies:    trustedProxies,
+		ProxyProtocol:     cfg.TCPProxyProtocol,
+		MaxConnsPerIP:     cfg.TCPMaxConnsPerIP,
+		ConnectRatePerMin: cfg.TCPConnectRatePerMin,
+	}
 	if pool != nil {
-		cache := session.NewCache()
+		cache = session.NewCache()
 		registry := session.NewOnlineRegistry()
 		authCfg := auth.DefaultConfig()
+		authCfg.HashConcurrency = cfg.AuthHashConcurrency
 		if cat != nil {
 			authCfg.OnUserRegistered = func(regCtx context.Context, q *sqlcdb.Queries, username string) error {
 				_, err := lobby.EnsureProfileInTx(regCtx, q, cat, clk, username)
@@ -137,8 +150,11 @@ func Run(ctx context.Context, opts Options) error {
 			advHost,
 			advPort,
 		)
+		lobbySvc.SetQueryURL(cfg.PublicQueryURL)
+		wsCfg := wsbridge.DefaultConfig()
+		wsCfg.TrustedProxies = trustedProxies
 		wsHandler = wsbridge.NewHandler(
-			wsbridge.DefaultConfig(),
+			wsCfg,
 			authSvc,
 			cache,
 			lobbySvc,
@@ -146,7 +162,7 @@ func Run(ctx context.Context, opts Options) error {
 			clk,
 			logger,
 		)
-		tcpServer = tcpbridge.NewServer(cache, lobbySvc, clk, logger)
+		tcpServer = tcpbridge.NewServerWithConfig(cache, lobbySvc, clk, logger, tcpCfg)
 		lobbySvc.SetSessionCleanupRegistrar(func(cs *session.ClientSession, fn func()) {
 			if tcpServer.HasSession(cs) {
 				tcpServer.RegisterCleanup(cs, fn)
@@ -228,6 +244,7 @@ func Run(ctx context.Context, opts Options) error {
 		WWWDir:             cfg.WWWDir,
 		AssetR2URL:         cfg.AssetR2URL,
 		AssetPreferR2:      cfg.AssetPreferR2,
+		AssetR2Redirect:    cfg.AssetR2Redirect,
 		AssetFallbackURL:   cfg.AssetFallbackURL,
 		AssetCacheFallback: cfg.AssetCacheFallback,
 		LaunchID:           cfg.LaunchID,
@@ -236,12 +253,14 @@ func Run(ctx context.Context, opts Options) error {
 		SecureCookies:      cfg.SecureCookies,
 		EnableAdminBuff:    cfg.EnableAdminBuff,
 		AdminKey:           adminKey,
+		TrustedProxies:     trustedProxies,
 		StartedAt: func() int64 {
 			return clk.Since(startedAt).Milliseconds()
 		},
 	})
 	handler := httpserver.WrapWithHardening(mux, httpserver.HardeningConfig{
 		DisableRateLimit: true,
+		TrustedProxies:   trustedProxies,
 		Clock:            clk,
 		Pool:             pool,
 	})
@@ -290,6 +309,21 @@ func Run(ctx context.Context, opts Options) error {
 
 	g, gctx := errgroup.WithContext(ctx)
 
+	if cache != nil {
+		g.Go(func() error {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-gctx.Done():
+					return nil
+				case <-ticker.C:
+					cache.PruneExpired(clk.Now())
+				}
+			}
+		})
+	}
+
 	if lobbySvc != nil {
 		g.Go(func() error {
 			ticker := time.NewTicker(250 * time.Millisecond)
@@ -330,7 +364,7 @@ func Run(ctx context.Context, opts Options) error {
 	if policyLn != nil {
 		logger.Info("flash policy listening", slog.String("addr", policyLn.Addr().String()))
 		g.Go(func() error {
-			tcpbridge.ServePolicy(gctx, policyLn, logger)
+			tcpbridge.ServePolicyWithConfig(gctx, policyLn, tcpCfg, clk, logger)
 			return nil
 		})
 	}

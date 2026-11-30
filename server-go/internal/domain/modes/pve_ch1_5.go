@@ -210,7 +210,7 @@ func ProfileForRoom(cat *gamedata.Catalog, mapID, difficulty, requestedMapID int
 	if err != nil {
 		return nil, err
 	}
-	mapRow, err := cat.TableRow("MapTemplate_table.xml", map[string]string{"nMapId": strconv.Itoa(requestedMapID)})
+	mapRow, err := cat.TableRowRef("MapTemplate_table.xml", map[string]string{"nMapId": strconv.Itoa(requestedMapID)})
 	if err != nil {
 		return nil, fmt.Errorf("missing MapTemplate row for %d: %w", requestedMapID, err)
 	}
@@ -230,7 +230,7 @@ func ProfileForRoom(cat *gamedata.Catalog, mapID, difficulty, requestedMapID int
 	zero := pycompat.DecimalFromInt(0)
 	for role := 1; role <= 5; role++ {
 		key := role*100000 + quality
-		src, err := cat.TableRow("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": strconv.Itoa(key)})
+		src, err := cat.TableRowRef("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": strconv.Itoa(key)})
 		if err != nil {
 			return nil, fmt.Errorf("missing AINpcLevelTemplate row %d: %w", key, err)
 		}
@@ -274,7 +274,7 @@ func PvENpcLevel(cat *gamedata.Catalog, profile *PvEBalanceProfile, templateID i
 	if cat == nil {
 		return nil, errors.New("nil catalog")
 	}
-	row, err := cat.TableRow("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
+	row, err := cat.TableRowRef("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +283,7 @@ func PvENpcLevel(cat *gamedata.Catalog, profile *PvEBalanceProfile, templateID i
 		return nil, err
 	}
 	if profile == nil {
-		lvl, err := cat.TableRow("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": strconv.Itoa(role)})
+		lvl, err := cat.TableRowRef("AINpcLevelTemplate_table.xml", map[string]string{"nLevelId": strconv.Itoa(role)})
 		if err != nil {
 			return nil, err
 		}
@@ -309,11 +309,11 @@ func PvEEnemyMultiplier(cat *gamedata.Catalog, profile *PvEBalanceProfile, templ
 	if rawMult == "" {
 		return one
 	}
-	row, err := cat.TableRow("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
+	row, err := cat.TableRowRef("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
 	if err != nil {
 		return one
 	}
-	arms, err := cat.TableRow("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]})
+	arms, err := cat.TableRowRef("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]})
 	if err != nil {
 		return one
 	}
@@ -340,11 +340,11 @@ func PvENpcStats(dc *pycompat.DecimalContext, cat *gamedata.Catalog, profile *Pv
 	if dc == nil {
 		dc = pycompat.NewDecimalContext()
 	}
-	row, err := cat.TableRow("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
+	row, err := cat.TableRowRef("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)})
 	if err != nil {
 		return nil, err
 	}
-	arms, err := cat.TableRow("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]})
+	arms, err := cat.TableRowRef("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": row["nArmsId"]})
 	if err != nil {
 		return nil, err
 	}
@@ -1171,7 +1171,7 @@ func pveShot(a *arena.Arena, actor *arena.TankActor, beh *FullPvENpcBehavior, de
 	if skill == 1000010 || skill == 1000017 || skill == 1000037 || skill == 1000065 || skill == 1000069 {
 		var flyRange, lifeTime int64 = 480, 1000
 		if a.Catalog != nil {
-			if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skill)}); err == nil {
+			if row, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skill)}); err == nil {
 				if v, e := strconv.ParseInt(row["iFlyRange"], 10, 64); e == nil && v > 0 {
 					flyRange = v
 				}
@@ -1676,7 +1676,7 @@ func pveTransportShot(a *arena.Arena, actor *arena.TankActor, beh *FullPvENpcBeh
 	}
 	flyRange, lifeTime := 600, 1000
 	if a.Catalog != nil {
-		if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(beh.ShotSkill)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(beh.ShotSkill)}); err == nil {
 			if v, e := strconv.Atoi(row["iFlyRange"]); e == nil && v > 0 {
 				flyRange = v
 			}
@@ -2520,9 +2520,9 @@ func NewFullPvENpcBehavior(
 	}
 	var npcRow, armsRow gamedata.Row
 	if cat != nil {
-		if r, err := cat.TableRow("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)}); err == nil {
+		if r, err := cat.TableRowRef("AINpcTemplate_table.xml", map[string]string{"nTemplateId": strconv.Itoa(templateID)}); err == nil {
 			npcRow = r
-			if ar, err2 := cat.TableRow("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": r["nArmsId"]}); err2 == nil {
+			if ar, err2 := cat.TableRowRef("AINpcArmsTemplate_table.xml", map[string]string{"nTemplateId": r["nArmsId"]}); err2 == nil {
 				armsRow = ar
 			}
 		}
@@ -2634,7 +2634,7 @@ func NewFullPvENpcBehavior(
 	nFireRange, _ := strconv.Atoi(fireRangeStr)
 	skillRange := 0
 	if cat != nil && shotSkill > 0 {
-		if skRow, err := cat.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(shotSkill)}); err == nil {
+		if skRow, err := cat.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(shotSkill)}); err == nil {
 			skillRange, _ = strconv.Atoi(skRow["iRange"])
 		}
 	}

@@ -41,7 +41,7 @@ func (q *Queries) DeleteSkinChip(ctx context.Context, arg DeleteSkinChipParams) 
 }
 
 const getProfileForUpdate = `-- name: GetProfileForUpdate :one
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked
 FROM profiles
 WHERE profile_id = $1
 FOR UPDATE
@@ -87,6 +87,8 @@ func (q *Queries) GetProfileForUpdate(ctx context.Context, profileID int64) (Pro
 		&i.VipDecayDate,
 		&i.VipThewDate,
 		&i.GoldenPool,
+		&i.CashbackTimes,
+		&i.CashbackPicked,
 	)
 	return i, err
 }
@@ -278,6 +280,67 @@ func (q *Queries) UpdateInventoryItemCountAndFlags(ctx context.Context, arg Upda
 	return err
 }
 
+const updateProfileCashback = `-- name: UpdateProfileCashback :one
+UPDATE profiles
+SET cashback_times = $2,
+    cashback_picked = $3,
+    updated_at = NOW()
+WHERE profile_id = $1
+RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked
+`
+
+type UpdateProfileCashbackParams struct {
+	ProfileID      int64 `json:"profile_id"`
+	CashbackTimes  int64 `json:"cashback_times"`
+	CashbackPicked int64 `json:"cashback_picked"`
+}
+
+func (q *Queries) UpdateProfileCashback(ctx context.Context, arg UpdateProfileCashbackParams) (Profile, error) {
+	row := q.db.QueryRow(ctx, updateProfileCashback, arg.ProfileID, arg.CashbackTimes, arg.CashbackPicked)
+	var i Profile
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Username,
+		&i.CharUuid,
+		&i.Name,
+		&i.Level,
+		&i.Sex,
+		&i.VipLevel,
+		&i.Avatar,
+		&i.DecorateID,
+		&i.InventorySlots,
+		&i.SelectedTankUuid,
+		&i.TankID,
+		&i.TankLevel,
+		&i.TankStrength,
+		&i.TankExt,
+		&i.HaloID,
+		&i.SkinFrameType,
+		&i.Gold,
+		&i.Silver,
+		&i.Voucher,
+		&i.Honor,
+		&i.Crystal,
+		&i.PresentPoint,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Exp,
+		&i.VipExpiresAt,
+		&i.SuperVipExpiresAt,
+		&i.VipPoints,
+		&i.VipDailyGiftDate,
+		&i.VipClaimedLevelGifts,
+		&i.VipPointsToday,
+		&i.VipPointsDate,
+		&i.VipDecayDate,
+		&i.VipThewDate,
+		&i.GoldenPool,
+		&i.CashbackTimes,
+		&i.CashbackPicked,
+	)
+	return i, err
+}
+
 const updateProfileCosmetic = `-- name: UpdateProfileCosmetic :exec
 UPDATE profiles
 SET avatar = $2, decorate_id = $3, updated_at = NOW()
@@ -300,7 +363,7 @@ UPDATE profiles
 SET golden_pool = $2,
     updated_at = NOW()
 WHERE profile_id = $1
-RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
+RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked
 `
 
 type UpdateProfileGoldenPoolParams struct {
@@ -348,6 +411,8 @@ func (q *Queries) UpdateProfileGoldenPool(ctx context.Context, arg UpdateProfile
 		&i.VipDecayDate,
 		&i.VipThewDate,
 		&i.GoldenPool,
+		&i.CashbackTimes,
+		&i.CashbackPicked,
 	)
 	return i, err
 }
@@ -380,7 +445,7 @@ SET vip_level = $2,
     vip_decay_date = $8,
     updated_at = NOW()
 WHERE profile_id = $1
-RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool
+RETURNING profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked
 `
 
 type UpdateProfileVIPParams struct {
@@ -443,6 +508,8 @@ func (q *Queries) UpdateProfileVIP(ctx context.Context, arg UpdateProfileVIPPara
 		&i.VipDecayDate,
 		&i.VipThewDate,
 		&i.GoldenPool,
+		&i.CashbackTimes,
+		&i.CashbackPicked,
 	)
 	return i, err
 }

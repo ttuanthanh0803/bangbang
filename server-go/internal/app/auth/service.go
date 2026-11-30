@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,7 +31,11 @@ const (
 	msgBadCreds      = "Sai tài khoản hoặc mật khẩu."
 	msgUserExists    = "Tài khoản đã tồn tại."
 	msgRateLimited   = "Thử lại quá nhanh. Vui lòng chờ một lát."
+	msgHashBusy      = "Máy chủ đang bận xử lý đăng nhập, vui lòng thử lại sau vài giây."
 )
+
+// ErrHashBusy indicates the Argon2id concurrency semaphore timed out waiting for a slot.
+var ErrHashBusy = errors.New("auth hash concurrency limit reached")
 
 // Config tunes auth TTLs and rate limits.
 type Config struct {
@@ -39,12 +45,18 @@ type Config struct {
 	LoginIPLimit          int
 	LoginAccountFailLimit int
 	RateWindow            time.Duration
+	HashConcurrency       int
+	HashWaitTimeout       time.Duration
 	Hasher                PasswordHasher
 	OnUserRegistered      func(ctx context.Context, q *sqlcdb.Queries, username string) error
 }
 
 // DefaultConfig returns production-safe authentication defaults per ADR-0008.
 func DefaultConfig() Config {
+	conns := runtime.NumCPU()
+	if conns < 1 {
+		conns = 1
+	}
 	return Config{
 		CookieTTL:             24 * time.Hour,
 		LoginTokenTTL:         5 * time.Minute,
@@ -52,6 +64,8 @@ func DefaultConfig() Config {
 		LoginIPLimit:          10,
 		LoginAccountFailLimit: 5,
 		RateWindow:            time.Minute,
+		HashConcurrency:       conns,
+		HashWaitTimeout:       3 * time.Second,
 		Hasher:                DefaultHasher(),
 	}
 }
@@ -81,6 +95,9 @@ type Service struct {
 	regIPLimiter     *RateLimiter
 	loginIPLimiter   *RateLimiter
 	loginFailLimiter *RateLimiter
+	hashSem          chan struct{}
+	hashActive       atomic.Int32
+	hashPeak         atomic.Int32
 }
 
 // NewService constructs an auth Service backed by Postgres and the in-memory session cache.
@@ -97,6 +114,15 @@ func NewService(pool *pgxpool.Pool, cache *session.Cache, clk clock.Clock, cfg C
 	if cfg.RateWindow <= 0 {
 		cfg.RateWindow = time.Minute
 	}
+	if cfg.HashConcurrency <= 0 {
+		cfg.HashConcurrency = runtime.NumCPU()
+		if cfg.HashConcurrency < 1 {
+			cfg.HashConcurrency = 1
+		}
+	}
+	if cfg.HashWaitTimeout <= 0 {
+		cfg.HashWaitTimeout = 3 * time.Second
+	}
 	if cfg.Hasher.Time == 0 {
 		cfg.Hasher = DefaultHasher()
 	}
@@ -108,6 +134,48 @@ func NewService(pool *pgxpool.Pool, cache *session.Cache, clk clock.Clock, cfg C
 		regIPLimiter:     NewRateLimiter(clk, cfg.RegisterIPLimit, cfg.RateWindow),
 		loginIPLimiter:   NewRateLimiter(clk, cfg.LoginIPLimit, cfg.RateWindow),
 		loginFailLimiter: NewRateLimiter(clk, cfg.LoginAccountFailLimit, cfg.RateWindow),
+		hashSem:          make(chan struct{}, cfg.HashConcurrency),
+	}
+}
+
+// PeakHashConcurrency returns the maximum observed number of concurrent Argon2id hash operations.
+func (s *Service) PeakHashConcurrency() int {
+	return int(s.hashPeak.Load())
+}
+
+func (s *Service) trackHashAcquire() {
+	cur := s.hashActive.Add(1)
+	for {
+		prev := s.hashPeak.Load()
+		if cur <= prev || s.hashPeak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+}
+
+func (s *Service) acquireHashSlot(ctx context.Context) (func(), error) {
+	select {
+	case s.hashSem <- struct{}{}:
+		s.trackHashAcquire()
+		return func() {
+			s.hashActive.Add(-1)
+			<-s.hashSem
+		}, nil
+	default:
+	}
+	timer := time.NewTimer(s.cfg.HashWaitTimeout)
+	defer timer.Stop()
+	select {
+	case s.hashSem <- struct{}{}:
+		s.trackHashAcquire()
+		return func() {
+			s.hashActive.Add(-1)
+			<-s.hashSem
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrHashBusy
 	}
 }
 
@@ -130,7 +198,18 @@ func (s *Service) Register(ctx context.Context, clientIP, username, password str
 		}, nil
 	}
 
+	releaseHash, err := s.acquireHashSlot(ctx)
+	if err != nil {
+		if errors.Is(err, ErrHashBusy) {
+			return Result{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       ResponseBody{Success: false, Message: msgHashBusy},
+			}, nil
+		}
+		return Result{}, err
+	}
 	hash, err := s.cfg.Hasher.Hash(password)
+	releaseHash()
 	if err != nil {
 		return Result{}, fmt.Errorf("hash password: %w", err)
 	}
@@ -230,7 +309,27 @@ func (s *Service) Login(ctx context.Context, clientIP, username, password string
 		}
 		return Result{}, fmt.Errorf("get user: %w", err)
 	}
-	if user.Disabled || !VerifyPassword(password, user.PasswordHash) {
+	if user.Disabled {
+		s.loginFailLimiter.Record(username)
+		return Result{
+			StatusCode:  http.StatusOK,
+			ClearCookie: true,
+			Body:        ResponseBody{Success: false, Message: msgBadCreds},
+		}, nil
+	}
+	releaseHash, err := s.acquireHashSlot(ctx)
+	if err != nil {
+		if errors.Is(err, ErrHashBusy) {
+			return Result{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       ResponseBody{Success: false, Message: msgHashBusy},
+			}, nil
+		}
+		return Result{}, err
+	}
+	passOK := VerifyPassword(password, user.PasswordHash)
+	releaseHash()
+	if !passOK {
 		s.loginFailLimiter.Record(username)
 		return Result{
 			StatusCode:  http.StatusOK,
@@ -361,7 +460,12 @@ func (s *Service) ResetPassword(ctx context.Context, username, newPassword strin
 	if !validCredentials(username, newPassword) {
 		return errors.New("invalid username or password length")
 	}
+	releaseHash, err := s.acquireHashSlot(ctx)
+	if err != nil {
+		return err
+	}
 	hash, err := s.cfg.Hasher.Hash(newPassword)
+	releaseHash()
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}

@@ -72,7 +72,7 @@ func (c *Catalog) SkinChipTemplate(skinItemID int) (SkinChipTemplate, bool) {
 	if c == nil || skinItemID <= 0 {
 		return SkinChipTemplate{}, false
 	}
-	r, err := c.TableRow("TankSkinChipTemplate_table.xml", map[string]string{"nID": strconv.Itoa(skinItemID)})
+	r, err := c.TableRowRef("TankSkinChipTemplate_table.xml", map[string]string{"nID": strconv.Itoa(skinItemID)})
 	if err != nil {
 		return SkinChipTemplate{}, false
 	}
@@ -94,7 +94,7 @@ func (c *Catalog) SkinAttrTemplate(externalID int) (SkinAttrTemplate, bool) {
 	if c == nil || externalID <= 0 {
 		return SkinAttrTemplate{}, false
 	}
-	r, err := c.TableRow("TankSkinAttrTemplate_table.xml", map[string]string{"nID": strconv.Itoa(externalID)})
+	r, err := c.TableRowRef("TankSkinAttrTemplate_table.xml", map[string]string{"nID": strconv.Itoa(externalID)})
 	if err != nil {
 		return SkinAttrTemplate{}, false
 	}

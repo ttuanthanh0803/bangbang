@@ -8,57 +8,70 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bangbang/server-go/internal/netutil"
 )
 
 // Config holds immutable process startup settings.
 type Config struct {
-	Bind               string
-	HTTPPort           int
-	TCPBind            string
-	TCPPort            int
-	PolicyPort         int
-	LogLevel           string
-	LaunchID           string
-	DataDir            string
-	WWWDir             string
-	AssetR2URL         string
-	AssetPreferR2      bool
-	AssetFallbackURL   string
-	AssetCacheFallback bool
-	DatabaseURL        string
-	DBMaxConns         int32
-	DBMaxConnLifetime  time.Duration
-	DBMaxConnIdleTime  time.Duration
-	AdvertiseHost      string
-	SecureCookies      bool
-	EnableAdminBuff    bool
-	AdminKeyFile       string
-	PprofAddr          string
-	ShutdownTimeout    time.Duration
-	SkipGamedata       bool
+	Bind                 string
+	HTTPPort             int
+	TCPBind              string
+	TCPPort              int
+	PolicyPort           int
+	LogLevel             string
+	LaunchID             string
+	DataDir              string
+	WWWDir               string
+	AssetR2URL           string
+	AssetPreferR2        bool
+	AssetR2Redirect      bool
+	AssetFallbackURL     string
+	AssetCacheFallback   bool
+	PublicQueryURL       string
+	DatabaseURL          string
+	DBMaxConns           int32
+	DBMaxConnLifetime    time.Duration
+	DBMaxConnIdleTime    time.Duration
+	AdvertiseHost        string
+	SecureCookies        bool
+	EnableAdminBuff      bool
+	AdminKeyFile         string
+	PprofAddr            string
+	ShutdownTimeout      time.Duration
+	SkipGamedata         bool
+	TrustedProxies       string
+	TCPProxyProtocol     bool
+	TCPMaxConnsPerIP     int
+	TCPConnectRatePerMin int
+	AuthHashConcurrency  int
 }
 
 // Defaults returns the baseline server configuration matching Python launcher defaults.
 func Defaults() Config {
 	return Config{
-		Bind:               "127.0.0.1",
-		HTTPPort:           19083,
-		TCPBind:            "0.0.0.0",
-		TCPPort:            49119,
-		PolicyPort:         41843,
-		LogLevel:           "debug",
-		DataDir:            "../data",
-		WWWDir:             "../www",
-		AssetCacheFallback: true,
-		DBMaxConns:         25,
-		DBMaxConnLifetime:  30 * time.Minute,
-		DBMaxConnIdleTime:  5 * time.Minute,
-		AdvertiseHost:      "127.0.0.1",
-		ShutdownTimeout:    10 * time.Second,
+		Bind:                 "127.0.0.1",
+		HTTPPort:             19083,
+		TCPBind:              "0.0.0.0",
+		TCPPort:              49119,
+		PolicyPort:           41843,
+		LogLevel:             "debug",
+		DataDir:              "../data",
+		WWWDir:               "../www",
+		AssetPreferR2:        true,
+		AssetCacheFallback:   true,
+		DBMaxConns:           80,
+		DBMaxConnLifetime:    30 * time.Minute,
+		DBMaxConnIdleTime:    5 * time.Minute,
+		AdvertiseHost:        "127.0.0.1",
+		ShutdownTimeout:      10 * time.Second,
+		TCPMaxConnsPerIP:     30,
+		TCPConnectRatePerMin: 60,
 	}
 }
 
@@ -113,8 +126,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.WWWDir, "www-dir", cfg.WWWDir, "path to www directory")
 	fs.StringVar(&cfg.AssetR2URL, "asset-r2-url", cfg.AssetR2URL, "base URL of R2 public bucket for missing local assets")
 	fs.BoolVar(&cfg.AssetPreferR2, "asset-prefer-r2", cfg.AssetPreferR2, "prefer R2 bucket before local www-dir assets")
+	fs.BoolVar(&cfg.AssetR2Redirect, "asset-r2-redirect", cfg.AssetR2Redirect, "redirect R2 asset requests (302) instead of proxying")
 	fs.StringVar(&cfg.AssetFallbackURL, "asset-fallback-url", cfg.AssetFallbackURL, "optional upstream fallback URL when asset is missing locally and in R2")
 	fs.BoolVar(&cfg.AssetCacheFallback, "asset-cache-fallback", cfg.AssetCacheFallback, "cache fallback-downloaded assets into www-dir")
+	fs.StringVar(&cfg.PublicQueryURL, "public-query-url", cfg.PublicQueryURL, "base URL advertised in S1016 m_queryUrl for Flash .php CAPI queries")
 	fs.StringVar(&cfg.DatabaseURL, "database-url", cfg.DatabaseURL, "PostgreSQL connection URL")
 	var maxConns int
 	fs.IntVar(&maxConns, "db-max-conns", int(cfg.DBMaxConns), "PostgreSQL pool max connections")
@@ -127,6 +142,11 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.PprofAddr, "pprof-addr", cfg.PprofAddr, "loopback pprof listen address")
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown timeout")
 	fs.BoolVar(&cfg.SkipGamedata, "skip-gamedata", cfg.SkipGamedata, "skip loading gamedata on startup")
+	fs.StringVar(&cfg.TrustedProxies, "trusted-proxies", cfg.TrustedProxies, "comma-separated CIDR/IP list of trusted reverse proxies")
+	fs.BoolVar(&cfg.TCPProxyProtocol, "tcp-proxy-protocol", cfg.TCPProxyProtocol, "enable HAProxy PROXY protocol v1/v2 on TCP listeners from trusted proxies")
+	fs.IntVar(&cfg.TCPMaxConnsPerIP, "tcp-max-conns-per-ip", cfg.TCPMaxConnsPerIP, "max concurrent TCP connections per client IP (<= 0 disables)")
+	fs.IntVar(&cfg.TCPConnectRatePerMin, "tcp-connect-rate-per-min", cfg.TCPConnectRatePerMin, "max new TCP connections per minute per client IP (<= 0 disables)")
+	fs.IntVar(&cfg.AuthHashConcurrency, "auth-hash-concurrency", cfg.AuthHashConcurrency, "max concurrent Argon2id hashes (0 uses NumCPU)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -137,6 +157,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.DBMaxConns = int32(maxConns)
 	cfg.AssetR2URL = normalizeOptionalURL(cfg.AssetR2URL)
 	cfg.AssetFallbackURL = normalizeOptionalURL(cfg.AssetFallbackURL)
+	cfg.PublicQueryURL = normalizeOptionalURL(cfg.PublicQueryURL)
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -193,6 +214,13 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.AssetPreferR2 = b
 	}
+	if v := strings.TrimSpace(getenv("BB_ASSET_R2_REDIRECT")); v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_ASSET_R2_REDIRECT %q: %w", v, err)
+		}
+		cfg.AssetR2Redirect = b
+	}
 	if v := strings.TrimSpace(getenv("BB_ASSET_FALLBACK_URL")); v != "" {
 		cfg.AssetFallbackURL = normalizeOptionalURL(v)
 	}
@@ -202,6 +230,9 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 			return fmt.Errorf("invalid BB_ASSET_CACHE_FALLBACK %q: %w", v, err)
 		}
 		cfg.AssetCacheFallback = b
+	}
+	if v := strings.TrimSpace(getenv("BB_PUBLIC_QUERY_URL")); v != "" {
+		cfg.PublicQueryURL = normalizeOptionalURL(v)
 	}
 	if v := strings.TrimSpace(getenv("BB_DATABASE_URL")); v != "" {
 		cfg.DatabaseURL = v
@@ -250,7 +281,43 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.SkipGamedata = b
 	}
+	if v := strings.TrimSpace(getenv("BB_TRUSTED_PROXIES")); v != "" {
+		cfg.TrustedProxies = v
+	}
+	if v := strings.TrimSpace(getenv("BB_TCP_PROXY_PROTOCOL")); v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_TCP_PROXY_PROTOCOL %q: %w", v, err)
+		}
+		cfg.TCPProxyProtocol = b
+	}
+	if v := strings.TrimSpace(getenv("BB_TCP_MAX_CONNS_PER_IP")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_TCP_MAX_CONNS_PER_IP %q: %w", v, err)
+		}
+		cfg.TCPMaxConnsPerIP = n
+	}
+	if v := strings.TrimSpace(getenv("BB_TCP_CONNECT_RATE_PER_MIN")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_TCP_CONNECT_RATE_PER_MIN %q: %w", v, err)
+		}
+		cfg.TCPConnectRatePerMin = n
+	}
+	if v := strings.TrimSpace(getenv("BB_AUTH_HASH_CONCURRENCY")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid BB_AUTH_HASH_CONCURRENCY %q: %w", v, err)
+		}
+		cfg.AuthHashConcurrency = n
+	}
 	return nil
+}
+
+// TrustedProxyPrefixes parses TrustedProxies into normalized CIDR prefixes.
+func (c Config) TrustedProxyPrefixes() ([]netip.Prefix, error) {
+	return netutil.ParseTrustedProxies(c.TrustedProxies)
 }
 
 // Validate ensures configuration values are safe and well-formed.
@@ -293,6 +360,15 @@ func (c Config) Validate() error {
 	}
 	if err := validateOptionalHTTPURL("asset-fallback-url", normalizeOptionalURL(c.AssetFallbackURL)); err != nil {
 		return err
+	}
+	if err := validateOptionalHTTPURL("public-query-url", normalizeOptionalURL(c.PublicQueryURL)); err != nil {
+		return err
+	}
+	if _, err := c.TrustedProxyPrefixes(); err != nil {
+		return err
+	}
+	if c.AuthHashConcurrency < 0 {
+		return fmt.Errorf("auth-hash-concurrency must be non-negative, got %d", c.AuthHashConcurrency)
 	}
 	return nil
 }

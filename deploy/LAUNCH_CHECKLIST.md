@@ -3,9 +3,18 @@
 Use this checklist before opening public traffic on the Go server (`server-go`).
 
 ## 1. Database & Migrations
-- [ ] Provision production PostgreSQL 16+ instance with `max_connections` sized for `pgxpool` + ops headroom.
-- [ ] Run embedded `goose` migrations against production DB and verify `goose_db_version` is at latest (`00006_progression.sql` or higher).
+- [ ] Provision production PostgreSQL 16+ instance with `max_connections >= 120` (required for `BB_DB_MAX_CONNS=80` + ops headroom).
+- [ ] Run embedded `goose` migrations against production DB and verify `goose_db_version` is at latest (`00018_military_rank_leaderboard_idx.sql` or higher).
 - [ ] Verify `BANGBANG_DATABASE_URL` uses SSL (`sslmode=require` or `verify-full`) in production.
+
+## 1b. Cloudflare Tunnel + VPS TCP Gateway (2,000 CCU Env)
+- [ ] Configure Homelab server environment variables:
+  - `BB_TRUSTED_PROXIES=127.0.0.1/32,::1/128,10.66.66.2/32` (Cloudflare Tunnel on loopback + HAProxy VPS over WireGuard; never trust arbitrary clients).
+  - `BB_TCP_PROXY_PROTOCOL=true` (matching `send-proxy-v2` in [deploy/haproxy/bangbang-tcp.cfg](haproxy/bangbang-tcp.cfg)).
+  - `BB_ADVERTISE_HOST=<VPS_PUBLIC_IP_OR_TCP_SUBDOMAIN>` (DNS-only A record pointing to VPS gateway).
+  - `BB_DB_MAX_CONNS=80` (default pool cap sized for 2,000 CCU bursts).
+  - `BB_AUTH_HASH_CONCURRENCY=8` (bounds simultaneous 64 MiB Argon2id hashes to ~512 MiB RAM; excess bursts return `503 Service Unavailable`).
+- [ ] Deploy HAProxy on the VPS gateway using [deploy/haproxy/bangbang-tcp.cfg](haproxy/bangbang-tcp.cfg) forwarding `:843`, `:41843` -> `10.66.66.1:41843 send-proxy-v2` and `:49119` -> `10.66.66.1:49119 send-proxy-v2`.
 
 ## 2. Backup & Restore Drill
 - [ ] Configure daily/hourly cron or systemd timer running `deploy/backup/pg_backup_restore.sh all`.
@@ -24,16 +33,23 @@ Use this checklist before opening public traffic on the Go server (`server-go`).
 
 ## 4. Admin & Secrets Hygiene
 - [ ] Confirm `BANGBANG_ENABLE_ADMIN_BUFF=false` (or unset) in public production.
-- [ ] Confirm `/admin/buff` and `/api/admin/buff-91` return `403 Forbidden` from external IPs (both Nginx `deny all` and Go `isLoopbackRequest` guard).
+- [ ] Configure Cloudflare WAF Custom Rule / Access to **Block** all requests with URI Path starting with `/admin`, starting with `/api/admin`, or equal to `/metrics`.
+- [ ] Confirm `/admin/buff`, `/api/admin/*`, and `/api/admin/buff-91` return `403 Forbidden` when any proxy header (`CF-Connecting-IP`, `Cf-Ray`, `X-Forwarded-For`, `X-Real-IP`, `Forwarded`) is present — even when `RemoteAddr == 127.0.0.1` via Cloudflare Tunnel (enforced by Go `isDirectLoopbackAdminRequest`), and `POST /api/admin/buff-91` requires valid `X-Admin-Key`.
 - [ ] Confirm `BANGBANG_SECURE_COOKIES=true` so session cookies carry `HttpOnly; Secure; SameSite=Lax`.
 - [ ] Confirm no default/dev secrets or test accounts (`1`) are enabled in production.
 
 ## 5. Performance, Load & Soak Verification
-- [ ] Run 2,000 CCU (250 concurrent 4v4 arenas) load profile on target hardware (8 vCPU / 16 GB):
+- [ ] Run 2,000 CCU (250 concurrent 4v4 arenas) load profile + Elite Bot AI (`PolicyElite`) on target hardware (8 vCPU / 16 GB):
   ```bash
-  cd server-go && go test -v ./internal/domain/tanks -run TestLoad2000CCU4v4Profile
+  cd server-go && go test -v ./internal/domain/tanks -run 'TestLoad2000CCU4v4Profile|TestLoad2000CCU4v4EliteBots'
   ```
   Target: `p99` tick latency `< 5ms`, host CPU `< 70%`.
+- [ ] Run 2,000 CCU `rooms.Hub` + Hall Display load test and Argon2id auth memory-bound burst test:
+  ```bash
+  cd server-go && go test -race -v ./internal/app/lobby -run TestRoomsHub2000CCUNoBroadcastStorm
+  cd server-go && go test -race -v ./internal/app/auth -run TestAuthLoginBurstMemoryBound
+  ```
+  Target: zero oversized frame panics, `S1724 <= 65535B`, `PeerCount() == 0` on disconnect, Argon2id concurrency strictly bounded with clean `503` on saturation.
 - [ ] Run goroutine leak soak test under `-race`:
   ```bash
   cd server-go && go test -race -v ./internal/domain/tanks -run TestSoakNoGoroutineLeak

@@ -6,8 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
@@ -341,4 +346,129 @@ func TestRankedELOLeaderboardChallengerAndStatus(t *testing.T) {
 	if stMissing["error"] != "Không tìm thấy nhân vật." {
 		t.Fatalf("missing crankstatus = %+v", stMissing)
 	}
+}
+
+type queryCountTracer struct {
+	queries atomic.Int64
+}
+
+func (q *queryCountTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	q.queries.Add(1)
+	return ctx
+}
+
+func (q *queryCountTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {}
+
+func TestCAPIMilitaryRankIndexAndSingleflightCache(t *testing.T) {
+	basePool, dbURL := pgtest.OpenTestDB(t)
+	_ = basePool
+	cat := loadCatalogForHTTP(t)
+	clk := clock.NewFake(time.Unix(ranked.AnchorUnix+3600, 0))
+	ctx := context.Background()
+
+	tracer := &queryCountTracer{}
+	pcfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	pcfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(ctx, pcfg)
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer tracedPool.Close()
+
+	q := sqlcdb.New(tracedPool)
+	for i := 0; i < 5; i++ {
+		p := createHTTPTestProfile(t, ctx, q, fmt.Sprintf("sf_u%d", i), fmt.Sprintf("uuid-sf-%d", i), fmt.Sprintf("SF%d", i), 10000001)
+		if err := q.InsertGarageTank(ctx, sqlcdb.InsertGarageTankParams{
+			ProfileID: p.ProfileID, Ordinal: 0, Uuid: fmt.Sprintf("uuid-sf-t%d", i), TankID: 10000001, Level: int16(2 + i),
+		}); err != nil {
+			t.Fatalf("InsertGarageTank: %v", err)
+		}
+		if err := q.UpsertMilitaryRankStamp(ctx, sqlcdb.UpsertMilitaryRankStampParams{
+			ProfileID: p.ProfileID, Stars: int32(1 + i), AchievedAtNs: int64(1000 + i),
+		}); err != nil {
+			t.Fatalf("UpsertMilitaryRankStamp: %v", err)
+		}
+	}
+
+	// Verify idx_military_rank_leaderboard exists and is chosen by planner when seqscan is off.
+	tx, err := tracedPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+		t.Fatalf("SET LOCAL: %v", err)
+	}
+	var planJSON string
+	if err := tx.QueryRow(ctx, `
+		EXPLAIN (FORMAT JSON)
+		SELECT m.profile_id, m.stars, m.achieved_at_ns
+		FROM military_rank_stamps m
+		ORDER BY m.stars DESC, m.achieved_at_ns ASC, m.profile_id ASC
+		LIMIT 10 OFFSET 0
+	`).Scan(&planJSON); err != nil {
+		t.Fatalf("EXPLAIN: %v", err)
+	}
+	if !containsString(planJSON, "idx_military_rank_leaderboard") {
+		t.Fatalf("expected EXPLAIN plan to use idx_military_rank_leaderboard, got: %s", planJSON)
+	}
+	_ = tx.Rollback(ctx)
+
+	mux := httpserver.NewMux(httpserver.Options{Pool: tracedPool, Catalog: cat, Clock: clk})
+
+	// 100 concurrent requests on cold cache must coalesce via singleflight into 1 SQL query.
+	before := tracer.queries.Load()
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/capi/crankquery.php?rt=11&p=0&limit=10", nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	afterBurst := tracer.queries.Load()
+	if diff := afterBurst - before; diff != 1 {
+		t.Fatalf("expected 1 SQL query for 100 concurrent singleflight requests, got %d", diff)
+	}
+
+	// Subsequent hit within 20s TTL must issue 0 SQL queries and complete < 1ms.
+	t0 := time.Now()
+	hit := doGETJSON(t, mux, "/capi/crankquery.php?rt=11&p=0&limit=10")
+	elapsed := time.Since(t0)
+	if int(hit["amount"].(float64)) != 5 {
+		t.Fatalf("hit amount = %v, want 5", hit["amount"])
+	}
+	if got := tracer.queries.Load() - afterBurst; got != 0 {
+		t.Fatalf("expected 0 SQL queries on cache hit, got %d", got)
+	}
+	if elapsed > 5*time.Millisecond {
+		t.Fatalf("cache hit took %v, expected < 5ms", elapsed)
+	}
+
+	// Advance fake clock past 20s TTL -> refreshes with 1 SQL query.
+	clk.Advance(21 * time.Second)
+	_ = doGETJSON(t, mux, "/capi/crankquery.php?rt=11&p=0&limit=10")
+	if got := tracer.queries.Load() - afterBurst; got != 1 {
+		t.Fatalf("expected 1 SQL query after TTL expiry, got %d", got)
+	}
+}
+
+func containsString(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && func() bool {
+		for i := 0; i <= len(haystack)-len(needle); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	}())
 }

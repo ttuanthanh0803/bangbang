@@ -100,6 +100,7 @@ type TankActorConfig struct {
 	IsMapObject           bool
 	IsMapTurret           bool
 	IsBase                bool
+	ExecuteImmune         bool
 	OwnerID               int
 	BasicSkillID          int
 	SkillDamageMultiplier float64
@@ -132,6 +133,7 @@ type TankActor struct {
 	IsMapObject           bool
 	IsMapTurret           bool
 	IsBase                bool
+	ExecuteImmune         bool
 	OwnerID               int
 	BasicSkillID          int
 	SkillDamageMultiplier float64
@@ -196,6 +198,13 @@ type TankActor struct {
 	BattleLevel   *BattleLevelState
 
 	Behavior TankBehavior
+
+	buffSeq        uint64
+	buffTypesValid bool
+	buffTypesNowMS int64 `arena:"non_deadline"`
+	buffTypesSeq   uint64
+	buffTypesMapID int
+	buffTypesCache map[int]struct{}
 }
 
 // IsChannelingOrReady reports whether the actor's behavior is currently winding up or channeling a skill.
@@ -307,6 +316,7 @@ func NewTankActor(cfg TankActorConfig) *TankActor {
 		IsMapObject:           cfg.IsMapObject,
 		IsMapTurret:           cfg.IsMapTurret,
 		IsBase:                cfg.IsBase,
+		ExecuteImmune:         cfg.ExecuteImmune,
 		OwnerID:               cfg.OwnerID,
 		BasicSkillID:          basicSkill,
 		SkillDamageMultiplier: cfg.SkillDamageMultiplier,
@@ -436,7 +446,7 @@ func (t *TankActor) CooldownPacket(a *Arena, slot int, nowMS int64) Packet {
 
 // BuffByTemplate returns the active BuffInstance for templateID at nowMS, if present.
 func (t *TankActor) BuffByTemplate(templateID int, nowMS int64) (*BuffInstance, bool) {
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if b.TemplateID == templateID && b.End.Active && b.End.AtMS > nowMS {
 			return b, true
 		}
@@ -447,7 +457,7 @@ func (t *TankActor) BuffByTemplate(templateID int, nowMS int64) (*BuffInstance, 
 // RemoveBuffByTemplate removes any buff matching templateID and returns whether one was removed.
 // Matches tank_actions.remove_buff: even when already expired/absent, clears stale shields/versions and calls SyncSpeed.
 func (t *TankActor) RemoveBuffByTemplate(a *Arena, templateID int, nowMS int64) bool {
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if b.TemplateID == templateID {
 			return t.RemoveBuff(a, b.InstID, nowMS)
 		}
@@ -582,11 +592,21 @@ func (t *TankActor) PositionAt(nowMS int64) geometry.Point {
 
 // SetMotion configures linear movement from start toward dest clipped to map bounds and walls.
 func (t *TankActor) SetMotion(a *Arena, start, dest geometry.Point, speed float64, dir, kind uint8, nowMS int64) int64 {
+	return t.setMotionClipped(a, start, dest, speed, dir, kind, nowMS, a.ClipMotion)
+}
+
+// SetDashMotionThroughObstacles configures dash movement that ignores water walls along its path
+// while still landing outside walls and water.
+func (t *TankActor) SetDashMotionThroughObstacles(a *Arena, start, dest geometry.Point, speed float64, dir, kind uint8, nowMS int64) int64 {
+	return t.setMotionClipped(a, start, dest, speed, dir, kind, nowMS, a.ClipDashMotion)
+}
+
+func (t *TankActor) setMotionClipped(a *Arena, start, dest geometry.Point, speed float64, dir, kind uint8, nowMS int64, clipFn func(geometry.Point, geometry.Point, int64) geometry.IntPoint) int64 {
 	if t.InStasis(nowMS) || speed <= 0 {
 		dest = start
 	}
 	clamped := a.Map.ClampTankPosition(start)
-	clipped := a.ClipMotion(geometry.Point{X: float64(clamped.X), Y: float64(clamped.Y)}, dest, nowMS)
+	clipped := clipFn(geometry.Point{X: float64(clamped.X), Y: float64(clamped.Y)}, dest, nowMS)
 	startPt := geometry.Point{X: float64(clamped.X), Y: float64(clamped.Y)}
 	destPt := geometry.Point{X: float64(clipped.X), Y: float64(clipped.Y)}
 	dist := geometry.Dist(startPt, destPt)
@@ -638,11 +658,21 @@ func (t *TankActor) StopPosition(a *Arena, nowMS int64, emitStop bool) geometry.
 
 // StopPositionAt stops active motion clipped from origin toward posPt and optionally emits S1554.
 func (t *TankActor) StopPositionAt(a *Arena, nowMS int64, posPt geometry.Point, emitStop bool) geometry.IntPoint {
+	return t.stopPositionClipped(a, nowMS, posPt, emitStop, a.ClipMotion)
+}
+
+// StopPositionAtThroughObstacles stops dash motion using ClipDashMotion so water-crossing dashes
+// do not snap backward across water walls when halting on impact.
+func (t *TankActor) StopPositionAtThroughObstacles(a *Arena, nowMS int64, posPt geometry.Point, emitStop bool) geometry.IntPoint {
+	return t.stopPositionClipped(a, nowMS, posPt, emitStop, a.ClipDashMotion)
+}
+
+func (t *TankActor) stopPositionClipped(a *Arena, nowMS int64, posPt geometry.Point, emitStop bool, clipFn func(geometry.Point, geometry.Point, int64) geometry.IntPoint) geometry.IntPoint {
 	origin := posPt
 	if t.Motion != nil {
 		origin = t.Motion.Start
 	}
-	clipped := a.ClipMotion(origin, posPt, nowMS)
+	clipped := clipFn(origin, posPt, nowMS)
 	t.Position = clipped
 	t.Motion = nil
 	if emitStop {
@@ -672,7 +702,7 @@ func (t *TankActor) Cleanse(a *Arena, nowMS int64) {
 	for _, b := range t.Buffs.Values() {
 		cleanse := (b.TemplateID == 344207 || b.TemplateID == 344211 || b.TemplateID == 368305 || b.TemplateID == 368405) && b.SourceID != t.ID
 		if !cleanse && a.Catalog != nil {
-			if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
+			if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
 				cleanse = strings.TrimSpace(row["iAspect"]) == "-1"
 			}
 		}
@@ -723,7 +753,7 @@ func (t *TankActor) InStasis(nowMS int64) bool {
 
 // HasBuff reports whether an active buff instance matches templateID at nowMS.
 func (t *TankActor) HasBuff(templateID int, nowMS int64) bool {
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if b.TemplateID == templateID && b.End.Active && b.End.AtMS > nowMS {
 			return true
 		}
@@ -736,8 +766,20 @@ func (t *TankActor) BuffTypes(a *Arena, nowMS int64) map[int]struct{} {
 	if t.Buffs.Len() == 0 {
 		return nil
 	}
-	var types map[int]struct{}
-	for _, b := range t.Buffs.Values() {
+	mapID := 0
+	if a != nil {
+		mapID = a.MapID
+	}
+	if t.buffTypesValid && t.buffTypesNowMS == nowMS && t.buffTypesSeq == t.buffSeq && t.buffTypesMapID == mapID {
+		if len(t.buffTypesCache) == 0 {
+			return nil
+		}
+		return t.buffTypesCache
+	}
+	if t.buffTypesCache != nil {
+		clear(t.buffTypesCache)
+	}
+	for _, b := range t.Buffs.ValuesView() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
@@ -748,30 +790,37 @@ func (t *TankActor) BuffTypes(a *Arena, nowMS int64) map[int]struct{} {
 			continue
 		}
 		if b.EffectType != 0 {
-			if types == nil {
-				types = make(map[int]struct{}, 4)
+			if t.buffTypesCache == nil {
+				t.buffTypesCache = make(map[int]struct{}, 4)
 			}
-			types[b.EffectType] = struct{}{}
+			t.buffTypesCache[b.EffectType] = struct{}{}
 		}
 		for _, et := range b.EffectTypes {
 			if et != 0 {
-				if types == nil {
-					types = make(map[int]struct{}, 4)
+				if t.buffTypesCache == nil {
+					t.buffTypesCache = make(map[int]struct{}, 4)
 				}
-				types[et] = struct{}{}
+				t.buffTypesCache[et] = struct{}{}
 			}
 		}
 		if b.EffectType == 0 && len(b.EffectTypes) == 0 && !b.xmlCached && a.Catalog != nil {
 			b.populateXMLCache(a)
 			if b.EffectType != 0 {
-				if types == nil {
-					types = make(map[int]struct{}, 4)
+				if t.buffTypesCache == nil {
+					t.buffTypesCache = make(map[int]struct{}, 4)
 				}
-				types[b.EffectType] = struct{}{}
+				t.buffTypesCache[b.EffectType] = struct{}{}
 			}
 		}
 	}
-	return types
+	t.buffTypesValid = true
+	t.buffTypesNowMS = nowMS
+	t.buffTypesSeq = t.buffSeq
+	t.buffTypesMapID = mapID
+	if len(t.buffTypesCache) == 0 {
+		return nil
+	}
+	return t.buffTypesCache
 }
 
 func (b *BuffInstance) populateXMLCache(a *Arena) {
@@ -779,7 +828,7 @@ func (b *BuffInstance) populateXMLCache(a *Arena) {
 	if a == nil || a.Catalog == nil {
 		return
 	}
-	row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)})
+	row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)})
 	if err != nil {
 		return
 	}
@@ -959,7 +1008,7 @@ func DefenseBuff(a *Arena, templateID int) bool {
 		return true
 	}
 	if a != nil && a.Catalog != nil {
-		if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(templateID)}); err == nil && row != nil {
+		if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(templateID)}); err == nil && row != nil {
 			effType, _ := strconv.Atoi(strings.TrimSpace(row["nEffectType"]))
 			typeParam, _ := strconv.Atoi(strings.TrimSpace(row["nTypeParam"]))
 			if effType == 201 && (typeParam == 2 || typeParam == 6 || typeParam == 7) {
@@ -1003,7 +1052,7 @@ func (t *TankActor) Blocked(a *Arena, action string, nowMS int64) bool {
 	forcedBasic := (action == "attack" || action == "basic") && a != nil && a.ForcedBasicActor == t.ID
 	charm := false
 	if forcedBasic {
-		for _, b := range t.Buffs.Values() {
+		for _, b := range t.Buffs.ValuesView() {
 			if !b.End.Active || b.End.AtMS <= nowMS {
 				continue
 			}
@@ -1056,7 +1105,7 @@ func (t *TankActor) SkillSealed(a *Arena, slot int, nowMS int64) bool {
 	if slotBit == 0 {
 		return false
 	}
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
@@ -1075,7 +1124,7 @@ func (t *TankActor) SkillSealed(a *Arena, slot int, nowMS int64) bool {
 		}
 		mask := 0
 		if a != nil && a.Catalog != nil {
-			if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil {
+			if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil {
 				mask, _ = strconv.Atoi(strings.TrimSpace(row["fEffectValB"]))
 			}
 		}
@@ -1106,7 +1155,7 @@ func (t *TankActor) Speed(a *Arena, nowMS int64) float64 {
 			}
 		}
 	}
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
@@ -1254,7 +1303,7 @@ func (t *TankActor) AttrBonus(a *Arena, attrs []int, nowMS int64) *apd.Decimal {
 			_ = a.DecCtx.Add(total, total, b)
 		}
 	}
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
@@ -1420,7 +1469,7 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 	}
 	isSlow := spec.SpeedDelta != nil && spec.SpeedDelta.Negative
 	if a.Catalog != nil {
-		if row, err := a.Catalog.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(spec.TemplateID)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(spec.TemplateID)}); err == nil {
 			if effectType == 0 {
 				effectType, _ = strconv.Atoi(strings.TrimSpace(row["nEffectType"]))
 			}
@@ -1490,7 +1539,7 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 	}
 
 	var existing *BuffInstance
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		if b.TemplateID == spec.TemplateID {
 			existing = b
 			break
@@ -1547,6 +1596,7 @@ func (t *TankActor) ApplyBuff(a *Arena, spec BuffSpec, nowMS int64) (*BuffInstan
 	if a.Catalog != nil {
 		inst.populateXMLCache(a)
 	}
+	t.buffSeq++
 	if durationMS >= 0 {
 		targetID := t.ID
 		a.Queue(end.AtMS, func(ar *Arena, curMS int64) {
@@ -1610,6 +1660,7 @@ func (t *TankActor) removeBuff(a *Arena, instID uint32, nowMS int64, expired boo
 		return false
 	}
 	t.Buffs.Delete(instID)
+	t.buffSeq++
 	if !expired {
 		t.BuffVersions[inst.TemplateID]++
 	}
@@ -1977,6 +2028,7 @@ func (t *TankActor) handleDeath(a *Arena, killer *TankActor, nowMS int64) {
 		a.EmitPacket(EncodeBuffRemove(uint32(t.ID), b.InstID))
 		t.Buffs.Delete(b.InstID)
 	}
+	t.buffSeq++
 	if t.IsMapObject {
 		if a.MapObjects != nil && a.MapObjects.Installed {
 			HandleMapObjectDeath(a, a.MapObjects, t, killer, nowMS)
@@ -2684,6 +2736,11 @@ func (t *TankActor) Damage(a *Arena, target *TankActor, raw *apd.Decimal, opts D
 		target.Behavior.OnShieldBreak(a, target, sid, nowMS)
 	}
 	lifesteal := opts.Lifesteal
+	if lp, ok := t.Behavior.(LifestealProvider); ok && (!opts.HasSourceGen || opts.SourceGeneration == t.Generation) {
+		if dyn := lp.DamageLifesteal(a, t, target, opts, nowMS); dyn != nil {
+			lifesteal = dyn
+		}
+	}
 	if t.Crystal != nil {
 		if cv := t.Crystal.Vamp(a.DecCtx, t, target, VampOptions{
 			Basic:     opts.Basic,
@@ -2740,7 +2797,7 @@ func (t *TankActor) Shoot(a *Arena, dest geometry.Point, opts ShootOptions, nowM
 	durationMS := int64(600)
 	flyRange := 480.0
 	if a.Catalog != nil {
-		if row, err := a.Catalog.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skillID)}); err == nil {
+		if row, err := a.Catalog.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(skillID)}); err == nil {
 			if lt, err := strconv.ParseInt(strings.TrimSpace(row["iLifeTime"]), 10, 64); err == nil && lt > 0 {
 				durationMS = lt
 			}
@@ -2883,8 +2940,8 @@ func (t *TankActor) enhanceMapAmmoShot(a *Arena, proj *FlightProjectile, opts Sh
 	if proj.SkillTemplate != t.BasicSkillID || proj.SkillTemplate == 386100 {
 		return
 	}
-	for _, b := range t.Buffs.Values() {
-		if b.TemplateID == 203 || b.TemplateID == 204 || !b.End.Active || b.End.AtMS <= nowMS {
+	for _, b := range t.Buffs.ValuesView() {
+		if b.TemplateID == 30103 || b.TemplateID == 30104 || !b.End.Active || b.End.AtMS <= nowMS {
 			continue
 		}
 		if !b.xmlCached && a.Catalog != nil {
@@ -2939,9 +2996,9 @@ func (t *TankActor) enhanceMapAmmoShot(a *Arena, proj *FlightProjectile, opts Sh
 	}
 	if t.MapAmmoRemaining == 0 {
 		t.MapAmmoTemplate = 0
-		buffID := 204
+		buffID := 30104
 		if ammoTpl == 105 {
-			buffID = 203
+			buffID = 30103
 		}
 		t.RemoveBuffByTemplate(a, buffID, nowMS)
 	}
@@ -3530,10 +3587,11 @@ func (t *TankActor) ShiftDeadlines(deltaMS int64) {
 		slot.NextCharge.Shift(deltaMS)
 		slot.Gap.Shift(deltaMS)
 	}
-	for _, b := range t.Buffs.Values() {
+	for _, b := range t.Buffs.ValuesView() {
 		b.Started.Shift(deltaMS)
 		b.End.Shift(deltaMS)
 	}
+	t.buffSeq++
 	for i := range t.Shields {
 		t.Shields[i].ExpiresMS = shiftTimestamp(t.Shields[i].ExpiresMS, deltaMS)
 	}

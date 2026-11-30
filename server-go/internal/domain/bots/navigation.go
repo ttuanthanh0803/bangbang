@@ -1,9 +1,8 @@
 package bots
 
 import (
-	"container/heap"
 	"math"
-	"sort"
+	"sync"
 
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/pycompat"
@@ -31,9 +30,7 @@ var siegeApproachMaps = map[int]bool{
 	169: true,
 }
 
-// Navigation precomputes/caches walkability and runs bounded A* on a 24px lattice.
-type Navigation struct {
-	bm            *geometry.BattleMap
+type staticNavGraph struct {
 	walkable      map[geometry.IntPoint]bool
 	neighborEdges map[geometry.IntPoint][]geometry.IntPoint
 	compID        map[geometry.IntPoint]int
@@ -42,8 +39,143 @@ type Navigation struct {
 	nextComp      int
 }
 
+type staticNavEntry struct {
+	once  sync.Once
+	graph *staticNavGraph
+}
+
+var staticNavCache sync.Map
+
+func getStaticNavGraph(md *geometry.MapData) *staticNavGraph {
+	if md == nil {
+		return nil
+	}
+	v, ok := staticNavCache.Load(md)
+	if !ok {
+		actual, _ := staticNavCache.LoadOrStore(md, &staticNavEntry{})
+		v = actual
+	}
+	entry := v.(*staticNavEntry)
+	entry.once.Do(func() {
+		entry.graph = buildStaticNavGraph(md)
+	})
+	return entry.graph
+}
+
+func buildStaticNavGraph(md *geometry.MapData) *staticNavGraph {
+	tmpBM := geometry.NewBattleMap(md)
+	cols := md.Width/GridStep + 1
+	rows := md.Height/GridStep + 1
+	gridCap := max(256, cols*rows)
+	walkable := make(map[geometry.IntPoint]bool, gridCap)
+	neighborEdges := make(map[geometry.IntPoint][]geometry.IntPoint, gridCap)
+	compID := make(map[geometry.IntPoint]int, gridCap)
+	compNodes := make(map[int][]geometry.IntPoint, 16)
+	compSets := make(map[int]map[geometry.IntPoint]bool, 16)
+
+	for x := 12; x <= md.Width; x += GridStep {
+		for y := 12; y <= md.Height; y += GridStep {
+			pt := geometry.IntPoint{X: x, Y: y}
+			walkable[pt] = tmpBM.CanWalkTo(ptF(pt))
+		}
+	}
+
+	tmpNav := &Navigation{
+		bm:            tmpBM,
+		walkable:      walkable,
+		neighborEdges: neighborEdges,
+	}
+	computeEdges := func(pt geometry.IntPoint) []geometry.IntPoint {
+		if edges, ok := neighborEdges[pt]; ok {
+			return edges
+		}
+		pf := ptF(pt)
+		var out []geometry.IntPoint
+		for _, d := range dirs8 {
+			np := geometry.IntPoint{X: pt.X + d.X*GridStep, Y: pt.Y + d.Y*GridStep}
+			if tmpNav.Clear(pf, ptF(np)) {
+				out = append(out, np)
+			}
+		}
+		neighborEdges[pt] = out
+		return out
+	}
+
+	for x := 12; x <= md.Width; x += GridStep {
+		for y := 12; y <= md.Height; y += GridStep {
+			pt := geometry.IntPoint{X: x, Y: y}
+			if walkable[pt] {
+				computeEdges(pt)
+			}
+		}
+	}
+
+	nextComp := 0
+	for x := 12; x <= md.Width; x += GridStep {
+		for y := 12; y <= md.Height; y += GridStep {
+			src := geometry.IntPoint{X: x, Y: y}
+			if !walkable[src] {
+				continue
+			}
+			if _, ok := compID[src]; ok {
+				continue
+			}
+			nextComp++
+			cid := nextComp
+			queue := []geometry.IntPoint{src}
+			seen := map[geometry.IntPoint]bool{src: true}
+			compID[src] = cid
+			for head := 0; head < len(queue); head++ {
+				p := queue[head]
+				for _, q := range computeEdges(p) {
+					if seen[q] {
+						continue
+					}
+					seen[q] = true
+					compID[q] = cid
+					queue = append(queue, q)
+				}
+			}
+			compSets[cid] = seen
+			compNodes[cid] = queue
+		}
+	}
+
+	return &staticNavGraph{
+		walkable:      walkable,
+		neighborEdges: neighborEdges,
+		compID:        compID,
+		compNodes:     compNodes,
+		compSets:      compSets,
+		nextComp:      nextComp,
+	}
+}
+
+// Navigation precomputes/caches walkability and runs bounded A* on a 24px lattice.
+type Navigation struct {
+	bm            *geometry.BattleMap
+	static        *staticNavGraph
+	walkable      map[geometry.IntPoint]bool
+	neighborEdges map[geometry.IntPoint][]geometry.IntPoint
+	compID        map[geometry.IntPoint]int
+	compNodes     map[int][]geometry.IntPoint
+	compSets      map[int]map[geometry.IntPoint]bool
+	nextComp      int
+	scratchCost   map[geometry.IntPoint]float64
+	scratchParent map[geometry.IntPoint]geometry.IntPoint
+	scratchOpen   []astarEntry
+}
+
 // NewNavigation builds a 24px navigation graph for bm matching Python Navigation.
 func NewNavigation(bm *geometry.BattleMap) *Navigation {
+	if bm != nil && bm.IsPristineCatalogMap() {
+		if g := getStaticNavGraph(bm.Data); g != nil {
+			return &Navigation{
+				bm:     bm,
+				static: g,
+			}
+		}
+	}
 	return &Navigation{
 		bm:            bm,
 		walkable:      make(map[geometry.IntPoint]bool, 4096),
@@ -55,6 +187,7 @@ func NewNavigation(bm *geometry.BattleMap) *Navigation {
 }
 
 func (n *Navigation) reset() {
+	n.static = nil
 	n.walkable = make(map[geometry.IntPoint]bool, 4096)
 	n.neighborEdges = make(map[geometry.IntPoint][]geometry.IntPoint, 1024)
 	n.compID = make(map[geometry.IntPoint]int, 4096)
@@ -85,10 +218,20 @@ func (n *Navigation) CanWalk(pt geometry.IntPoint) bool {
 	if n.bm == nil {
 		return false
 	}
-	if ok, cached := n.walkable[pt]; cached {
-		return ok
+	if n.static != nil {
+		if ok, cached := n.static.walkable[pt]; cached {
+			return ok
+		}
+	}
+	if n.walkable != nil {
+		if ok, cached := n.walkable[pt]; cached {
+			return ok
+		}
 	}
 	ok := n.bm.CanWalkTo(ptF(pt))
+	if n.walkable == nil {
+		n.walkable = make(map[geometry.IntPoint]bool, 64)
+	}
 	n.walkable[pt] = ok
 	return ok
 }
@@ -98,7 +241,15 @@ func (n *Navigation) Neighbors(pt geometry.IntPoint) []geometry.IntPoint {
 	if n.bm == nil {
 		return nil
 	}
-	if fastClearMaps[n.bm.ID] {
+	if n.static != nil {
+		if cached, ok := n.static.neighborEdges[pt]; ok {
+			return cached
+		}
+		if w, ok := n.static.walkable[pt]; ok && !w {
+			return nil
+		}
+	}
+	if fastClearMaps[n.bm.ID] && n.neighborEdges != nil {
 		if cached, ok := n.neighborEdges[pt]; ok {
 			return cached
 		}
@@ -113,7 +264,7 @@ func (n *Navigation) Neighbors(pt geometry.IntPoint) []geometry.IntPoint {
 	}
 	if fastClearMaps[n.bm.ID] {
 		if n.neighborEdges == nil {
-			n.neighborEdges = make(map[geometry.IntPoint][]geometry.IntPoint, 1024)
+			n.neighborEdges = make(map[geometry.IntPoint][]geometry.IntPoint, 64)
 		}
 		n.neighborEdges[pt] = out
 	}
@@ -130,23 +281,33 @@ func (n *Navigation) Nearest(pos geometry.Point) (geometry.IntPoint, bool) {
 		pt   geometry.IntPoint
 		dist float64
 	}
-	choices := make([]cand, 0, 49)
+	var choices [49]cand
+	count := 0
 	for dx := -3; dx <= 3; dx++ {
 		for dy := -3; dy <= 3; dy++ {
 			p := geometry.IntPoint{
 				X: center.X + dx*GridStep,
 				Y: center.Y + dy*GridStep,
 			}
-			choices = append(choices, cand{
+			choices[count] = cand{
 				pt:   p,
 				dist: geometry.Dist(pos, ptF(p)),
-			})
+			}
+			count++
 		}
 	}
-	sort.SliceStable(choices, func(i, j int) bool {
-		return choices[i].dist < choices[j].dist
-	})
-	for _, c := range choices {
+	// Stable insertion sort matching sort.SliceStable without heap allocation.
+	for i := 1; i < len(choices); i++ {
+		x := choices[i]
+		j := i - 1
+		for j >= 0 && x.dist < choices[j].dist {
+			choices[j+1] = choices[j]
+			j--
+		}
+		choices[j+1] = x
+	}
+	for i := 0; i < len(choices); i++ {
+		c := choices[i]
 		pf := ptF(c.pt)
 		if n.Clear(pf, pf) && n.Clear(pos, pf) {
 			return c.pt, true
@@ -156,8 +317,20 @@ func (n *Navigation) Nearest(pos geometry.Point) (geometry.IntPoint, bool) {
 }
 
 func (n *Navigation) reachable(source geometry.IntPoint) (map[geometry.IntPoint]bool, []geometry.IntPoint) {
-	if cid, ok := n.compID[source]; ok {
-		return n.compSets[cid], n.compNodes[cid]
+	if n.static != nil {
+		if cid, ok := n.static.compID[source]; ok {
+			return n.static.compSets[cid], n.static.compNodes[cid]
+		}
+	}
+	if n.compID != nil {
+		if cid, ok := n.compID[source]; ok {
+			return n.compSets[cid], n.compNodes[cid]
+		}
+	}
+	if n.compID == nil {
+		n.compID = make(map[geometry.IntPoint]int, 64)
+		n.compNodes = make(map[int][]geometry.IntPoint, 4)
+		n.compSets = make(map[int]map[geometry.IntPoint]bool, 4)
 	}
 	n.nextComp++
 	cid := n.nextComp
@@ -197,6 +370,10 @@ func (n *Navigation) Clear(a, b geometry.Point) bool {
 	if n.bm == nil {
 		return false
 	}
+	if n.static != nil && a == b &&
+		a.X == float64(pycompat.Round(a.X)) && a.Y == float64(pycompat.Round(a.Y)) {
+		return n.CanWalk(geometry.IntPoint{X: int(a.X), Y: int(a.Y)})
+	}
 	if fastClearMaps[n.bm.ID] &&
 		math.Max(math.Abs(b.X-a.X), math.Abs(b.Y-a.Y)) <= GridStep &&
 		a.X == float64(pycompat.Round(a.X)) && a.Y == float64(pycompat.Round(a.Y)) &&
@@ -220,17 +397,13 @@ func octileEstimate(p, end geometry.IntPoint) float64 {
 	return dx + (math.Sqrt2-1)*dy
 }
 
-type astarNode struct {
-	pt  geometry.IntPoint
-	f   float64
-	g   float64
-	idx int
+type astarEntry struct {
+	pt geometry.IntPoint
+	f  float64
+	g  float64
 }
 
-type astarHeap []*astarNode
-
-func (h astarHeap) Len() int { return len(h) }
-func (h astarHeap) Less(i, j int) bool {
+func astarLess(h []astarEntry, i, j int) bool {
 	if h[i].f != h[j].f {
 		return h[i].f < h[j].f
 	}
@@ -242,23 +415,46 @@ func (h astarHeap) Less(i, j int) bool {
 	}
 	return h[i].pt.Y < h[j].pt.Y
 }
-func (h astarHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].idx = i
-	h[j].idx = j
+
+func pushAStarHeap(h *[]astarEntry, nd astarEntry) {
+	s := append(*h, nd)
+	i := len(s) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !astarLess(s, i, parent) {
+			break
+		}
+		s[parent], s[i] = s[i], s[parent]
+		i = parent
+	}
+	*h = s
 }
-func (h *astarHeap) Push(x any) {
-	nd := x.(*astarNode)
-	nd.idx = len(*h)
-	*h = append(*h, nd)
-}
-func (h *astarHeap) Pop() any {
-	old := *h
-	nd := old[len(old)-1]
-	old[len(old)-1] = nil
-	nd.idx = -1
-	*h = old[:len(old)-1]
-	return nd
+
+func popAStarHeap(h *[]astarEntry) astarEntry {
+	s := *h
+	top := s[0]
+	n := len(s) - 1
+	if n > 0 {
+		s[0] = s[n]
+		i := 0
+		for {
+			left := 2*i + 1
+			if left >= n {
+				break
+			}
+			smallest := left
+			if right := left + 1; right < n && astarLess(s, right, left) {
+				smallest = right
+			}
+			if !astarLess(s, smallest, i) {
+				break
+			}
+			s[i], s[smallest] = s[smallest], s[i]
+			i = smallest
+		}
+	}
+	*h = s[:n]
+	return top
 }
 
 // Path computes an A* grid path matching Python Navigation.path.
@@ -362,17 +558,31 @@ func (n *Navigation) gridPath(
 		}
 	}
 
-	cost := map[geometry.IntPoint]float64{src: 0}
-	parent := make(map[geometry.IntPoint]geometry.IntPoint, 256)
+	if n.scratchCost == nil {
+		n.scratchCost = make(map[geometry.IntPoint]float64, 512)
+	} else {
+		clear(n.scratchCost)
+	}
+	if n.scratchParent == nil {
+		n.scratchParent = make(map[geometry.IntPoint]geometry.IntPoint, 512)
+	} else {
+		clear(n.scratchParent)
+	}
+	cost := n.scratchCost
+	cost[src] = 0
+	parent := n.scratchParent
 	best := src
 	bestDist := geometry.Dist(ptF(src), ptF(dst))
 
-	var open astarHeap
-	heap.Push(&open, &astarNode{
+	open := n.scratchOpen[:0]
+	pushAStarHeap(&open, astarEntry{
 		pt: src,
 		f:  octileEstimate(src, dst),
 		g:  0,
 	})
+	defer func() {
+		n.scratchOpen = open[:0]
+	}()
 
 	originalBounds := fastClearMaps[n.bm.ID]
 	hasBounds := false
@@ -411,13 +621,18 @@ func (n *Navigation) gridPath(
 		pos   geometry.Point
 		limit float64
 	}
+	var bLimitsBuf [16]blockerLim
 	var bLimits []blockerLim
 	if len(avoidAllies) > 0 {
-		bLimits = make([]blockerLim, len(avoidAllies))
+		if len(avoidAllies) <= len(bLimitsBuf) {
+			bLimits = bLimitsBuf[:len(avoidAllies)]
+		} else {
+			bLimits = make([]blockerLim, len(avoidAllies))
+		}
 	}
 
-	for iter := 0; iter < MaxPathNodes && open.Len() > 0; iter++ {
-		cur := heap.Pop(&open).(*astarNode)
+	for iter := 0; iter < MaxPathNodes && len(open) > 0; iter++ {
+		cur := popAStarHeap(&open)
 		if cur.g != cost[cur.pt] {
 			continue
 		}
@@ -476,7 +691,7 @@ func (n *Navigation) gridPath(
 			if oldG, ok := cost[nxt]; !ok || ng < oldG {
 				cost[nxt] = ng
 				parent[nxt] = cur.pt
-				heap.Push(&open, &astarNode{
+				pushAStarHeap(&open, astarEntry{
 					pt: nxt,
 					f:  ng + octileEstimate(nxt, dst),
 					g:  ng,

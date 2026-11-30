@@ -166,3 +166,14 @@ func TestStandardPacketsMatchGoldenWireShapes(t *testing.T) {
 	assertBytes("S1165", protocol.EncodeGetTankSkinResult(protocol.GetTankSkinOK, 2901001), "10008d04000000000100000009442c00")
 	assertBytes("S1185", protocol.EncodeRepeatGiveTankSkin(3000151), "0c00a1040000000057c72d00")
 }
+
+func TestEncodeFrameSafeRejectsOversizedPayloadWithoutPanic(t *testing.T) {
+	maxPayload := make([]byte, protocol.MaxFrameSize-protocol.HeaderSize)
+	if frame, err := protocol.EncodeFrameSafe(protocol.MsgSTip, maxPayload); err != nil || len(frame) != protocol.MaxFrameSize {
+		t.Fatalf("max payload = (len=%d, %v), want (65535, nil)", len(frame), err)
+	}
+	tooLarge := make([]byte, protocol.MaxFrameSize-protocol.HeaderSize+1)
+	if _, err := protocol.EncodeFrameSafe(protocol.MsgSTip, tooLarge); err != protocol.ErrFrameTooLarge {
+		t.Fatalf("oversized payload err = %v, want ErrFrameTooLarge", err)
+	}
+}

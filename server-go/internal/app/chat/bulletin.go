@@ -13,12 +13,16 @@ func (s *Service) MuteProfile(ctx context.Context, profileID, untilSec int64, re
 		return nil
 	}
 	q := sqlcdb.New(s.pool)
-	return q.UpsertChatMute(ctx, sqlcdb.UpsertChatMuteParams{
+	err := q.UpsertChatMute(ctx, sqlcdb.UpsertChatMuteParams{
 		ProfileID:     profileID,
 		MutedUntilSec: untilSec,
 		Reason:        reason,
 		MutedBy:       mutedBy,
 	})
+	if err == nil {
+		s.InvalidateProfile(profileID)
+	}
+	return err
 }
 
 // UnmuteProfile lifts any active chat mute for profileID.
@@ -27,7 +31,11 @@ func (s *Service) UnmuteProfile(ctx context.Context, profileID int64) error {
 		return nil
 	}
 	q := sqlcdb.New(s.pool)
-	return q.DeleteChatMute(ctx, profileID)
+	err := q.DeleteChatMute(ctx, profileID)
+	if err == nil {
+		s.InvalidateProfile(profileID)
+	}
+	return err
 }
 
 // BroadcastBulletin pushes an S3502 SystemBulletinNotify to all online CHAT sessions.

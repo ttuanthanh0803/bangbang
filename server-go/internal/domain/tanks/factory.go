@@ -208,7 +208,7 @@ func skillRow(cat *gamedata.Catalog, id int) gamedata.Row {
 	if cat == nil {
 		return nil
 	}
-	row, err := cat.TableRow("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(id)})
+	row, err := cat.TableRowRef("SkillTemplate_table.xml", map[string]string{"nId": strconv.Itoa(id)})
 	if err != nil {
 		return nil
 	}
@@ -219,7 +219,7 @@ func effectRow(cat *gamedata.Catalog, id int) gamedata.Row {
 	if cat == nil {
 		return nil
 	}
-	row, err := cat.TableRow("EffectTemplate_table.xml", map[string]string{"nId": strconv.Itoa(id)})
+	row, err := cat.TableRowRef("EffectTemplate_table.xml", map[string]string{"nId": strconv.Itoa(id)})
 	if err != nil {
 		return nil
 	}
@@ -230,7 +230,7 @@ func buffRow(cat *gamedata.Catalog, id int) gamedata.Row {
 	if cat == nil {
 		return nil
 	}
-	row, err := cat.TableRow("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(id)})
+	row, err := cat.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(id)})
 	if err != nil {
 		return nil
 	}
