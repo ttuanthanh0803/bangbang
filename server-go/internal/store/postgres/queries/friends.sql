@@ -1,16 +1,49 @@
 -- Friends & Relations
 
+-- name: AdvisoryLockProfile :exec
+SELECT pg_advisory_xact_lock($1::bigint);
+
 -- name: GetProfileByNameLower :one
-SELECT * FROM profiles WHERE LOWER(name) = LOWER($1) LIMIT 1;
+SELECT * FROM profiles WHERE LOWER(name) = LOWER($1) ORDER BY profile_id ASC LIMIT 1;
+
+-- name: UpdateProfileLastSeen :exec
+UPDATE profiles SET last_seen_sec = $2 WHERE profile_id = $1;
 
 -- name: GetProfileSetting :one
 SELECT value FROM profile_settings WHERE profile_id = $1 AND setting_key = $2;
+
+-- name: GetProfileRankRating :one
+SELECT COALESCE((
+    SELECT re.rating FROM rank_entries re
+    WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+      AND re.entry_key = 'human:' || $1::bigint::text
+    LIMIT 1
+), 0)::integer AS rank_rating;
+
+-- name: GetProfileGuildTeamInfo :one
+SELECT
+    gm.guild_id,
+    g.level AS guild_level,
+    g.name AS guild_name,
+    gm.team_id,
+    COALESCE(gt.level, 0)::bigint AS team_level,
+    COALESCE(gt.name, '')::text AS team_name
+FROM guild_members gm
+JOIN guilds g ON g.id = gm.guild_id
+LEFT JOIN guild_teams gt ON gt.id = gm.team_id
+WHERE gm.profile_id = $1;
 
 -- name: ListFriendProfiles :many
 SELECT
     p.profile_id, p.char_uuid, p.name, p.level, p.sex, p.vip_level,
     p.avatar, p.decorate_id,
-    COALESCE(ga.last_seen_sec, 0)::bigint AS last_seen_sec
+    GREATEST(p.last_seen_sec, COALESCE(ga.last_seen_sec, 0))::bigint AS last_seen_sec,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM friendships f
 JOIN profiles p ON p.profile_id = f.friend_profile_id
 LEFT JOIN guild_accounts ga ON ga.profile_id = p.profile_id
@@ -38,7 +71,13 @@ WHERE (profile_id = $1 AND friend_profile_id = $2)
 -- name: ListFriendApplies :many
 SELECT
     a.applicant_profile_id, a.apply_origin, a.created_at_sec,
-    p.char_uuid, p.name, p.avatar, p.level, p.vip_level, p.sex
+    p.char_uuid, p.name, p.avatar, p.level, p.vip_level, p.sex,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM friend_applies a
 JOIN profiles p ON p.profile_id = a.applicant_profile_id
 WHERE a.target_profile_id = $1
@@ -73,12 +112,40 @@ SELECT
     r.relation_type, r.created_at_sec,
     p.profile_id, p.char_uuid, p.name, p.level, p.sex, p.vip_level,
     p.avatar, p.decorate_id,
-    COALESCE(ga.last_seen_sec, 0)::bigint AS last_seen_sec
+    GREATEST(p.last_seen_sec, COALESCE(ga.last_seen_sec, 0))::bigint AS last_seen_sec,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM player_relations r
 JOIN profiles p ON p.profile_id = r.target_profile_id
 LEFT JOIN guild_accounts ga ON ga.profile_id = p.profile_id
 WHERE r.profile_id = $1
 ORDER BY r.created_at_sec ASC, p.profile_id ASC;
+
+-- name: ListQuickAddCandidates :many
+SELECT p.*
+FROM profiles p
+WHERE p.profile_id <> $1
+  AND NOT EXISTS (
+      SELECT 1 FROM friendships f
+      WHERE f.profile_id = $1 AND f.friend_profile_id = p.profile_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM player_relations r
+      WHERE r.relation_type = 2
+        AND ((r.profile_id = $1 AND r.target_profile_id = p.profile_id)
+          OR (r.profile_id = p.profile_id AND r.target_profile_id = $1))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM friend_applies a
+      WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
+         OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
+  )
+ORDER BY p.last_seen_sec DESC, p.profile_id DESC
+LIMIT $2;
 
 -- name: CountRelationsByType :one
 SELECT COUNT(*)::bigint FROM player_relations WHERE profile_id = $1 AND relation_type = $2;

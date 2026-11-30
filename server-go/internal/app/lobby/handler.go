@@ -70,6 +70,7 @@ type Service struct {
 	friendSvc         *economy.FriendService
 	soloPvERooms      map[int64]int
 	postBattleRooms   map[int64]postBattleInfo
+	lastPresence      map[int64][3]uint8
 }
 
 const loginSnapTTL = 15 * time.Second
@@ -132,6 +133,7 @@ func NewService(
 		peerSessions:     make(map[int64]*session.ClientSession),
 		peerGens:         make(map[int64]string),
 		postBattleRooms:  make(map[int64]postBattleInfo),
+		lastPresence:     make(map[int64][3]uint8),
 	}
 	svc.roomHub = rooms.NewHub(rooms.HubConfig{
 		Clock:         clk,
@@ -171,6 +173,7 @@ func NewService(
 		},
 	})
 	svc.friendSvc = economy.NewFriendService(pool, clk, svc.friendPresence)
+	svc.friendSvc.SetCatalog(catalog)
 	svc.chatSvc.SetBlocks(svc.friendSvc)
 	return svc
 }
@@ -463,10 +466,11 @@ func (s *Service) handleGATE(
 			_ = s.sendFrames(cs, guildSnap)
 		}
 		if s.friendSvc != nil {
+			s.friendSvc.TouchLastSeen(ctx, boundProfile)
 			if relFrames, rErr := s.friendSvc.InitRelationFrames(ctx, boundProfile); rErr == nil && len(relFrames) > 0 {
 				_ = s.sendFrames(cs, relFrames)
 			}
-			s.broadcastFriendPresence(ctx, boundProfile)
+			s.broadcastFriendPresenceIfChanged(ctx, boundProfile)
 		}
 		s.maybeSendReconnectSnapshot(cs, boundProfile)
 		s.flushRoomEvents(boundProfile)
@@ -900,7 +904,11 @@ func (s *Service) handleGATE(
 		s.setHallWatcher(boundProfile, false)
 		pb, ob := serializeMemberBriefs(rooms.MemberData{ProfileID: boundProfile, Profile: peer})
 		cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, peer.GuildBuffs)
-		return cs.Send(protocol.EncodeStartGame(handle.SceneID, uint32(modes.WorldBossMapID), 7, [][]byte{cb}, nil, 0))
+		if err := cs.Send(protocol.EncodeStartGame(handle.SceneID, uint32(modes.WorldBossMapID), 7, [][]byte{cb}, nil, 0)); err != nil {
+			return err
+		}
+		s.broadcastFriendPresenceIfChanged(ctx, boundProfile)
+		return nil
 
 	case 304:
 		if !bound {
@@ -1067,7 +1075,9 @@ func (s *Service) handleGATE(
 		}
 		return s.handleGuildFrame(ctx, cs, boundProfile, f)
 
-	case protocol.MsgCRequestAddFriend,
+	case protocol.MsgCRequestCharState,
+		protocol.MsgCRequestQuickAddFriend,
+		protocol.MsgCRequestAddFriend,
 		protocol.MsgCApproveFriendApply,
 		protocol.MsgCApproveAllFriendApply,
 		protocol.MsgCIgnoreFriendApply,
@@ -1747,8 +1757,11 @@ func (s *Service) handleCharacterRename(ctx context.Context, cs *session.ClientS
 		return cs.Send(protocol.EncodeTip(75, err.Error()))
 	}
 	s.clearLoginSnapshot(cs)
-	if !sameNameInTx && s.chatSvc != nil {
-		s.chatSvc.InvalidateProfile(profileID)
+	if !sameNameInTx {
+		if s.chatSvc != nil {
+			s.chatSvc.InvalidateProfile(profileID)
+		}
+		s.broadcastFriendPresence(ctx, profileID)
 	}
 	if sameNameInTx {
 		updatedSnap, err := s.loadSnapshot(ctx, profileID)
@@ -1866,7 +1879,11 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 		s.clearPostBattleScene(boundProfile)
 		s.setSoloPvERoom(boundProfile, reqMapID)
 		s.setHallWatcher(boundProfile, false)
-		return cs.Send(enterPkt)
+		if err := cs.Send(enterPkt); err != nil {
+			return err
+		}
+		s.broadcastFriendPresenceIfChanged(ctx, boundProfile)
+		return nil
 	}
 	s.clearPostBattleScene(boundProfile)
 	s.setSoloPvERoom(boundProfile, reqMapID)
@@ -1897,7 +1914,11 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 		return cs.Send(protocol.EncodeTip(uint32(reqMsgID), msg))
 	}
 	startPkt := protocol.EncodeStartGame(handle.SceneID, uint32(canonical), 4, [][]byte{cb}, nil, 0)
-	return s.sendFrames(cs, [][]byte{enterPkt, startPkt})
+	if err := s.sendFrames(cs, [][]byte{enterPkt, startPkt}); err != nil {
+		return err
+	}
+	s.broadcastFriendPresenceIfChanged(ctx, boundProfile)
+	return nil
 }
 
 func (s *Service) questChangedBytes(ctx context.Context, profileID int64) []byte {

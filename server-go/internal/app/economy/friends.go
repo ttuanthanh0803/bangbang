@@ -3,6 +3,7 @@ package economy
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -10,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/ranked"
+	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
@@ -26,10 +29,14 @@ const (
 // PresenceFunc resolves live online/room/battle state for a profile.
 type PresenceFunc func(profileID int64) (online bool, state uint8, roomType uint8)
 
+// CharLiveStateFunc resolves live state, room ID, room type, and scene ID for C606 NotifyCharState.
+type CharLiveStateFunc func(profileID int64) (state uint8, roomID uint32, roomType uint8, sceneID uint32)
+
 // FriendOpResult holds outbound frames routed by connection role and recipient profile ID.
 type FriendOpResult struct {
-	GateFrames map[int64][][]byte
-	ChatFrames map[int64][][]byte
+	GateFrames           map[int64][][]byte
+	ChatFrames           map[int64][][]byte
+	ChatFallbackGateTips map[int64][][]byte
 }
 
 func (r *FriendOpResult) addGate(profileID int64, frames ...[]byte) {
@@ -46,11 +53,47 @@ func (r *FriendOpResult) addChat(profileID int64, frames ...[]byte) {
 	r.ChatFrames[profileID] = append(r.ChatFrames[profileID], frames...)
 }
 
+func (r *FriendOpResult) addChatFallbackTip(profileID int64, reqMsgID uint16, msg string) {
+	if msg == "" {
+		return
+	}
+	if r.ChatFallbackGateTips == nil {
+		r.ChatFallbackGateTips = make(map[int64][][]byte)
+	}
+	r.ChatFallbackGateTips[profileID] = append(r.ChatFallbackGateTips[profileID], protocol.EncodeTip(uint32(reqMsgID), msg))
+}
+
+func applyResultFallbackTip(code uint8) string {
+	switch code {
+	case protocol.ApplyFriendOK:
+		return "Đã gửi lời mời kết bạn."
+	case protocol.ApplyFriendErrApplyListFull:
+		return "Danh sách lời mời kết bạn của đối phương đã đầy."
+	case protocol.ApplyFriendErrInBlacklist:
+		return "Bạn đang nằm trong danh sách đen của đối phương."
+	case protocol.ApplyFriendErrClosed:
+		return "Đối phương đã tắt nhận lời mời kết bạn."
+	case protocol.ApplyFriendErrAlreadyApply:
+		return "Bạn đã gửi lời mời kết bạn tới người chơi này rồi."
+	case protocol.ApplyFriendErrAlreadyFriend:
+		return "Người chơi này đã là bạn bè của bạn."
+	case protocol.ApplyFriendErrCannotAddSelf:
+		return "Không thể tự kết bạn với chính mình."
+	case protocol.ApplyFriendErrInSelfBlack:
+		return "Người chơi này đang nằm trong danh sách đen của bạn."
+	case protocol.ApplyFriendErrSelfFull:
+		return "Danh sách bạn bè của bạn đã đầy."
+	default:
+		return ""
+	}
+}
+
 // FriendService manages friendships, pending friend requests, and player blacklists.
 type FriendService struct {
 	pool     *pgxpool.Pool
 	clk      clock.Clock
 	presence PresenceFunc
+	catalog  *gamedata.Catalog
 }
 
 // NewFriendService constructs a FriendService.
@@ -63,6 +106,45 @@ func NewFriendService(pool *pgxpool.Pool, clk clock.Clock, presence PresenceFunc
 		clk:      clk,
 		presence: presence,
 	}
+}
+
+// SetCatalog attaches the gamedata catalog used to compute BoosterAttack in BUDDY_BRIEF.
+func (s *FriendService) SetCatalog(cat *gamedata.Catalog) {
+	s.catalog = cat
+}
+
+func lockProfilesTx(ctx context.Context, q *sqlcdb.Queries, ids ...int64) error {
+	unique := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if !slices.Contains(unique, id) {
+			unique = append(unique, id)
+		}
+	}
+	slices.Sort(unique)
+	for _, id := range unique {
+		if err := q.AdvisoryLockProfile(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *FriendService) hasSettingFlag(ctx context.Context, q *sqlcdb.Queries, profileID int64, flag uint32) bool {
+	valStr, err := q.GetProfileSetting(ctx, sqlcdb.GetProfileSettingParams{
+		ProfileID:  profileID,
+		SettingKey: int32(protocol.MsgCSaveSettingFlags),
+	})
+	if err != nil {
+		return false
+	}
+	flags, err := strconv.ParseUint(valStr, 10, 32)
+	if err != nil {
+		return false
+	}
+	return uint32(flags)&flag != 0
 }
 
 // IsBlocked implements chat.BlockChecker: reports whether receiverID has blacklisted senderID.
@@ -78,6 +160,49 @@ func (s *FriendService) IsBlocked(ctx context.Context, senderID, receiverID int6
 	return err == nil && blocked
 }
 
+// IsFriend reports whether profile a and profile b are friends.
+func (s *FriendService) IsFriend(ctx context.Context, a, b int64) bool {
+	if s == nil || s.pool == nil || a <= 0 || b <= 0 {
+		return false
+	}
+	ok, err := sqlcdb.New(s.pool).IsFriend(ctx, sqlcdb.IsFriendParams{
+		ProfileID:       a,
+		FriendProfileID: b,
+	})
+	return err == nil && ok
+}
+
+// RejectsStrangers reports whether targetID has CSFB_REJECT_STRANGER enabled.
+func (s *FriendService) RejectsStrangers(ctx context.Context, targetID int64) bool {
+	if s == nil || s.pool == nil || targetID <= 0 {
+		return false
+	}
+	return s.hasSettingFlag(ctx, sqlcdb.New(s.pool), targetID, protocol.SettingFlagRejectStranger)
+}
+
+// IsWhisperBlocked reports whether senderID is blocked from whispering/inviting receiverID
+// due to receiverID's blacklist or CSFB_REJECT_STRANGER setting.
+func (s *FriendService) IsWhisperBlocked(ctx context.Context, senderID, receiverID int64) bool {
+	if s.IsBlocked(ctx, senderID, receiverID) {
+		return true
+	}
+	if s.RejectsStrangers(ctx, receiverID) && !s.IsFriend(ctx, senderID, receiverID) {
+		return true
+	}
+	return false
+}
+
+// TouchLastSeen updates profiles.last_seen_sec to the current clock unix timestamp.
+func (s *FriendService) TouchLastSeen(ctx context.Context, profileID int64) {
+	if s == nil || s.pool == nil || profileID <= 0 {
+		return
+	}
+	_ = sqlcdb.New(s.pool).UpdateProfileLastSeen(ctx, sqlcdb.UpdateProfileLastSeenParams{
+		ProfileID:   profileID,
+		LastSeenSec: s.clk.Now().Unix(),
+	})
+}
+
 func (s *FriendService) resolvePresence(profileID int64) (bool, uint8, uint8) {
 	if s.presence == nil {
 		return false, 0, 0
@@ -85,21 +210,49 @@ func (s *FriendService) resolvePresence(profileID int64) (bool, uint8, uint8) {
 	return s.presence(profileID)
 }
 
-func (s *FriendService) buddyFromProfile(p sqlcdb.Profile, lastSeen int64) protocol.GuildBuddyWire {
+func eloFieldsForRating(rating int32) (uint8, int16) {
+	if rating <= 0 {
+		return 0, 0
+	}
+	sec := ranked.SectionForRating(int(rating))
+	return uint8(sec.ID), int16(rating)
+}
+
+func (s *FriendService) boosterScore(ctx context.Context, q *sqlcdb.Queries, profileID int64) uint32 {
+	if s.catalog == nil || profileID <= 0 {
+		return 0
+	}
+	score, err := GetActiveBoosterScore(ctx, q, s.catalog, profileID)
+	if err != nil || score <= 0 {
+		return 0
+	}
+	return uint32(score)
+}
+
+func (s *FriendService) buddyFromProfile(ctx context.Context, q *sqlcdb.Queries, p sqlcdb.Profile, lastSeen int64) protocol.GuildBuddyWire {
 	online, state, roomType := s.resolvePresence(p.ProfileID)
+	if lastSeen <= 0 {
+		lastSeen = p.LastSeenSec
+	}
+	rankRating, _ := q.GetProfileRankRating(ctx, p.ProfileID)
+	eloSec, elo := eloFieldsForRating(rankRating)
+	boosterAtk := s.boosterScore(ctx, q, p.ProfileID)
 	return protocol.GuildBuddyWire{
-		ProfileID:  uint32(p.ProfileID),
-		CharUUID:   p.CharUuid,
-		Name:       p.Name,
-		Level:      uint8(p.Level),
-		Sex:        uint8(p.Sex),
-		Connected:  online,
-		State:      state,
-		RoomType:   roomType,
-		VIPLevel:   uint8(p.VipLevel),
-		LastSeen:   uint32(max(0, lastSeen)),
-		Avatar:     uint32(p.Avatar),
-		DecorateID: uint32(p.DecorateID),
+		ProfileID:     uint32(p.ProfileID),
+		CharUUID:      p.CharUuid,
+		Name:          p.Name,
+		Level:         uint8(p.Level),
+		Sex:           uint8(p.Sex),
+		Connected:     online,
+		State:         state,
+		RoomType:      roomType,
+		VIPLevel:      uint8(p.VipLevel),
+		ELOSectionID:  eloSec,
+		ELO:           elo,
+		LastSeen:      uint32(max(0, lastSeen)),
+		Avatar:        uint32(p.Avatar),
+		DecorateID:    uint32(p.DecorateID),
+		BoosterAttack: boosterAtk,
 	}
 }
 
@@ -108,7 +261,7 @@ func (s *FriendService) loadBuddyWire(ctx context.Context, q *sqlcdb.Queries, pr
 	if err != nil {
 		return protocol.GuildBuddyWire{}, err
 	}
-	return s.buddyFromProfile(p, 0), nil
+	return s.buddyFromProfile(ctx, q, p, p.LastSeenSec), nil
 }
 
 func (s *FriendService) listFriendBuddies(ctx context.Context, q *sqlcdb.Queries, profileID int64) ([]protocol.GuildBuddyWire, error) {
@@ -119,19 +272,23 @@ func (s *FriendService) listFriendBuddies(ctx context.Context, q *sqlcdb.Queries
 	out := make([]protocol.GuildBuddyWire, 0, len(rows))
 	for _, r := range rows {
 		online, state, roomType := s.resolvePresence(r.ProfileID)
+		eloSec, elo := eloFieldsForRating(r.RankRating)
 		out = append(out, protocol.GuildBuddyWire{
-			ProfileID:  uint32(r.ProfileID),
-			CharUUID:   r.CharUuid,
-			Name:       r.Name,
-			Level:      uint8(r.Level),
-			Sex:        uint8(r.Sex),
-			Connected:  online,
-			State:      state,
-			RoomType:   roomType,
-			VIPLevel:   uint8(r.VipLevel),
-			LastSeen:   uint32(max(0, r.LastSeenSec)),
-			Avatar:     uint32(r.Avatar),
-			DecorateID: uint32(r.DecorateID),
+			ProfileID:     uint32(r.ProfileID),
+			CharUUID:      r.CharUuid,
+			Name:          r.Name,
+			Level:         uint8(r.Level),
+			Sex:           uint8(r.Sex),
+			Connected:     online,
+			State:         state,
+			RoomType:      roomType,
+			VIPLevel:      uint8(r.VipLevel),
+			ELOSectionID:  eloSec,
+			ELO:           elo,
+			LastSeen:      uint32(max(0, r.LastSeenSec)),
+			Avatar:        uint32(r.Avatar),
+			DecorateID:    uint32(r.DecorateID),
+			BoosterAttack: s.boosterScore(ctx, q, r.ProfileID),
 		})
 	}
 	return out, nil
@@ -144,14 +301,16 @@ func listApplyWires(ctx context.Context, q *sqlcdb.Queries, targetID int64) ([]p
 	}
 	out := make([]protocol.FriendApplyWire, 0, len(rows))
 	for _, r := range rows {
+		eloSec, _ := eloFieldsForRating(r.RankRating)
 		out = append(out, protocol.FriendApplyWire{
-			CharUUID:    r.CharUuid,
-			Name:        r.Name,
-			AvatarID:    uint32(r.Avatar),
-			Level:       uint8(r.Level),
-			VIPLevel:    uint8(r.VipLevel),
-			Sex:         uint8(r.Sex),
-			ApplyOrigin: uint8(r.ApplyOrigin),
+			CharUUID:     r.CharUuid,
+			Name:         r.Name,
+			AvatarID:     uint32(r.Avatar),
+			Level:        uint8(r.Level),
+			VIPLevel:     uint8(r.VipLevel),
+			Sex:          uint8(r.Sex),
+			ELOSectionID: eloSec,
+			ApplyOrigin:  uint8(r.ApplyOrigin),
 		})
 	}
 	return out, nil
@@ -210,19 +369,23 @@ func (s *FriendService) InitRelationFrames(ctx context.Context, profileID int64)
 		case protocol.RelationTypeBlack:
 			blacks = append(blacks, r.CharUuid)
 			online, state, roomType := s.resolvePresence(r.ProfileID)
+			eloSec, elo := eloFieldsForRating(r.RankRating)
 			blackBuddies = append(blackBuddies, protocol.GuildBuddyWire{
-				ProfileID:  uint32(r.ProfileID),
-				CharUUID:   r.CharUuid,
-				Name:       r.Name,
-				Level:      uint8(r.Level),
-				Sex:        uint8(r.Sex),
-				Connected:  online,
-				State:      state,
-				RoomType:   roomType,
-				VIPLevel:   uint8(r.VipLevel),
-				LastSeen:   uint32(max(0, r.LastSeenSec)),
-				Avatar:     uint32(r.Avatar),
-				DecorateID: uint32(r.DecorateID),
+				ProfileID:     uint32(r.ProfileID),
+				CharUUID:      r.CharUuid,
+				Name:          r.Name,
+				Level:         uint8(r.Level),
+				Sex:           uint8(r.Sex),
+				Connected:     online,
+				State:         state,
+				RoomType:      roomType,
+				VIPLevel:      uint8(r.VipLevel),
+				ELOSectionID:  eloSec,
+				ELO:           elo,
+				LastSeen:      uint32(max(0, r.LastSeenSec)),
+				Avatar:        uint32(r.Avatar),
+				DecorateID:    uint32(r.DecorateID),
+				BoosterAttack: s.boosterScore(ctx, q, r.ProfileID),
 			})
 		}
 	}
@@ -261,7 +424,7 @@ func (s *FriendService) GetFriendApplyList(ctx context.Context, profileID int64)
 	}, nil
 }
 
-// NotifyPresenceChange builds S10006 frames for all friends of profileID when profileID connects or disconnects.
+// NotifyPresenceChange builds S10006 frames for all friends of profileID when profileID changes state or renames.
 func (s *FriendService) NotifyPresenceChange(ctx context.Context, profileID int64) (map[int64][][]byte, error) {
 	if s.pool == nil {
 		return nil, nil
@@ -289,6 +452,128 @@ func (s *FriendService) NotifyPresenceChange(ctx context.Context, profileID int6
 	return out, nil
 }
 
+// BuildCharStateFrame resolves targetUUID and builds S1716 NotifyCharState for C606.
+func (s *FriendService) BuildCharStateFrame(ctx context.Context, targetUUID string, liveState CharLiveStateFunc) ([]byte, error) {
+	if s.pool == nil || strings.TrimSpace(targetUUID) == "" {
+		return nil, nil
+	}
+	q := sqlcdb.New(s.pool)
+	target, err := q.GetProfileByUUID(ctx, targetUUID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st uint8
+	var roomID uint32
+	var roomType uint8
+	var sceneID uint32
+	if liveState != nil {
+		st, roomID, roomType, sceneID = liveState(target.ProfileID)
+	}
+	wire := protocol.CharStateWire{
+		TargetUUID: target.CharUuid,
+		State:      st,
+		RoomID:     roomID,
+		RoomType:   roomType,
+		SceneID:    sceneID,
+	}
+	if gt, gErr := q.GetProfileGuildTeamInfo(ctx, target.ProfileID); gErr == nil {
+		wire.GuildID = uint32(gt.GuildID)
+		wire.GuildLevel = uint8(gt.GuildLevel)
+		wire.GuildName = gt.GuildName
+		wire.TeamID = uint32(gt.TeamID)
+		wire.TeamLevel = uint8(gt.TeamLevel)
+		wire.TeamName = gt.TeamName
+	} else if !errors.Is(gErr, pgx.ErrNoRows) {
+		return nil, gErr
+	}
+	return protocol.EncodeNotifyCharState(wire), nil
+}
+
+// QuickAddCandidates returns up to limit candidate profiles for C707 QuickAddFriend,
+// prioritizing onlineIDs and backfilling from recent profiles in DB.
+func (s *FriendService) QuickAddCandidates(ctx context.Context, callerID int64, onlineIDs []int64, limit int) ([]sqlcdb.Profile, error) {
+	if s.pool == nil || callerID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 4
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	q := sqlcdb.New(s.pool)
+	seen := map[int64]bool{callerID: true}
+	out := make([]sqlcdb.Profile, 0, limit)
+
+	isEligibleOnline := func(pid int64) bool {
+		if isF, err := q.IsFriend(ctx, sqlcdb.IsFriendParams{ProfileID: callerID, FriendProfileID: pid}); err != nil || isF {
+			return false
+		}
+		if blk, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{ProfileID: callerID, TargetProfileID: pid, RelationType: protocol.RelationTypeBlack}); err != nil || blk {
+			return false
+		}
+		if blkBy, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{ProfileID: pid, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack}); err != nil || blkBy {
+			return false
+		}
+		if appOut, err := q.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{TargetProfileID: pid, ApplicantProfileID: callerID}); err != nil || appOut {
+			return false
+		}
+		if appIn, err := q.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{TargetProfileID: callerID, ApplicantProfileID: pid}); err != nil || appIn {
+			return false
+		}
+		if s.hasSettingFlag(ctx, q, pid, protocol.SettingFlagRejectFriendApply) {
+			return false
+		}
+		return true
+	}
+
+	for _, oid := range onlineIDs {
+		if len(out) >= limit {
+			break
+		}
+		if oid <= 0 || seen[oid] {
+			continue
+		}
+		seen[oid] = true
+		if !isEligibleOnline(oid) {
+			continue
+		}
+		prof, err := q.GetProfileByID(ctx, oid)
+		if err != nil {
+			continue
+		}
+		out = append(out, prof)
+	}
+
+	if len(out) < limit {
+		rows, err := q.ListQuickAddCandidates(ctx, sqlcdb.ListQuickAddCandidatesParams{
+			ProfileID: callerID,
+			Limit:     int32(limit * 4),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, prof := range rows {
+			if len(out) >= limit {
+				break
+			}
+			if seen[prof.ProfileID] {
+				continue
+			}
+			seen[prof.ProfileID] = true
+			if s.hasSettingFlag(ctx, q, prof.ProfileID, protocol.SettingFlagRejectFriendApply) {
+				continue
+			}
+			out = append(out, prof)
+		}
+	}
+
+	return out, nil
+}
+
 // RequestAddFriend handles C750.
 func (s *FriendService) RequestAddFriend(ctx context.Context, callerID int64, targetName string, applyOrigin uint8) (FriendOpResult, error) {
 	var res FriendOpResult
@@ -307,144 +592,169 @@ func (s *FriendService) RequestAddFriend(ctx context.Context, callerID int64, ta
 	}
 	if target.ProfileID == callerID {
 		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrCannotAddSelf))
-		return res, nil
-	}
-	isFriend, err := q.IsFriend(ctx, sqlcdb.IsFriendParams{ProfileID: callerID, FriendProfileID: target.ProfileID})
-	if err != nil {
-		return res, err
-	}
-	if isFriend {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrAlreadyFriend))
-		return res, nil
-	}
-	inSelfBlack, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-		ProfileID: callerID, TargetProfileID: target.ProfileID, RelationType: protocol.RelationTypeBlack,
-	})
-	if err != nil {
-		return res, err
-	}
-	if inSelfBlack {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrInSelfBlack))
-		return res, nil
-	}
-	inTargetBlack, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-		ProfileID: target.ProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
-	})
-	if err != nil {
-		return res, err
-	}
-	if inTargetBlack {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrInBlacklist))
-		return res, nil
-	}
-	if valStr, sErr := q.GetProfileSetting(ctx, sqlcdb.GetProfileSettingParams{
-		ProfileID: target.ProfileID, SettingKey: int32(protocol.MsgCSaveSettingFlags),
-	}); sErr == nil {
-		if flags, pErr := strconv.ParseUint(valStr, 10, 32); pErr == nil {
-			if uint32(flags)&protocol.SettingFlagRejectFriendApply != 0 {
-				res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrClosed))
-				return res, nil
-			}
-		}
-	}
-	selfCount, err := q.CountFriends(ctx, callerID)
-	if err != nil {
-		return res, err
-	}
-	if selfCount >= MaxFriends {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrSelfFull))
-		return res, nil
-	}
-	alreadyApplied, err := q.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
-		TargetProfileID: target.ProfileID, ApplicantProfileID: callerID,
-	})
-	if err != nil {
-		return res, err
-	}
-	if alreadyApplied {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrAlreadyApply))
+		res.addChatFallbackTip(callerID, protocol.MsgCRequestAddFriend, applyResultFallbackTip(protocol.ApplyFriendErrCannotAddSelf))
 		return res, nil
 	}
 
-	// If target already has a pending request to caller, auto-accept both into friends.
-	reverseApplied, err := q.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
-		TargetProfileID: callerID, ApplicantProfileID: target.ProfileID,
-	})
-	if err != nil {
-		return res, err
-	}
-	if reverseApplied {
-		targetCount, cErr := q.CountFriends(ctx, target.ProfileID)
-		if cErr != nil {
-			return res, cErr
-		}
-		if targetCount < MaxFriends {
-			if err := s.acceptPairTx(ctx, callerID, target.ProfileID); err != nil {
-				return res, err
-			}
-			callerBuddy, err := s.loadBuddyWire(ctx, q, callerID)
-			if err != nil {
-				return res, err
-			}
-			targetBuddy := s.buddyFromProfile(target, 0)
-			callerApplies, err := listApplyWires(ctx, q, callerID)
-			if err != nil {
-				return res, err
-			}
-			res.addChat(callerID,
-				protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendOK),
-				protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{targetBuddy}),
-				protocol.EncodeNotifyFriendApplyList(callerApplies),
-				protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(callerApplies))),
-			)
-			res.addChat(target.ProfileID, protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{callerBuddy}))
-			return res, nil
-		}
-	}
+	var resultCode uint8
+	var mutualAccepted bool
+	var applyCreated bool
+	var targetFullTip bool
 
-	targetApplyCount, err := q.CountFriendApplies(ctx, target.ProfileID)
-	if err != nil {
-		return res, err
-	}
-	if targetApplyCount >= MaxFriendApplies {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrApplyListFull))
-		return res, nil
-	}
-	if err := q.UpsertFriendApply(ctx, sqlcdb.UpsertFriendApplyParams{
-		TargetProfileID:    target.ProfileID,
-		ApplicantProfileID: callerID,
-		ApplyOrigin:        int16(applyOrigin),
-		CreatedAtSec:       s.clk.Now().Unix(),
-	}); err != nil {
-		return res, err
-	}
-	targetApplies, err := listApplyWires(ctx, q, target.ProfileID)
-	if err != nil {
-		return res, err
-	}
-	res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendOK))
-	res.addChat(target.ProfileID,
-		protocol.EncodeNotifyFriendApplyList(targetApplies),
-		protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(targetApplies))),
-	)
-	return res, nil
-}
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tq := sqlcdb.New(tx)
+		if err := lockProfilesTx(ctx, tq, callerID, target.ProfileID); err != nil {
+			return err
+		}
+		isFriend, err := tq.IsFriend(ctx, sqlcdb.IsFriendParams{ProfileID: callerID, FriendProfileID: target.ProfileID})
+		if err != nil {
+			return err
+		}
+		if isFriend {
+			resultCode = protocol.ApplyFriendErrAlreadyFriend
+			return nil
+		}
+		inSelfBlack, err := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+			ProfileID: callerID, TargetProfileID: target.ProfileID, RelationType: protocol.RelationTypeBlack,
+		})
+		if err != nil {
+			return err
+		}
+		if inSelfBlack {
+			resultCode = protocol.ApplyFriendErrInSelfBlack
+			return nil
+		}
+		inTargetBlack, err := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+			ProfileID: target.ProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
+		})
+		if err != nil {
+			return err
+		}
+		if inTargetBlack {
+			resultCode = protocol.ApplyFriendErrInBlacklist
+			return nil
+		}
+		if s.hasSettingFlag(ctx, tq, target.ProfileID, protocol.SettingFlagRejectFriendApply) {
+			resultCode = protocol.ApplyFriendErrClosed
+			return nil
+		}
+		selfCount, err := tq.CountFriends(ctx, callerID)
+		if err != nil {
+			return err
+		}
+		if selfCount >= MaxFriends {
+			resultCode = protocol.ApplyFriendErrSelfFull
+			return nil
+		}
+		alreadyApplied, err := tq.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
+			TargetProfileID: target.ProfileID, ApplicantProfileID: callerID,
+		})
+		if err != nil {
+			return err
+		}
+		if alreadyApplied {
+			resultCode = protocol.ApplyFriendErrAlreadyApply
+			return nil
+		}
 
-func (s *FriendService) acceptPairTx(ctx context.Context, a, b int64) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := sqlcdb.New(tx)
-		if err := q.InsertFriendshipPair(ctx, sqlcdb.InsertFriendshipPairParams{
-			ProfileID:       a,
-			FriendProfileID: b,
-			CreatedAtSec:    s.clk.Now().Unix(),
+		// If target already has a pending request to caller, auto-accept both into friends.
+		reverseApplied, err := tq.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
+			TargetProfileID: callerID, ApplicantProfileID: target.ProfileID,
+		})
+		if err != nil {
+			return err
+		}
+		if reverseApplied {
+			targetCount, cErr := tq.CountFriends(ctx, target.ProfileID)
+			if cErr != nil {
+				return cErr
+			}
+			if targetCount >= MaxFriends {
+				targetFullTip = true
+				return nil
+			}
+			if err := tq.InsertFriendshipPair(ctx, sqlcdb.InsertFriendshipPairParams{
+				ProfileID:       callerID,
+				FriendProfileID: target.ProfileID,
+				CreatedAtSec:    s.clk.Now().Unix(),
+			}); err != nil {
+				return err
+			}
+			if err := tq.DeleteFriendAppliesBetween(ctx, sqlcdb.DeleteFriendAppliesBetweenParams{
+				TargetProfileID:    callerID,
+				ApplicantProfileID: target.ProfileID,
+			}); err != nil {
+				return err
+			}
+			resultCode = protocol.ApplyFriendOK
+			mutualAccepted = true
+			return nil
+		}
+
+		targetApplyCount, err := tq.CountFriendApplies(ctx, target.ProfileID)
+		if err != nil {
+			return err
+		}
+		if targetApplyCount >= MaxFriendApplies {
+			resultCode = protocol.ApplyFriendErrApplyListFull
+			return nil
+		}
+		if err := tq.UpsertFriendApply(ctx, sqlcdb.UpsertFriendApplyParams{
+			TargetProfileID:    target.ProfileID,
+			ApplicantProfileID: callerID,
+			ApplyOrigin:        int16(applyOrigin),
+			CreatedAtSec:       s.clk.Now().Unix(),
 		}); err != nil {
 			return err
 		}
-		return q.DeleteFriendAppliesBetween(ctx, sqlcdb.DeleteFriendAppliesBetweenParams{
-			TargetProfileID:    a,
-			ApplicantProfileID: b,
-		})
-	})
+		resultCode = protocol.ApplyFriendOK
+		applyCreated = true
+		return nil
+	}); err != nil {
+		return res, err
+	}
+
+	if targetFullTip {
+		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCRequestAddFriend), "Danh sách bạn bè của đối phương đã đầy."))
+		return res, nil
+	}
+	if mutualAccepted {
+		callerBuddy, err := s.loadBuddyWire(ctx, q, callerID)
+		if err != nil {
+			return res, err
+		}
+		targetBuddy := s.buddyFromProfile(ctx, q, target, target.LastSeenSec)
+		callerApplies, err := listApplyWires(ctx, q, callerID)
+		if err != nil {
+			return res, err
+		}
+		res.addChat(callerID,
+			protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendOK),
+			protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{targetBuddy}),
+			protocol.EncodeNotifyFriendApplyList(callerApplies),
+			protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(callerApplies))),
+		)
+		res.addChatFallbackTip(callerID, protocol.MsgCRequestAddFriend, "Đã trở thành bạn bè.")
+		res.addChat(target.ProfileID, protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{callerBuddy}))
+		return res, nil
+	}
+	if applyCreated {
+		targetApplies, err := listApplyWires(ctx, q, target.ProfileID)
+		if err != nil {
+			return res, err
+		}
+		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendOK))
+		res.addChatFallbackTip(callerID, protocol.MsgCRequestAddFriend, applyResultFallbackTip(protocol.ApplyFriendOK))
+		res.addChat(target.ProfileID,
+			protocol.EncodeNotifyFriendApplyList(targetApplies),
+			protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(targetApplies))),
+		)
+		return res, nil
+	}
+
+	res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(resultCode))
+	res.addChatFallbackTip(callerID, protocol.MsgCRequestAddFriend, applyResultFallbackTip(resultCode))
+	return res, nil
 }
 
 // ApproveFriendApply handles C751.
@@ -461,62 +771,119 @@ func (s *FriendService) ApproveFriendApply(ctx context.Context, callerID int64, 
 		}
 		return res, err
 	}
-	hasApply, err := q.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
-		TargetProfileID: callerID, ApplicantProfileID: applicant.ProfileID,
-	})
-	if err != nil || !hasApply {
-		return res, err
-	}
-	inSelfBlack, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-		ProfileID: callerID, TargetProfileID: applicant.ProfileID, RelationType: protocol.RelationTypeBlack,
-	})
-	if err != nil {
-		return res, err
-	}
-	if inSelfBlack {
-		_ = q.DeleteFriendApply(ctx, sqlcdb.DeleteFriendApplyParams{
+
+	var approved bool
+	var blackResult uint8
+	var errCode uint8
+	var targetFullTip bool
+
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tq := sqlcdb.New(tx)
+		if err := lockProfilesTx(ctx, tq, callerID, applicant.ProfileID); err != nil {
+			return err
+		}
+		hasApply, err := tq.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
 			TargetProfileID: callerID, ApplicantProfileID: applicant.ProfileID,
 		})
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrInSelfBlack))
-		return res, nil
-	}
-	inApplicantBlack, err := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-		ProfileID: applicant.ProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
-	})
-	if err != nil {
-		return res, err
-	}
-	if inApplicantBlack {
-		_ = q.DeleteFriendApply(ctx, sqlcdb.DeleteFriendApplyParams{
-			TargetProfileID: callerID, ApplicantProfileID: applicant.ProfileID,
+		if err != nil || !hasApply {
+			return err
+		}
+		inSelfBlack, err := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+			ProfileID: callerID, TargetProfileID: applicant.ProfileID, RelationType: protocol.RelationTypeBlack,
 		})
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrInBlacklist))
-		return res, nil
-	}
-	selfCount, err := q.CountFriends(ctx, callerID)
-	if err != nil {
+		if err != nil {
+			return err
+		}
+		if inSelfBlack {
+			if err := tq.DeleteFriendApply(ctx, sqlcdb.DeleteFriendApplyParams{
+				TargetProfileID: callerID, ApplicantProfileID: applicant.ProfileID,
+			}); err != nil {
+				return err
+			}
+			blackResult = protocol.ApplyFriendErrInSelfBlack
+			return nil
+		}
+		inApplicantBlack, err := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+			ProfileID: applicant.ProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
+		})
+		if err != nil {
+			return err
+		}
+		if inApplicantBlack {
+			if err := tq.DeleteFriendApply(ctx, sqlcdb.DeleteFriendApplyParams{
+				TargetProfileID: callerID, ApplicantProfileID: applicant.ProfileID,
+			}); err != nil {
+				return err
+			}
+			blackResult = protocol.ApplyFriendErrInBlacklist
+			return nil
+		}
+		selfCount, err := tq.CountFriends(ctx, callerID)
+		if err != nil {
+			return err
+		}
+		if selfCount >= MaxFriends {
+			errCode = protocol.ApplyFriendErrSelfFull
+			return nil
+		}
+		applicantCount, err := tq.CountFriends(ctx, applicant.ProfileID)
+		if err != nil {
+			return err
+		}
+		if applicantCount >= MaxFriends {
+			targetFullTip = true
+			return nil
+		}
+		if err := tq.InsertFriendshipPair(ctx, sqlcdb.InsertFriendshipPairParams{
+			ProfileID:       callerID,
+			FriendProfileID: applicant.ProfileID,
+			CreatedAtSec:    s.clk.Now().Unix(),
+		}); err != nil {
+			return err
+		}
+		if err := tq.DeleteFriendAppliesBetween(ctx, sqlcdb.DeleteFriendAppliesBetweenParams{
+			TargetProfileID:    callerID,
+			ApplicantProfileID: applicant.ProfileID,
+		}); err != nil {
+			return err
+		}
+		approved = true
+		return nil
+	}); err != nil {
 		return res, err
 	}
-	if selfCount >= MaxFriends {
-		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrSelfFull))
+
+	if blackResult != 0 {
+		applies, err := listApplyWires(ctx, q, callerID)
+		if err != nil {
+			return res, err
+		}
+		res.addChat(callerID,
+			protocol.EncodeNotifyApplyFriendResult(blackResult),
+			protocol.EncodeNotifyFriendApplyList(applies),
+			protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(applies))),
+		)
+		res.addChatFallbackTip(callerID, protocol.MsgCApproveFriendApply, applyResultFallbackTip(blackResult))
 		return res, nil
 	}
-	applicantCount, err := q.CountFriends(ctx, applicant.ProfileID)
-	if err != nil {
-		return res, err
+	if errCode != 0 {
+		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(errCode))
+		res.addChatFallbackTip(callerID, protocol.MsgCApproveFriendApply, applyResultFallbackTip(errCode))
+		return res, nil
 	}
-	if applicantCount >= MaxFriends {
+	if targetFullTip {
 		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCApproveFriendApply), "Danh sách bạn bè của đối phương đã đầy."))
 		return res, nil
 	}
-	if err := s.acceptPairTx(ctx, callerID, applicant.ProfileID); err != nil {
-		return res, err
+	if !approved {
+		return res, nil
 	}
+
 	callerBuddy, err := s.loadBuddyWire(ctx, q, callerID)
 	if err != nil {
 		return res, err
 	}
-	applicantBuddy := s.buddyFromProfile(applicant, 0)
+	applicantBuddy := s.buddyFromProfile(ctx, q, applicant, applicant.LastSeenSec)
 	applies, err := listApplyWires(ctx, q, callerID)
 	if err != nil {
 		return res, err
@@ -526,6 +893,7 @@ func (s *FriendService) ApproveFriendApply(ctx context.Context, callerID int64, 
 		protocol.EncodeNotifyFriendApplyList(applies),
 		protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(applies))),
 	)
+	res.addChatFallbackTip(callerID, protocol.MsgCApproveFriendApply, "Đã đồng ý kết bạn.")
 	res.addChat(applicant.ProfileID, protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{callerBuddy}))
 	return res, nil
 }
@@ -537,69 +905,128 @@ func (s *FriendService) ApproveAllFriendApply(ctx context.Context, callerID int6
 		return res, nil
 	}
 	q := sqlcdb.New(s.pool)
-	applies, err := q.ListFriendApplies(ctx, callerID)
-	if err != nil || len(applies) == 0 {
+
+	var approvedIDs []int64
+	var hitSelfFull bool
+	var hitOtherFull bool
+	var deletedStale bool
+
+	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tq := sqlcdb.New(tx)
+		if err := lockProfilesTx(ctx, tq, callerID); err != nil {
+			return err
+		}
+		applies, err := tq.ListFriendApplies(ctx, callerID)
+		if err != nil || len(applies) == 0 {
+			return err
+		}
+		lockIDs := make([]int64, 0, len(applies)+1)
+		lockIDs = append(lockIDs, callerID)
+		for _, a := range applies {
+			lockIDs = append(lockIDs, a.ApplicantProfileID)
+		}
+		if err := lockProfilesTx(ctx, tq, lockIDs...); err != nil {
+			return err
+		}
+		selfCount, err := tq.CountFriends(ctx, callerID)
+		if err != nil {
+			return err
+		}
+		for _, a := range applies {
+			blacked, bErr := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+				ProfileID: callerID, TargetProfileID: a.ApplicantProfileID, RelationType: protocol.RelationTypeBlack,
+			})
+			if bErr != nil {
+				return bErr
+			}
+			inAppBlack, bErr := tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+				ProfileID: a.ApplicantProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
+			})
+			if bErr != nil {
+				return bErr
+			}
+			if blacked || inAppBlack {
+				if err := tq.DeleteFriendApply(ctx, sqlcdb.DeleteFriendApplyParams{
+					TargetProfileID: callerID, ApplicantProfileID: a.ApplicantProfileID,
+				}); err != nil {
+					return err
+				}
+				deletedStale = true
+				continue
+			}
+			if selfCount >= MaxFriends {
+				hitSelfFull = true
+				break
+			}
+			appCount, cErr := tq.CountFriends(ctx, a.ApplicantProfileID)
+			if cErr != nil {
+				return cErr
+			}
+			if appCount >= MaxFriends {
+				hitOtherFull = true
+				continue
+			}
+			if err := tq.InsertFriendshipPair(ctx, sqlcdb.InsertFriendshipPairParams{
+				ProfileID:       callerID,
+				FriendProfileID: a.ApplicantProfileID,
+				CreatedAtSec:    s.clk.Now().Unix(),
+			}); err != nil {
+				return err
+			}
+			if err := tq.DeleteFriendAppliesBetween(ctx, sqlcdb.DeleteFriendAppliesBetweenParams{
+				TargetProfileID:    callerID,
+				ApplicantProfileID: a.ApplicantProfileID,
+			}); err != nil {
+				return err
+			}
+			selfCount++
+			approvedIDs = append(approvedIDs, a.ApplicantProfileID)
+		}
+		return nil
+	}); err != nil {
 		return res, err
 	}
-	selfCount, err := q.CountFriends(ctx, callerID)
-	if err != nil {
-		return res, err
+
+	if len(approvedIDs) == 0 && !hitSelfFull && !hitOtherFull && !deletedStale {
+		return res, nil
 	}
-	callerBuddy, err := s.loadBuddyWire(ctx, q, callerID)
-	if err != nil {
-		return res, err
-	}
-	var addedForCaller []protocol.GuildBuddyWire
-	for _, a := range applies {
-		if selfCount >= MaxFriends {
-			break
-		}
-		blacked, bErr := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-			ProfileID: callerID, TargetProfileID: a.ApplicantProfileID, RelationType: protocol.RelationTypeBlack,
-		})
-		if bErr != nil {
-			return res, bErr
-		}
-		if blacked {
-			continue
-		}
-		inAppBlack, bErr := q.HasRelation(ctx, sqlcdb.HasRelationParams{
-			ProfileID: a.ApplicantProfileID, TargetProfileID: callerID, RelationType: protocol.RelationTypeBlack,
-		})
-		if bErr != nil {
-			return res, bErr
-		}
-		if inAppBlack {
-			continue
-		}
-		appCount, cErr := q.CountFriends(ctx, a.ApplicantProfileID)
-		if cErr != nil {
-			return res, cErr
-		}
-		if appCount >= MaxFriends {
-			continue
-		}
-		if err := s.acceptPairTx(ctx, callerID, a.ApplicantProfileID); err != nil {
+
+	if len(approvedIDs) > 0 {
+		callerBuddy, err := s.loadBuddyWire(ctx, q, callerID)
+		if err != nil {
 			return res, err
 		}
-		selfCount++
-		appBuddy, lErr := s.loadBuddyWire(ctx, q, a.ApplicantProfileID)
-		if lErr == nil {
-			addedForCaller = append(addedForCaller, appBuddy)
+		addedForCaller := make([]protocol.GuildBuddyWire, 0, len(approvedIDs))
+		for _, appID := range approvedIDs {
+			if appBuddy, lErr := s.loadBuddyWire(ctx, q, appID); lErr == nil {
+				addedForCaller = append(addedForCaller, appBuddy)
+			}
+			res.addChat(appID, protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{callerBuddy}))
 		}
-		res.addChat(a.ApplicantProfileID, protocol.EncodeNotifyAddFriend([]protocol.GuildBuddyWire{callerBuddy}))
+		if len(addedForCaller) > 0 {
+			res.addChat(callerID, protocol.EncodeNotifyAddFriend(addedForCaller))
+		}
 	}
-	remaining, err := listApplyWires(ctx, q, callerID)
-	if err != nil {
-		return res, err
+
+	if hitSelfFull {
+		res.addChat(callerID, protocol.EncodeNotifyApplyFriendResult(protocol.ApplyFriendErrSelfFull))
+		res.addChatFallbackTip(callerID, protocol.MsgCApproveAllFriendApply, applyResultFallbackTip(protocol.ApplyFriendErrSelfFull))
+	} else if len(approvedIDs) == 0 && hitOtherFull {
+		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCApproveAllFriendApply), "Danh sách bạn bè của đối phương đã đầy."))
+	} else if len(approvedIDs) > 0 {
+		res.addChatFallbackTip(callerID, protocol.MsgCApproveAllFriendApply, "Đã đồng ý kết bạn.")
 	}
-	if len(addedForCaller) > 0 {
-		res.addChat(callerID, protocol.EncodeNotifyAddFriend(addedForCaller))
+
+	if len(approvedIDs) > 0 || deletedStale {
+		remaining, err := listApplyWires(ctx, q, callerID)
+		if err != nil {
+			return res, err
+		}
+		res.addChat(callerID,
+			protocol.EncodeNotifyFriendApplyList(remaining),
+			protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(remaining))),
+		)
 	}
-	res.addChat(callerID,
-		protocol.EncodeNotifyFriendApplyList(remaining),
-		protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(remaining))),
-	)
 	return res, nil
 }
 
@@ -700,24 +1127,56 @@ func (s *FriendService) AddRelation(ctx context.Context, callerID int64, targetN
 	if target.ProfileID == callerID {
 		return res, nil
 	}
-	cnt, err := q.CountRelationsByType(ctx, sqlcdb.CountRelationsByTypeParams{
-		ProfileID: callerID, RelationType: relType,
-	})
-	if err != nil {
-		return res, err
-	}
-	if cnt >= MaxBlacklist {
-		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCRelationAdd), "Danh sách đen đã đầy."))
-		return res, nil
-	}
-	wasFriend, err := q.IsFriend(ctx, sqlcdb.IsFriendParams{
-		ProfileID: callerID, FriendProfileID: target.ProfileID,
-	})
-	if err != nil {
-		return res, err
-	}
+
+	var alreadyBlack bool
+	var blackFull bool
+	var wasFriend bool
+	var hadCallerApply bool
+	var hadTargetApply bool
+
 	if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		tq := sqlcdb.New(tx)
+		if err := lockProfilesTx(ctx, tq, callerID, target.ProfileID); err != nil {
+			return err
+		}
+		var err error
+		alreadyBlack, err = tq.HasRelation(ctx, sqlcdb.HasRelationParams{
+			ProfileID: callerID, TargetProfileID: target.ProfileID, RelationType: relType,
+		})
+		if err != nil {
+			return err
+		}
+		if alreadyBlack {
+			return nil
+		}
+		cnt, err := tq.CountRelationsByType(ctx, sqlcdb.CountRelationsByTypeParams{
+			ProfileID: callerID, RelationType: relType,
+		})
+		if err != nil {
+			return err
+		}
+		if cnt >= MaxBlacklist {
+			blackFull = true
+			return nil
+		}
+		wasFriend, err = tq.IsFriend(ctx, sqlcdb.IsFriendParams{
+			ProfileID: callerID, FriendProfileID: target.ProfileID,
+		})
+		if err != nil {
+			return err
+		}
+		hadCallerApply, err = tq.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
+			TargetProfileID: callerID, ApplicantProfileID: target.ProfileID,
+		})
+		if err != nil {
+			return err
+		}
+		hadTargetApply, err = tq.HasFriendApply(ctx, sqlcdb.HasFriendApplyParams{
+			TargetProfileID: target.ProfileID, ApplicantProfileID: callerID,
+		})
+		if err != nil {
+			return err
+		}
 		if err := tq.UpsertRelation(ctx, sqlcdb.UpsertRelationParams{
 			ProfileID:       callerID,
 			TargetProfileID: target.ProfileID,
@@ -737,11 +1196,36 @@ func (s *FriendService) AddRelation(ctx context.Context, callerID int64, targetN
 	}); err != nil {
 		return res, err
 	}
+
+	if alreadyBlack {
+		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCRelationAdd), "Người chơi đã có trong danh sách đen."))
+		return res, nil
+	}
+	if blackFull {
+		res.addGate(callerID, protocol.EncodeTip(uint32(protocol.MsgCRelationAdd), "Danh sách đen đã đầy."))
+		return res, nil
+	}
 	if wasFriend {
 		res.addGate(callerID, protocol.EncodeNotifyRemoveSocialRelation(protocol.SocialRelTypeFriend, target.CharUuid))
 		res.addGate(target.ProfileID, protocol.EncodeNotifyRemoveSocialRelation(protocol.SocialRelTypeFriend, caller.CharUuid))
 	}
-	targetBuddy := s.buddyFromProfile(target, 0)
+	if hadCallerApply {
+		if applies, aErr := listApplyWires(ctx, q, callerID); aErr == nil {
+			res.addChat(callerID,
+				protocol.EncodeNotifyFriendApplyList(applies),
+				protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(applies))),
+			)
+		}
+	}
+	if hadTargetApply {
+		if applies, aErr := listApplyWires(ctx, q, target.ProfileID); aErr == nil {
+			res.addChat(target.ProfileID,
+				protocol.EncodeNotifyFriendApplyList(applies),
+				protocol.EncodeNotifyFriendApplyCount(clampApplyCount(len(applies))),
+			)
+		}
+	}
+	targetBuddy := s.buddyFromProfile(ctx, q, target, target.LastSeenSec)
 	res.addGate(callerID,
 		protocol.EncodeGuildBuddyList([]protocol.GuildBuddyWire{targetBuddy}),
 		protocol.EncodeNotifyAddRelationInfo(relType, targetBuddy),
@@ -752,7 +1236,7 @@ func (s *FriendService) AddRelation(ctx context.Context, callerID int64, targetN
 // DeleteRelation handles C702.
 func (s *FriendService) DeleteRelation(ctx context.Context, callerID int64, targetUUID string, relType int32) (FriendOpResult, error) {
 	var res FriendOpResult
-	if s.pool == nil {
+	if s.pool == nil || (relType != protocol.RelationTypeBlack && relType != protocol.RelationTypeAttention) {
 		return res, nil
 	}
 	q := sqlcdb.New(s.pool)

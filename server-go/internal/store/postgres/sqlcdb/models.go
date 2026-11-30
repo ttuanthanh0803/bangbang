@@ -276,6 +276,7 @@ type Profile struct {
 	GoldenPool           int32     `json:"golden_pool"`
 	CashbackTimes        int64     `json:"cashback_times"`
 	CashbackPicked       int64     `json:"cashback_picked"`
+	LastSeenSec          int64     `json:"last_seen_sec"`
 }
 
 type ProfileSetting struct {

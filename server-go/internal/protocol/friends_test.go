@@ -59,6 +59,22 @@ func TestFriendRequestDecoders(t *testing.T) {
 	if err != nil || uuid != "cu-4" || relTypeI32 != protocol.RelationTypeBlack {
 		t.Fatalf("DecodeRequestDeleteRelation = (%q, %d, %v)", uuid, relTypeI32, err)
 	}
+
+	// C606 RequestCharState
+	w = protocol.NewWriter(16)
+	w.WritePString("cu-5")
+	uuid, err = protocol.DecodeRequestCharState(w.Bytes())
+	if err != nil || uuid != "cu-5" {
+		t.Fatalf("DecodeRequestCharState = (%q, %v), want (cu-5, nil)", uuid, err)
+	}
+
+	// C707 RequestQuickAddFriend
+	w = protocol.NewWriter(4)
+	w.WriteU32(4)
+	cnt, err := protocol.DecodeRequestQuickAddFriend(w.Bytes())
+	if err != nil || cnt != 4 {
+		t.Fatalf("DecodeRequestQuickAddFriend = (%d, %v), want (4, nil)", cnt, err)
+	}
 }
 
 func TestFriendResponseEncoders(t *testing.T) {
@@ -89,6 +105,19 @@ func TestFriendResponseEncoders(t *testing.T) {
 		{"S1900", protocol.EncodeNotifyRelationInit([]protocol.RelationFriendWire{{FriendUUID: "cu-1", FriendFlag: 1}}, []string{"cu-9"}), protocol.MsgSRelationInit},
 		{"S1903", protocol.EncodeNotifyAddRelationInfo(protocol.RelationTypeBlack, buddy), protocol.MsgSRelationAdd},
 		{"S1902", protocol.EncodeNotifyDeleteRelation("cu-9", protocol.RelationTypeBlack), protocol.MsgSRelationDelete},
+		{"S1716", protocol.EncodeNotifyCharState(protocol.CharStateWire{
+			TargetUUID: "cu-42",
+			State:      2,
+			RoomID:     101,
+			RoomType:   1,
+			SceneID:    500,
+			GuildID:    7,
+			GuildLevel: 3,
+			GuildName:  "AlphaGuild",
+			TeamID:     11,
+			TeamLevel:  2,
+			TeamName:   "AlphaTeam",
+		}), protocol.MsgSNotifyCharState},
 	} {
 		if len(tc.frame) < protocol.HeaderSize {
 			t.Fatalf("%s frame too short: %d", tc.name, len(tc.frame))
@@ -109,5 +138,11 @@ func TestFriendResponseEncoders(t *testing.T) {
 	}
 	if !protocol.IsAllowedMessage(protocol.RoleGATE, protocol.MsgCRelationAdd) {
 		t.Fatal("expected MsgCRelationAdd to be allowed on RoleGATE")
+	}
+	if !protocol.IsAllowedMessage(protocol.RoleGATE, protocol.MsgCRequestCharState) {
+		t.Fatal("expected MsgCRequestCharState to be allowed on RoleGATE")
+	}
+	if !protocol.IsAllowedMessage(protocol.RoleGATE, protocol.MsgCRequestQuickAddFriend) {
+		t.Fatal("expected MsgCRequestQuickAddFriend to be allowed on RoleGATE")
 	}
 }

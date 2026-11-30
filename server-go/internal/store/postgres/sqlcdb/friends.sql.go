@@ -9,6 +9,17 @@ import (
 	"context"
 )
 
+const advisoryLockProfile = `-- name: AdvisoryLockProfile :exec
+
+SELECT pg_advisory_xact_lock($1::bigint)
+`
+
+// Friends & Relations
+func (q *Queries) AdvisoryLockProfile(ctx context.Context, dollar_1 int64) error {
+	_, err := q.db.Exec(ctx, advisoryLockProfile, dollar_1)
+	return err
+}
+
 const countFriendApplies = `-- name: CountFriendApplies :one
 SELECT COUNT(*)::bigint FROM friend_applies WHERE target_profile_id = $1
 `
@@ -119,11 +130,9 @@ func (q *Queries) DeleteRelation(ctx context.Context, arg DeleteRelationParams) 
 }
 
 const getProfileByNameLower = `-- name: GetProfileByNameLower :one
-
-SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked FROM profiles WHERE LOWER(name) = LOWER($1) LIMIT 1
+SELECT profile_id, username, char_uuid, name, level, sex, vip_level, avatar, decorate_id, inventory_slots, selected_tank_uuid, tank_id, tank_level, tank_strength, tank_ext, halo_id, skin_frame_type, gold, silver, voucher, honor, crystal, present_point, created_at, updated_at, exp, vip_expires_at, super_vip_expires_at, vip_points, vip_daily_gift_date, vip_claimed_level_gifts, vip_points_today, vip_points_date, vip_decay_date, vip_thew_date, golden_pool, cashback_times, cashback_picked, last_seen_sec FROM profiles WHERE LOWER(name) = LOWER($1) ORDER BY profile_id ASC LIMIT 1
 `
 
-// Friends & Relations
 func (q *Queries) GetProfileByNameLower(ctx context.Context, lower string) (Profile, error) {
 	row := q.db.QueryRow(ctx, getProfileByNameLower, lower)
 	var i Profile
@@ -166,8 +175,62 @@ func (q *Queries) GetProfileByNameLower(ctx context.Context, lower string) (Prof
 		&i.GoldenPool,
 		&i.CashbackTimes,
 		&i.CashbackPicked,
+		&i.LastSeenSec,
 	)
 	return i, err
+}
+
+const getProfileGuildTeamInfo = `-- name: GetProfileGuildTeamInfo :one
+SELECT
+    gm.guild_id,
+    g.level AS guild_level,
+    g.name AS guild_name,
+    gm.team_id,
+    COALESCE(gt.level, 0)::bigint AS team_level,
+    COALESCE(gt.name, '')::text AS team_name
+FROM guild_members gm
+JOIN guilds g ON g.id = gm.guild_id
+LEFT JOIN guild_teams gt ON gt.id = gm.team_id
+WHERE gm.profile_id = $1
+`
+
+type GetProfileGuildTeamInfoRow struct {
+	GuildID    int64  `json:"guild_id"`
+	GuildLevel int32  `json:"guild_level"`
+	GuildName  string `json:"guild_name"`
+	TeamID     int64  `json:"team_id"`
+	TeamLevel  int64  `json:"team_level"`
+	TeamName   string `json:"team_name"`
+}
+
+func (q *Queries) GetProfileGuildTeamInfo(ctx context.Context, profileID int64) (GetProfileGuildTeamInfoRow, error) {
+	row := q.db.QueryRow(ctx, getProfileGuildTeamInfo, profileID)
+	var i GetProfileGuildTeamInfoRow
+	err := row.Scan(
+		&i.GuildID,
+		&i.GuildLevel,
+		&i.GuildName,
+		&i.TeamID,
+		&i.TeamLevel,
+		&i.TeamName,
+	)
+	return i, err
+}
+
+const getProfileRankRating = `-- name: GetProfileRankRating :one
+SELECT COALESCE((
+    SELECT re.rating FROM rank_entries re
+    WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+      AND re.entry_key = 'human:' || $1::bigint::text
+    LIMIT 1
+), 0)::integer AS rank_rating
+`
+
+func (q *Queries) GetProfileRankRating(ctx context.Context, dollar_1 int64) (int32, error) {
+	row := q.db.QueryRow(ctx, getProfileRankRating, dollar_1)
+	var rank_rating int32
+	err := row.Scan(&rank_rating)
+	return rank_rating, err
 }
 
 const getProfileSetting = `-- name: GetProfileSetting :one
@@ -262,7 +325,13 @@ func (q *Queries) IsFriend(ctx context.Context, arg IsFriendParams) (bool, error
 const listFriendApplies = `-- name: ListFriendApplies :many
 SELECT
     a.applicant_profile_id, a.apply_origin, a.created_at_sec,
-    p.char_uuid, p.name, p.avatar, p.level, p.vip_level, p.sex
+    p.char_uuid, p.name, p.avatar, p.level, p.vip_level, p.sex,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM friend_applies a
 JOIN profiles p ON p.profile_id = a.applicant_profile_id
 WHERE a.target_profile_id = $1
@@ -279,6 +348,7 @@ type ListFriendAppliesRow struct {
 	Level              int16  `json:"level"`
 	VipLevel           int16  `json:"vip_level"`
 	Sex                int16  `json:"sex"`
+	RankRating         int32  `json:"rank_rating"`
 }
 
 func (q *Queries) ListFriendApplies(ctx context.Context, targetProfileID int64) ([]ListFriendAppliesRow, error) {
@@ -300,6 +370,7 @@ func (q *Queries) ListFriendApplies(ctx context.Context, targetProfileID int64) 
 			&i.Level,
 			&i.VipLevel,
 			&i.Sex,
+			&i.RankRating,
 		); err != nil {
 			return nil, err
 		}
@@ -315,7 +386,13 @@ const listFriendProfiles = `-- name: ListFriendProfiles :many
 SELECT
     p.profile_id, p.char_uuid, p.name, p.level, p.sex, p.vip_level,
     p.avatar, p.decorate_id,
-    COALESCE(ga.last_seen_sec, 0)::bigint AS last_seen_sec
+    GREATEST(p.last_seen_sec, COALESCE(ga.last_seen_sec, 0))::bigint AS last_seen_sec,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM friendships f
 JOIN profiles p ON p.profile_id = f.friend_profile_id
 LEFT JOIN guild_accounts ga ON ga.profile_id = p.profile_id
@@ -333,6 +410,7 @@ type ListFriendProfilesRow struct {
 	Avatar      int32  `json:"avatar"`
 	DecorateID  int32  `json:"decorate_id"`
 	LastSeenSec int64  `json:"last_seen_sec"`
+	RankRating  int32  `json:"rank_rating"`
 }
 
 func (q *Queries) ListFriendProfiles(ctx context.Context, profileID int64) ([]ListFriendProfilesRow, error) {
@@ -354,6 +432,95 @@ func (q *Queries) ListFriendProfiles(ctx context.Context, profileID int64) ([]Li
 			&i.Avatar,
 			&i.DecorateID,
 			&i.LastSeenSec,
+			&i.RankRating,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQuickAddCandidates = `-- name: ListQuickAddCandidates :many
+SELECT p.profile_id, p.username, p.char_uuid, p.name, p.level, p.sex, p.vip_level, p.avatar, p.decorate_id, p.inventory_slots, p.selected_tank_uuid, p.tank_id, p.tank_level, p.tank_strength, p.tank_ext, p.halo_id, p.skin_frame_type, p.gold, p.silver, p.voucher, p.honor, p.crystal, p.present_point, p.created_at, p.updated_at, p.exp, p.vip_expires_at, p.super_vip_expires_at, p.vip_points, p.vip_daily_gift_date, p.vip_claimed_level_gifts, p.vip_points_today, p.vip_points_date, p.vip_decay_date, p.vip_thew_date, p.golden_pool, p.cashback_times, p.cashback_picked, p.last_seen_sec
+FROM profiles p
+WHERE p.profile_id <> $1
+  AND NOT EXISTS (
+      SELECT 1 FROM friendships f
+      WHERE f.profile_id = $1 AND f.friend_profile_id = p.profile_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM player_relations r
+      WHERE r.relation_type = 2
+        AND ((r.profile_id = $1 AND r.target_profile_id = p.profile_id)
+          OR (r.profile_id = p.profile_id AND r.target_profile_id = $1))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM friend_applies a
+      WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
+         OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
+  )
+ORDER BY p.last_seen_sec DESC, p.profile_id DESC
+LIMIT $2
+`
+
+type ListQuickAddCandidatesParams struct {
+	ProfileID int64 `json:"profile_id"`
+	Limit     int32 `json:"limit"`
+}
+
+func (q *Queries) ListQuickAddCandidates(ctx context.Context, arg ListQuickAddCandidatesParams) ([]Profile, error) {
+	rows, err := q.db.Query(ctx, listQuickAddCandidates, arg.ProfileID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Profile{}
+	for rows.Next() {
+		var i Profile
+		if err := rows.Scan(
+			&i.ProfileID,
+			&i.Username,
+			&i.CharUuid,
+			&i.Name,
+			&i.Level,
+			&i.Sex,
+			&i.VipLevel,
+			&i.Avatar,
+			&i.DecorateID,
+			&i.InventorySlots,
+			&i.SelectedTankUuid,
+			&i.TankID,
+			&i.TankLevel,
+			&i.TankStrength,
+			&i.TankExt,
+			&i.HaloID,
+			&i.SkinFrameType,
+			&i.Gold,
+			&i.Silver,
+			&i.Voucher,
+			&i.Honor,
+			&i.Crystal,
+			&i.PresentPoint,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Exp,
+			&i.VipExpiresAt,
+			&i.SuperVipExpiresAt,
+			&i.VipPoints,
+			&i.VipDailyGiftDate,
+			&i.VipClaimedLevelGifts,
+			&i.VipPointsToday,
+			&i.VipPointsDate,
+			&i.VipDecayDate,
+			&i.VipThewDate,
+			&i.GoldenPool,
+			&i.CashbackTimes,
+			&i.CashbackPicked,
+			&i.LastSeenSec,
 		); err != nil {
 			return nil, err
 		}
@@ -370,7 +537,13 @@ SELECT
     r.relation_type, r.created_at_sec,
     p.profile_id, p.char_uuid, p.name, p.level, p.sex, p.vip_level,
     p.avatar, p.decorate_id,
-    COALESCE(ga.last_seen_sec, 0)::bigint AS last_seen_sec
+    GREATEST(p.last_seen_sec, COALESCE(ga.last_seen_sec, 0))::bigint AS last_seen_sec,
+    COALESCE((
+        SELECT re.rating FROM rank_entries re
+        WHERE re.season_id = COALESCE((SELECT MAX(season_id) FROM rank_seasons), 0)
+          AND re.entry_key = 'human:' || p.profile_id::text
+        LIMIT 1
+    ), 0)::integer AS rank_rating
 FROM player_relations r
 JOIN profiles p ON p.profile_id = r.target_profile_id
 LEFT JOIN guild_accounts ga ON ga.profile_id = p.profile_id
@@ -390,6 +563,7 @@ type ListRelationsByProfileRow struct {
 	Avatar       int32  `json:"avatar"`
 	DecorateID   int32  `json:"decorate_id"`
 	LastSeenSec  int64  `json:"last_seen_sec"`
+	RankRating   int32  `json:"rank_rating"`
 }
 
 func (q *Queries) ListRelationsByProfile(ctx context.Context, profileID int64) ([]ListRelationsByProfileRow, error) {
@@ -413,6 +587,7 @@ func (q *Queries) ListRelationsByProfile(ctx context.Context, profileID int64) (
 			&i.Avatar,
 			&i.DecorateID,
 			&i.LastSeenSec,
+			&i.RankRating,
 		); err != nil {
 			return nil, err
 		}
@@ -422,6 +597,20 @@ func (q *Queries) ListRelationsByProfile(ctx context.Context, profileID int64) (
 		return nil, err
 	}
 	return items, nil
+}
+
+const updateProfileLastSeen = `-- name: UpdateProfileLastSeen :exec
+UPDATE profiles SET last_seen_sec = $2 WHERE profile_id = $1
+`
+
+type UpdateProfileLastSeenParams struct {
+	ProfileID   int64 `json:"profile_id"`
+	LastSeenSec int64 `json:"last_seen_sec"`
+}
+
+func (q *Queries) UpdateProfileLastSeen(ctx context.Context, arg UpdateProfileLastSeenParams) error {
+	_, err := q.db.Exec(ctx, updateProfileLastSeen, arg.ProfileID, arg.LastSeenSec)
+	return err
 }
 
 const upsertFriendApply = `-- name: UpsertFriendApply :exec

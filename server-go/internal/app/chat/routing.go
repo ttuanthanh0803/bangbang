@@ -153,9 +153,17 @@ func (s *Service) routePrivate(
 	s.mu.RLock()
 	blocks := s.blocks
 	s.mu.RUnlock()
-	if blocks != nil && blocks.IsBlocked(ctx, senderProf.ProfileID, targetProf.ProfileID) {
-		s.sendError(senderProf.ProfileID, protocol.ChatErrBeenBlocked, "")
-		return nil
+	if blocks != nil {
+		blocked := false
+		if wb, ok := blocks.(WhisperBlockChecker); ok {
+			blocked = wb.IsWhisperBlocked(ctx, senderProf.ProfileID, targetProf.ProfileID)
+		} else {
+			blocked = blocks.IsBlocked(ctx, senderProf.ProfileID, targetProf.ProfileID)
+		}
+		if blocked {
+			s.sendError(senderProf.ProfileID, protocol.ChatErrBeenBlocked, "")
+			return nil
+		}
 	}
 
 	outMsg.Contents.ReceiverOid = uint32(targetProf.ProfileID)

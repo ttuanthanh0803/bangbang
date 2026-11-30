@@ -764,4 +764,68 @@ func TestGuardBlowfishZeroPaddingToleration(t *testing.T) {
 	if _, err := gate().Feed(ctx, protocol.EncodeFrame(250, w250CB.Bytes())); err != nil {
 		t.Fatalf("expected C250 GBT_CASH_BACK to be accepted, got: %v", err)
 	}
+
+	// 7. Friend, relation, char-state, and quick-add opcodes (C606, C701, C702, C707, C712, C750..C756)
+	wStr := func(s string) []byte {
+		w := protocol.NewWriter(32)
+		w.WritePString(s)
+		return w.Bytes()
+	}
+	w606 := wStr("cu-target")
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestCharState, w606)); err != nil {
+		t.Fatalf("expected C606 to be accepted, got: %v", err)
+	}
+	w701 := protocol.NewWriter(32)
+	w701.WritePString("Bob")
+	w701.WriteI32(protocol.RelationTypeBlack)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRelationAdd, w701.Bytes())); err != nil {
+		t.Fatalf("expected C701 to be accepted, got: %v", err)
+	}
+	w701Bad := protocol.NewWriter(32)
+	w701Bad.WritePString("Bob")
+	w701Bad.WriteI32(99)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRelationAdd, w701Bad.Bytes())); err == nil {
+		t.Fatal("expected C701 with invalid relType to fail")
+	}
+	w702 := protocol.NewWriter(32)
+	w702.WritePString("cu-bob")
+	w702.WriteI32(protocol.RelationTypeBlack)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRelationDelete, w702.Bytes())); err != nil {
+		t.Fatalf("expected C702 to be accepted, got: %v", err)
+	}
+	w707 := protocol.NewWriter(4)
+	w707.WriteU32(4)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestQuickAddFriend, w707.Bytes())); err != nil {
+		t.Fatalf("expected C707 to be accepted, got: %v", err)
+	}
+	w712 := protocol.NewWriter(32)
+	w712.WriteU32(protocol.SocialRelTypeFriend)
+	w712.WritePString("cu-bob")
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCDeleteSocialRelation, w712.Bytes())); err != nil {
+		t.Fatalf("expected C712 to be accepted, got: %v", err)
+	}
+	w750 := protocol.NewWriter(32)
+	w750.WritePString("Bob")
+	w750.WriteU8(1)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestAddFriend, w750.Bytes())); err != nil {
+		t.Fatalf("expected C750 to be accepted, got: %v", err)
+	}
+	for _, mid := range []uint16{protocol.MsgCApproveFriendApply, protocol.MsgCIgnoreFriendApply} {
+		if _, err := gate().Feed(ctx, protocol.EncodeFrame(mid, wStr("cu-alice"))); err != nil {
+			t.Fatalf("expected C%d to be accepted, got: %v", mid, err)
+		}
+	}
+	for _, mid := range []uint16{
+		protocol.MsgCApproveAllFriendApply,
+		protocol.MsgCIgnoreAllFriendApply,
+		protocol.MsgCRequestFriendApplyList,
+		protocol.MsgCRequestRefreshFriendData,
+	} {
+		if _, err := gate().Feed(ctx, protocol.EncodeFrame(mid, nil)); err != nil {
+			t.Fatalf("expected empty C%d to be accepted, got: %v", mid, err)
+		}
+		if _, err := gate().Feed(ctx, protocol.EncodeFrame(mid, []byte{1})); err == nil {
+			t.Fatalf("expected C%d with non-zero trailing byte to fail", mid)
+		}
+	}
 }

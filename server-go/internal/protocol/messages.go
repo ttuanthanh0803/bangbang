@@ -117,7 +117,9 @@ const (
 	MsgCGuildInvite           uint16 = 778
 	MsgCRelationAdd           uint16 = 701
 	MsgCRelationDelete        uint16 = 702
+	MsgCRequestQuickAddFriend uint16 = 707
 	MsgCDeleteSocialRelation  uint16 = 712
+	MsgCRequestCharState      uint16 = 606
 	MsgCRequestAddFriend      uint16 = 750
 	MsgCApproveFriendApply    uint16 = 751
 	MsgCApproveAllFriendApply uint16 = 752
@@ -216,6 +218,7 @@ const (
 	MsgSDelPlayerList         uint16 = 1713
 	MsgSUpdatePlayerList      uint16 = 1714
 	MsgSNotifyRoomInvite      uint16 = 1715
+	MsgSNotifyCharState       uint16 = 1716
 	MsgSStartMatch            uint16 = 1719
 	MsgSStopMatch             uint16 = 1720
 	MsgSPrebattlePair         uint16 = 1721
@@ -289,7 +292,7 @@ var m8Messages = map[uint16]struct{}{
 	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {}, 560: {},
 	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},
 	660: {}, 661: {}, 662: {}, 663: {}, 664: {}, 665: {}, 666: {}, 667: {}, 668: {}, 669: {}, 670: {}, 671: {}, 672: {}, 673: {}, 674: {}, 675: {}, 676: {},
-	701: {}, 702: {}, 712: {},
+	606: {}, 701: {}, 702: {}, 707: {}, 712: {},
 	750: {}, 751: {}, 752: {}, 753: {}, 754: {}, 755: {}, 756: {},
 	778: {},
 }

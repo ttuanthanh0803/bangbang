@@ -897,6 +897,42 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if _, err := r.ReadString(200, false); err != nil {
 			return err
 		}
+	case 606:
+		if _, err := r.ReadString(256, false); err != nil {
+			return err
+		}
+	case 701, 702:
+		if _, err := r.ReadString(256, false); err != nil {
+			return err
+		}
+		relType, err := r.ReadI32()
+		if err != nil || (relType != protocol.RelationTypeAttention && relType != protocol.RelationTypeBlack) {
+			return errors.New("M8 relation type")
+		}
+	case 707:
+		if _, err := r.ReadU32(); err != nil {
+			return err
+		}
+	case 712:
+		if _, err := r.ReadU32(); err != nil {
+			return err
+		}
+		if _, err := r.ReadString(256, false); err != nil {
+			return err
+		}
+	case 750:
+		if _, err := r.ReadString(256, false); err != nil {
+			return err
+		}
+		if _, err := r.ReadU8(); err != nil {
+			return err
+		}
+	case 751, 753:
+		if _, err := r.ReadString(256, false); err != nil {
+			return err
+		}
+	case 752, 754, 755, 756:
+		// Empty payload; trailing AllZeroBytes check enforces zero/empty body.
 	default:
 		return fmt.Errorf("unreviewed M8 request %d", mid)
 	}

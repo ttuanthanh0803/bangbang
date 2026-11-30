@@ -126,6 +126,7 @@ func (s *Service) unregisterPeerSession(profileID int64, cs *session.ClientSessi
 	delete(s.peerSessions, profileID)
 	delete(s.peerGens, profileID)
 	delete(s.hallWatchers, profileID)
+	delete(s.lastPresence, profileID)
 	s.connMu.Unlock()
 
 	s.broadcastHallDelta(profileID, protocol.EncodeDelPlayerList(uint32(profileID)))
@@ -140,7 +141,10 @@ func (s *Service) unregisterPeerSession(profileID int64, cs *session.ClientSessi
 		s.flushRoomEvents(0)
 	}
 	if s.friendSvc != nil {
-		s.broadcastFriendPresence(context.Background(), profileID)
+		ctxTimeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s.friendSvc.TouchLastSeen(ctxTimeout, profileID)
+		s.broadcastFriendPresence(ctxTimeout, profileID)
 	}
 }
 
@@ -1261,6 +1265,14 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if targetPeer.ProfileID == profileID {
 			return nil
 		}
+		if s.friendSvc != nil {
+			if s.friendSvc.IsBlocked(ctx, profileID, targetPeer.ProfileID) {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Bạn nằm trong danh sách đen của người chơi này."))
+			}
+			if s.friendSvc.RejectsStrangers(ctx, targetPeer.ProfileID) && !s.friendSvc.IsFriend(ctx, profileID, targetPeer.ProfileID) {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Người chơi này đã bật từ chối người lạ."))
+			}
+		}
 		if status != "lobby" {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Người chơi đang ở trong phòng hoặc trận đấu khác."))
 		}
@@ -1352,12 +1364,16 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 						}
 						if exitType != 3 {
 							if reqMapID, ok := s.getSoloPvERoom(profileID); ok {
-								return s.enterSoloPvE(ctx, cs, profileID, reqMapID, f.MsgID, false)
+								err := s.enterSoloPvE(ctx, cs, profileID, reqMapID, f.MsgID, false)
+								s.broadcastFriendPresenceIfChanged(ctx, profileID)
+								return err
 							}
 						}
 					}
 					s.clearSoloPvERoom(profileID)
-					return cs.Send(protocol.EncodeReturnLobby())
+					err := cs.Send(protocol.EncodeReturnLobby())
+					s.broadcastFriendPresenceIfChanged(ctx, profileID)
+					return err
 				}
 			}
 			postInfo, wasPost := s.popPostBattleInfo(profileID)
@@ -1739,6 +1755,7 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 			slog.Int("batch_bytes", len(batch)),
 		)
 		s.sendRawToPeer(pid, batch)
+		s.broadcastFriendPresenceIfChanged(context.Background(), pid)
 	}
 }
 
@@ -1953,13 +1970,18 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 		sentSelectionPair := false
 		sentStartGame := false
 		sentReturnLobby := false
+		presenceChanged := false
 
 		for _, ev := range events {
 			switch ev.Kind {
-			case "presence_changed", "invitation_changed", "queue_changed", "peer_disconnected", "battle_ended", "selection_changed":
+			case "presence_changed", "invitation_changed", "queue_changed", "peer_disconnected", "selection_changed":
 				sendV1Snapshot = true
+			case "battle_ended":
+				sendV1Snapshot = true
+				presenceChanged = true
 			case "resync_required":
 				sendV1Snapshot = true
+				presenceChanged = true
 				if rd, ok := s.roomHub.RoomFor(pid); ok {
 					switch rd.View.Phase {
 					case rooms.PhaseWaiting:
@@ -1981,6 +2003,7 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				}
 			case "room_changed":
 				sendV1Snapshot = true
+				presenceChanged = true
 				if _, inPostBattle := s.getPostBattleScene(pid); !inPostBattle {
 					if rd, ok := s.roomHub.RoomFor(pid); ok && rd.View.Phase == rooms.PhaseWaiting {
 						s.sendRoomDeltaNotify(cs, pid, rd, ev)
@@ -2005,6 +2028,7 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				}
 			case "selection_cancelled":
 				sendV1Snapshot = true
+				presenceChanged = true
 				if !sentReturnLobby {
 					_ = cs.Send(protocol.EncodeReturnLobby())
 					sentReturnLobby = true
@@ -2015,6 +2039,7 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				s.clearPostBattleScene(pid)
 				s.setHallWatcher(pid, false)
 				sendV1Snapshot = true
+				presenceChanged = true
 				if rd, ok := s.roomHub.RoomFor(pid); ok && rd.View.Phase == rooms.PhaseSelecting && !sentSelectionPair {
 					if rd.View.Ranked || rd.View.RoomType == 2 {
 						_ = cs.Send(protocol.EncodeStopMatch())
@@ -2026,12 +2051,14 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				s.clearPostBattleScene(pid)
 				s.setHallWatcher(pid, false)
 				sendV1Snapshot = true
+				presenceChanged = true
 				if rd, ok := s.roomHub.RoomFor(pid); ok && (rd.View.Phase == rooms.PhaseLoading || rd.View.Phase == rooms.PhaseBattle) && !sentStartGame {
 					s.sendStartGameFor(cs, pid, rd)
 					sentStartGame = true
 				}
 			case "room_left":
 				sendV1Snapshot = true
+				presenceChanged = true
 				postScene, wasPost := s.popPostBattleScene(pid)
 				if pid == skipRoomLeftFor {
 					continue
@@ -2051,6 +2078,10 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 				_ = cs.Send(protocol.EncodeLeaveBattle(leaveScene, uint32(pid)))
 				_ = cs.Send(protocol.EncodeRoomOp(op, uint32(actor), uint32(pid)))
 			}
+		}
+
+		if presenceChanged {
+			s.broadcastFriendPresenceIfChanged(context.Background(), pid)
 		}
 
 		if sendV1Snapshot && pid != skipDirectJSONFor && s.isRoomsV1Subscribed(cs) {

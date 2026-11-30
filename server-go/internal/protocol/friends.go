@@ -32,6 +32,12 @@ const (
 // SettingFlagRejectFriendApply is CHAR_SETTING_FLAG_BIT.CSFB_REJECT_FRIEND_APPLY (1 << 15).
 const SettingFlagRejectFriendApply uint32 = 1 << 15
 
+// SettingFlagRejectStranger is CHAR_SETTING_FLAG_BIT.CSFB_REJECT_STRANGER (1 << 16).
+const SettingFlagRejectStranger uint32 = 1 << 16
+
+// PlayerListTypeQuickFriendAdd is PLAYER_LIST_TYPE.PLT_QUICKFRIENDADD (11).
+const PlayerListTypeQuickFriendAdd uint8 = 11
+
 // FriendApplyWire describes a pending friend request in S10002 (FriendApplyInfo).
 type FriendApplyWire struct {
 	CharUUID     string
@@ -210,5 +216,49 @@ func EncodeNotifyDeleteRelation(targetUUID string, relType int32) []byte {
 	w.WritePString(targetUUID)
 	w.WriteI32(relType)
 	return EncodeFrame(MsgSRelationDelete, w.Bytes())
+}
+
+// CharStateWire describes a player's live state in S1716 (NotifyCharState).
+type CharStateWire struct {
+	TargetUUID string
+	State      uint8
+	RoomID     uint32
+	RoomType   uint8
+	SceneID    uint32
+	GuildID    uint32
+	GuildLevel uint8
+	GuildName  string
+	TeamID     uint32
+	TeamLevel  uint8
+	TeamName   string
+}
+
+// DecodeRequestCharState decodes C606 (RequestCharState).
+func DecodeRequestCharState(payload []byte) (string, error) {
+	r := NewReader(payload)
+	return r.ReadString(256, false)
+}
+
+// EncodeNotifyCharState builds S1716 (NotifyCharState).
+func EncodeNotifyCharState(st CharStateWire) []byte {
+	w := NewWriter(32 + len(st.TargetUUID) + len(st.GuildName) + len(st.TeamName))
+	w.WritePString(st.TargetUUID)
+	w.WriteU8(st.State)
+	w.WriteU32(st.RoomID)
+	w.WriteU8(st.RoomType)
+	w.WriteU32(st.SceneID)
+	w.WriteU32(st.GuildID)
+	w.WriteU8(st.GuildLevel)
+	w.WritePString(st.GuildName)
+	w.WriteU32(st.TeamID)
+	w.WriteU8(st.TeamLevel)
+	w.WritePString(st.TeamName)
+	return EncodeFrame(MsgSNotifyCharState, w.Bytes())
+}
+
+// DecodeRequestQuickAddFriend decodes C707 (RequestQuickAddFriend).
+func DecodeRequestQuickAddFriend(payload []byte) (uint32, error) {
+	r := NewReader(payload)
+	return r.ReadU32()
 }
 

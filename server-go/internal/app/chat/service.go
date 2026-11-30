@@ -70,6 +70,11 @@ type BlockChecker interface {
 	IsBlocked(ctx context.Context, senderID, receiverID int64) bool
 }
 
+// WhisperBlockChecker extends BlockChecker to also enforce stranger-rejection settings.
+type WhisperBlockChecker interface {
+	IsWhisperBlocked(ctx context.Context, senderID, receiverID int64) bool
+}
+
 // Config injects explicit dependencies into Service.
 type Config struct {
 	Pool             *pgxpool.Pool
