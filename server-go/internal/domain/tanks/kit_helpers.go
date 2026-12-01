@@ -168,6 +168,19 @@ func stripEnemyTargets(a *arena.Arena, self *arena.TankActor, start, dest geomet
 	return out
 }
 
+func inStripEnemyTargets(a *arena.Arena, self *arena.TankActor, start, dest geometry.Point, length, width float64, nowMS int64) []*arena.TankActor {
+	var out []*arena.TankActor
+	for _, t := range a.ActorsInOrder() {
+		if !t.Alive || t.Camp == self.Camp || !t.IsAreaTargetable(a, nowMS) {
+			continue
+		}
+		if geometry.InStrip(t.PositionAt(nowMS), start, dest, length, width) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func findTargetActor(a *arena.Arena, self *arena.TankActor, targetID int, maxRange float64, nowMS int64) *arena.TankActor {
 	t, ok := a.Actor(targetID)
 	if !ok || !t.Alive || t.Camp == self.Camp || t.IsUntargetable(a, nowMS) {

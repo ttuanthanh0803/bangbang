@@ -472,3 +472,232 @@ func containsString(haystack, needle string) bool {
 		return false
 	}())
 }
+
+func TestRankedELOLeaderboardIncludesUnplayedProfilesAndFields(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForHTTP(t)
+	clk := clock.NewFake(time.Unix(ranked.AnchorUnix+3600, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	pChamp := createHTTPTestProfile(t, ctx, q, "elo_champ", "uuid-elo-champ", "Champ", 10000030)
+	pUnplayedHi := createHTTPTestProfile(t, ctx, q, "elo_hi", "uuid-elo-hi", "UnplayedHi", 10000001)
+	pUnplayedLo := createHTTPTestProfile(t, ctx, q, "elo_lo", "uuid-elo-lo", "UnplayedLo", 10000002)
+
+	// Update levels and VIP stats directly so tie-break (level DESC) and VIP fields are exercised.
+	if _, err := pool.Exec(ctx, `UPDATE profiles SET level = 30, vip_expires_at = 1800000000, vip_points = 500 WHERE profile_id = $1`, pChamp.ProfileID); err != nil {
+		t.Fatalf("update pChamp: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE profiles SET level = 25, vip_expires_at = 1800001234, vip_points = 120 WHERE profile_id = $1`, pUnplayedHi.ProfileID); err != nil {
+		t.Fatalf("update pUnplayedHi: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE profiles SET level = 5 WHERE profile_id = $1`, pUnplayedLo.ProfileID); err != nil {
+		t.Fatalf("update pUnplayedLo: %v", err)
+	}
+
+	// Give pChamp a guild team and an active booster for ChallengerRow testing.
+	g, err := q.CreateGuild(ctx, sqlcdb.CreateGuildParams{
+		Name: "GUILD_RANK", Level: 5, LeaderProfileID: pChamp.ProfileID, CreatedAtSec: 1700000000, ResearchJson: []byte("{}"),
+	})
+	if err != nil {
+		t.Fatalf("CreateGuild: %v", err)
+	}
+	team, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+		GuildID: g.ID, Name: "TeamChamp", LeaderProfileID: pChamp.ProfileID, CreatedAtSec: 1700000000, Level: 3,
+	})
+	if err != nil {
+		t.Fatalf("CreateGuildTeam: %v", err)
+	}
+	if err := q.UpsertGuildMember(ctx, sqlcdb.UpsertGuildMemberParams{
+		ProfileID: pChamp.ProfileID, GuildID: g.ID, TeamID: team.ID, JoinedAtSec: 1700000000,
+	}); err != nil {
+		t.Fatalf("UpsertGuildMember: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: pChamp.ProfileID, Container: 5, Uuid: "boost-champ-1", TemplateID: 4441011, Count: 1,
+		Level: 7, UpLevel: 30, Rank: 19, UpCost: 11, RankCost: 22, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem: %v", err)
+	}
+	if err := q.UpsertBoosterProfile(ctx, sqlcdb.UpsertBoosterProfileParams{
+		ProfileID: pChamp.ProfileID, StarterReceived: true, ActiveUuid: "boost-champ-1",
+	}); err != nil {
+		t.Fatalf("UpsertBoosterProfile: %v", err)
+	}
+
+	sid := ranked.SeasonNumber(clk.Now().Unix())
+	sAt, eAt := ranked.SeasonBounds(sid)
+	if err := q.InsertRankSeasonIfAbsent(ctx, sqlcdb.InsertRankSeasonIfAbsentParams{
+		SeasonID: sid, StartsAt: sAt, EndsAt: eAt,
+	}); err != nil {
+		t.Fatalf("InsertRankSeasonIfAbsent: %v", err)
+	}
+	if err := q.EnsureRankEntry(ctx, sqlcdb.EnsureRankEntryParams{
+		SeasonID: sid, EntryKey: fmt.Sprintf("human:%d", pChamp.ProfileID),
+		ProfileID: pChamp.ProfileID, OwnerID: pChamp.ProfileID, Rating: 1850, UpdatedMs: 1000, Data: []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("EnsureRankEntry: %v", err)
+	}
+
+	mux := httpserver.NewMux(httpserver.Options{Pool: pool, Catalog: cat, Clock: clk, DisableLeaderboardCache: true})
+
+	lb := doGETJSON(t, mux, "/capi/crankquery.php?rt=4&p=0&limit=10")
+	if int(lb["amount"].(float64)) != 3 {
+		t.Fatalf("amount = %v, want 3 (all profiles included)", lb["amount"])
+	}
+	rows := lb["rank"].([]any)
+	if len(rows) != 3 {
+		t.Fatalf("len(rank) = %d, want 3", len(rows))
+	}
+	r0 := rows[0].(map[string]any)
+	r1 := rows[1].(map[string]any)
+	r2 := rows[2].(map[string]any)
+
+	if r0["char_uuid"] != "uuid-elo-champ" || int(r0["char_rank"].(float64)) != 1 || int(r0["char_point"].(float64)) != 1850 {
+		t.Fatalf("row0 mismatch: %+v", r0)
+	}
+	if r0["char_teamname"] != "TeamChamp" || int(r0["char_vippoint"].(float64)) != 500 || int64(r0["char_vip_time"].(float64)) != 1800000000 {
+		t.Fatalf("row0 team/vip fields mismatch: %+v", r0)
+	}
+	if r1["char_uuid"] != "uuid-elo-hi" || int(r1["char_rank"].(float64)) != 2 || int(r1["char_point"].(float64)) != 1000 || r1["rank_name"] != "Đồng I" {
+		t.Fatalf("row1 unplayed high-level mismatch: %+v", r1)
+	}
+	if r2["char_uuid"] != "uuid-elo-lo" || int(r2["char_rank"].(float64)) != 3 || int(r2["char_point"].(float64)) != 1000 {
+		t.Fatalf("row2 unplayed low-level mismatch: %+v", r2)
+	}
+
+	selfHi := doGETJSON(t, mux, "/capi/ccharrankquery.php?rt=4&char=uuid-elo-hi")
+	if int(selfHi["total_rank"].(float64)) != 2 {
+		t.Fatalf("selfHi total_rank = %v, want 2", selfHi["total_rank"])
+	}
+
+	// Challenge rank query must return camelCase ChallengeRankData fields and respect pagination.
+	chal := doGETJSON(t, mux, "/capi/cchallengerankquery.php?p=0&li=10")
+	if int(chal["amount"].(float64)) != 1 {
+		t.Fatalf("chal amount = %v, want 1", chal["amount"])
+	}
+	datas := chal["datas"].([]any)
+	if len(datas) != 1 {
+		t.Fatalf("len(datas) = %d, want 1", len(datas))
+	}
+	c0 := datas[0].(map[string]any)
+	if c0["charUuid"] != "uuid-elo-champ" || c0["charName"] != "Champ" || int(c0["rank"].(float64)) != 1 ||
+		int(c0["charAtk"].(float64)) != 1850 || int(c0["boosterItemId"].(float64)) != 4441011 ||
+		int(c0["boosterRank"].(float64)) != 19 || int(c0["boosterUplevel"].(float64)) != 30 ||
+		int(c0["charVippoint"].(float64)) != 500 || int64(c0["charViptime"].(float64)) != 1800000000 {
+		t.Fatalf("challenger camelCase payload mismatch: %+v", c0)
+	}
+
+	chalPage2 := doGETJSON(t, mux, "/capi/cchallengerankquery.php?p=1&li=10")
+	if int(chalPage2["amount"].(float64)) != 1 || len(chalPage2["datas"].([]any)) != 0 {
+		t.Fatalf("chal page 2 = %+v, want amount=1 datas=[]", chalPage2)
+	}
+}
+
+func TestTankAndHelperLeaderboards(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForHTTP(t)
+	clk := clock.NewFake(time.Unix(ranked.AnchorUnix+3600, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	p1 := createHTTPTestProfile(t, ctx, q, "th_u1", "uuid-th-1", "UserOne", 10000001)
+	p2 := createHTTPTestProfile(t, ctx, q, "th_u2", "uuid-th-2", "UserTwo", 10000002)
+	if _, err := pool.Exec(ctx, `UPDATE profiles SET vip_expires_at = 1800000555, vip_points = 333 WHERE profile_id = $1`, p1.ProfileID); err != nil {
+		t.Fatalf("update p1 vip: %v", err)
+	}
+
+	// Tank 10000001: p2 has higher level (8 vs 5) with prof_val=0 -> p2 ranks #1.
+	// Tank 10000008: p1 has prof_val=150 -> p1 ranks #1.
+	for _, tc := range []sqlcdb.InsertGarageTankParams{
+		{ProfileID: p1.ProfileID, Ordinal: 0, Uuid: "t-p1-1", TankID: 10000001, Level: 5, StthLevel: 1, ExternalID: 123, HaloID: 77, ProfVal: 0},
+		{ProfileID: p1.ProfileID, Ordinal: 1, Uuid: "t-p1-8", TankID: 10000008, Level: 6, StthLevel: 2, ExternalID: 143, HaloID: 0, ProfVal: 150},
+		{ProfileID: p2.ProfileID, Ordinal: 0, Uuid: "t-p2-1", TankID: 10000001, Level: 8, StthLevel: 3, ExternalID: 124, HaloID: 88, ProfVal: 0},
+	} {
+		if err := q.InsertGarageTank(ctx, tc); err != nil {
+			t.Fatalf("InsertGarageTank: %v", err)
+		}
+	}
+
+	// Boosters in container=5: p1 has rank=10, up=5, lvl=3 (score=1053); p2 has rank=19, up=30, lvl=7 (score=2207) -> p2 #1.
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: p1.ProfileID, Container: 5, Uuid: "b-p1", TemplateID: 4441011, Count: 1,
+		Rank: 10, UpLevel: 5, Level: 3, RankCost: 1, UpCost: 2, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem p1: %v", err)
+	}
+	if err := q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+		ProfileID: p2.ProfileID, Container: 5, Uuid: "b-p2", TemplateID: 4441012, Count: 1,
+		Rank: 19, UpLevel: 30, Level: 7, RankCost: 3, UpCost: 4, SlotNo: 0,
+	}); err != nil {
+		t.Fatalf("InsertInventoryItem p2: %v", err)
+	}
+
+	mux := httpserver.NewMux(httpserver.Options{Pool: pool, Catalog: cat, Clock: clk, DisableLeaderboardCache: true})
+
+	// 1. ctoppowertanklist.php returns JSON array with top owner per tank_id.
+	reqTop := httptest.NewRequest(http.MethodGet, "/capi/ctoppowertanklist.php", nil)
+	recTop := httptest.NewRecorder()
+	mux.ServeHTTP(recTop, reqTop)
+	if recTop.Code != http.StatusOK {
+		t.Fatalf("ctoppowertanklist status = %d", recTop.Code)
+	}
+	var topList []map[string]any
+	if err := json.Unmarshal(recTop.Body.Bytes(), &topList); err != nil {
+		t.Fatalf("ctoppowertanklist json: %v (%s)", err, recTop.Body.String())
+	}
+	if len(topList) != 2 {
+		t.Fatalf("len(topList) = %d, want 2", len(topList))
+	}
+	byTank := map[int]map[string]any{}
+	for _, item := range topList {
+		byTank[int(item["char_maintank"].(float64))] = item
+	}
+	if byTank[10000001]["char_uuid"] != "uuid-th-2" || int(byTank[10000001]["external_id"].(float64)) != 124 || int(byTank[10000001]["halo_id"].(float64)) != 88 {
+		t.Fatalf("top tank 10000001 mismatch: %+v", byTank[10000001])
+	}
+	if byTank[10000008]["char_uuid"] != "uuid-th-1" || int(byTank[10000008]["char_vippoints"].(float64)) != 333 || int64(byTank[10000008]["char_viptime"].(float64)) != 1800000555 {
+		t.Fatalf("top tank 10000008 mismatch: %+v", byTank[10000008])
+	}
+
+	// 2. rt=10 tank leaderboard & self-rank
+	tankLB := doGETJSON(t, mux, "/capi/crankquery.php?rt=10&rd=0&p=0&limit=10&tid=10000001")
+	if int(tankLB["amount"].(float64)) != 2 {
+		t.Fatalf("tankLB amount = %v, want 2", tankLB["amount"])
+	}
+	tRows := tankLB["rank"].([]any)
+	t0 := tRows[0].(map[string]any)
+	t1 := tRows[1].(map[string]any)
+	if t0["char_uuid"] != "uuid-th-2" || int(t0["char_rank"].(float64)) != 1 || int(t0["tank_lv"].(float64)) != 8 || int(t0["tank_hplv"].(float64)) != 3 {
+		t.Fatalf("tank row0 mismatch: %+v", t0)
+	}
+	if t1["char_uuid"] != "uuid-th-1" || int(t1["char_rank"].(float64)) != 2 || int(t1["char_vippoint"].(float64)) != 333 {
+		t.Fatalf("tank row1 mismatch: %+v", t1)
+	}
+
+	selfTank := doGETJSON(t, mux, "/capi/ccharrankquery.php?rt=10&char=uuid-th-1&ti=10000001")
+	if int(selfTank["total_rank"].(float64)) != 2 || int(selfTank["today_rank"].(float64)) != 2 {
+		t.Fatalf("selfTank = %+v, want rank 2", selfTank)
+	}
+	selfTankMiss := doGETJSON(t, mux, "/capi/ccharrankquery.php?rt=10&char=uuid-th-2&ti=10000008")
+	if int(selfTankMiss["total_rank"].(float64)) != 0 {
+		t.Fatalf("selfTankMiss = %+v, want 0", selfTankMiss)
+	}
+
+	// 3. rt=6 helper leaderboard
+	helperLB := doGETJSON(t, mux, "/capi/crankquery.php?rt=6&rd=0&p=0&limit=10")
+	if int(helperLB["amount"].(float64)) != 2 {
+		t.Fatalf("helperLB amount = %v, want 2", helperLB["amount"])
+	}
+	hRows := helperLB["rank"].([]any)
+	h0 := hRows[0].(map[string]any)
+	h1 := hRows[1].(map[string]any)
+	if h0["char_uuid"] != "uuid-th-2" || int(h0["char_rank"].(float64)) != 1 || int(h0["char_point"].(float64)) != 2207 ||
+		int(h0["char_booster_id"].(float64)) != 4441012 || h0["char_booster_uid"] != "b-p2" {
+		t.Fatalf("helper row0 mismatch: %+v", h0)
+	}
+	if h1["char_uuid"] != "uuid-th-1" || int(h1["char_rank"].(float64)) != 2 || int(h1["char_point"].(float64)) != 1053 ||
+		int(h1["char_vippoint"].(float64)) != 333 {
+		t.Fatalf("helper row1 mismatch: %+v", h1)
+	}
+}

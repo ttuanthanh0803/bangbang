@@ -483,6 +483,22 @@ func (t *TankActor) RemoveBuffByTemplate(a *Arena, templateID int, nowMS int64) 
 	if templateID == 359201 {
 		t.AthenaShield = nil
 	}
+	if templateID == 30101 {
+		t.MapShieldHits = 0
+	}
+	if templateID == 323301 {
+		t.RemoveBuffByTemplate(a, 323302, nowMS)
+		t.RemoveBuffByTemplate(a, 323303, nowMS)
+	}
+	if templateID == 311201 {
+		t.RemoveBuffByTemplate(a, 311202, nowMS)
+		t.RemoveBuffByTemplate(a, 311203, nowMS)
+		t.RemoveBuffByTemplate(a, 311204, nowMS)
+	}
+	if templateID == 30102 {
+		t.RemoveBuffByTemplate(a, 30108, nowMS)
+		t.RemoveBuffByTemplate(a, 30109, nowMS)
+	}
 	if a != nil {
 		t.SyncSpeed(a, nowMS)
 	}

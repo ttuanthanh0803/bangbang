@@ -111,6 +111,7 @@ type donorRunSnapshot struct {
 	beforeCD1   int64
 	beforeCD2   int64
 	beforeCD10  int64
+	prevPen     *apd.Decimal
 	shieldCount int
 	buffCounts  map[int]int
 	buffEnds    map[int]int64
@@ -124,9 +125,17 @@ func (k *KakashiBehavior) beginDonorRun(a *arena.Arena, self *arena.TankActor, s
 		beforeCD1:   self.CooldownEnd(1),
 		beforeCD2:   self.CooldownEnd(2),
 		beforeCD10:  self.CooldownEnd(10),
+		prevPen:     k.borrowPen,
 		shieldCount: len(self.Shields),
 		buffCounts:  make(map[int]int),
 		buffEnds:    make(map[int]int64),
+	}
+	if sess.pen != nil {
+		k.borrowPen = sess.pen
+	} else if self.HasBuff(305201, nowMS) {
+		k.borrowPen = pycompat.MustDecimal("0.25")
+	} else {
+		k.borrowPen = pycompat.DecimalFromInt(0)
 	}
 	for _, b := range self.Buffs.Values() {
 		if b.SourceID == self.ID {
@@ -148,6 +157,7 @@ func (k *KakashiBehavior) beginDonorRun(a *arena.Arena, self *arena.TankActor, s
 }
 
 func (k *KakashiBehavior) endDonorRun(a *arena.Arena, self *arena.TankActor, sess *kakashiBorrowSession, snap donorRunSnapshot, refunding bool, nowMS int64) {
+	k.borrowPen = snap.prevPen
 	rule := ruleForDonor(sess.tankID)
 
 	// SwordGod (81) MP cap: restore real MP minus whatever was consumed from the 100 cap.
@@ -164,16 +174,21 @@ func (k *KakashiBehavior) endDonorRun(a *arena.Arena, self *arena.TankActor, ses
 		self.MP = snap.beforeMP
 	}
 
-	// StoneGod (109) shield 384111 block.
-	if rule.BlockShieldID != "" && len(self.Shields) > snap.shieldCount {
-		filtered := self.Shields[:0]
-		for i, sh := range self.Shields {
-			if i >= snap.shieldCount && sh.ShieldID == rule.BlockShieldID {
-				continue
+	// StoneGod (109) shield 384111 block (remove both shield entry and buff if newly added).
+	if rule.BlockShieldID != "" {
+		if len(self.Shields) > snap.shieldCount {
+			filtered := self.Shields[:0]
+			for i, sh := range self.Shields {
+				if i >= snap.shieldCount && sh.ShieldID == rule.BlockShieldID {
+					continue
+				}
+				filtered = append(filtered, sh)
 			}
-			filtered = append(filtered, sh)
+			self.Shields = filtered
 		}
-		self.Shields = filtered
+		if sid, err := strconv.Atoi(rule.BlockShieldID); err == nil && snap.buffCounts[sid] == 0 && self.HasBuff(sid, nowMS) {
+			self.RemoveBuffByTemplate(a, sid, nowMS)
+		}
 	}
 
 	// Apocalypse (72) buffs 346131 / 346132 block.
@@ -196,7 +211,7 @@ func (k *KakashiBehavior) endDonorRun(a *arena.Arena, self *arena.TankActor, ses
 	}
 
 	// Scaled E CD refunds for the 11 donors in borrowed_e.py:279-297.
-	if refunding {
+	if refunding && self.Alive {
 		if rule.HasScaledERefund {
 			afterCD1 := self.CooldownEnd(1)
 			if afterCD1 >= 0 && afterCD1 < snap.beforeCD1 {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -63,14 +64,18 @@ type Service struct {
 	loginSnaps        map[*session.ClientSession]loginSnapEntry
 	shopSessions      map[*session.ClientSession]*economy.ShopSession
 	roomsV1Subs       map[*session.ClientSession]bool
+	rouletteSubsMu    sync.RWMutex
+	rouletteSubs      map[uint32]map[*session.ClientSession]struct{}
 	peerSessions      map[int64]*session.ClientSession
 	peerGens          map[int64]string
 	hallWatchers      map[int64]bool
+	lastHallIdle      map[int64]bool
 	chatSvc           *chat.Service
 	friendSvc         *economy.FriendService
 	soloPvERooms      map[int64]int
 	postBattleRooms   map[int64]postBattleInfo
 	lastPresence      map[int64][3]uint8
+	c602Seq           atomic.Uint64
 }
 
 const loginSnapTTL = 15 * time.Second
@@ -130,6 +135,7 @@ func NewService(
 		loginSnaps:     make(map[*session.ClientSession]loginSnapEntry),
 		shopSessions:   make(map[*session.ClientSession]*economy.ShopSession),
 		roomsV1Subs:    make(map[*session.ClientSession]bool),
+		rouletteSubs:   make(map[uint32]map[*session.ClientSession]struct{}),
 		peerSessions:     make(map[int64]*session.ClientSession),
 		peerGens:         make(map[int64]string),
 		postBattleRooms:  make(map[int64]postBattleInfo),
@@ -462,7 +468,7 @@ func (s *Service) handleGATE(
 		if qFrame, qErr := quest.BuildNativeQuestListFrame(ctx, s.pool, s.catalog, s.clk, boundProfile); qErr == nil && len(qFrame) > 0 {
 			_ = cs.Send(qFrame)
 		}
-		if guildSnap, gErr := economy.BuildGuildSnapshot(ctx, sqlcdb.New(s.pool), boundProfile, s.clk.Now().Format("2006-01-02"), s.onlineProfileSet()); gErr == nil {
+		if guildSnap, gErr := economy.BuildGuildSnapshotWithCatalog(ctx, sqlcdb.New(s.pool), s.catalog, boundProfile, s.clk.Now().Format("2006-01-02"), s.onlineProfileSet()); gErr == nil {
 			_ = s.sendFrames(cs, guildSnap)
 		}
 		if s.friendSvc != nil {
@@ -482,6 +488,9 @@ func (s *Service) handleGATE(
 		}
 		if vipFrames := economy.BuildVIPStageRewardFrames(s.catalog, snap.Profile, vip.DateKey(s.clk.Now())); len(vipFrames) > 0 {
 			_ = s.sendFrames(cs, vipFrames)
+		}
+		if rlteFrames, rlteErr := economy.GetRouletteLoginFrames(ctx, s.pool, boundProfile); rlteErr == nil && len(rlteFrames) > 0 {
+			_ = s.sendFrames(cs, rlteFrames)
 		}
 		return nil
 
@@ -566,7 +575,13 @@ func (s *Service) handleGATE(
 		return nil
 
 	case protocol.MsgCHallDisplay:
-		return s.handleHallDisplay(cs, f.Payload)
+		if err := s.handleHallDisplayForProfile(ctx, cs, boundProfile, f.Payload); err != nil {
+			return err
+		}
+		if bound && s.isFinalSynced(cs) {
+			s.maybeSendInitialHallPlayerList(ctx, cs, boundProfile)
+		}
+		return nil
 
 	case protocol.MsgCPrimaryTank,
 		protocol.MsgCHallListLegacy,
@@ -661,7 +676,13 @@ func (s *Service) handleGATE(
 		if res.Mutated && res.BoosterScore != nil {
 			s.notifyRoomProfileChanged(ctx, cs, boundProfile, false)
 		}
-		return s.sendFrames(cs, res.Frames)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		if res.Mutated {
+			s.pushQuestChanged(ctx, cs, boundProfile)
+		}
+		return nil
 
 	case protocol.MsgCShopV1Request:
 		if !bound {
@@ -975,13 +996,16 @@ func (s *Service) handleGATE(
 		if rErr != nil && !validCatalogPvE {
 			return cs.Send(protocol.EncodeTip(558, "Màn PvE không hợp lệ."))
 		}
-		w := protocol.NewWriter(15)
-		w.WriteU32(mapID)
-		w.WriteU32(0)
-		w.WriteU32(0)
-		w.WriteU16(0)
-		w.WriteU8(1)
-		return cs.Send(protocol.EncodeFrame(1516, w.Bytes()))
+		nowSec := int64(0)
+		if s.clk != nil {
+			nowSec = s.clk.Now().Unix()
+		}
+		rec, recErr := battle.GetPvERecord(ctx, s.pool, mapID, nowSec)
+		if recErr != nil {
+			s.logger.Warn("GetPvERecord failed", slog.Uint64("map_id", uint64(mapID)), slog.Any("err", recErr))
+			rec = battle.PvERecord{MapID: mapID}
+		}
+		return cs.Send(battle.EncodeNotifyPvERecord(rec, battle.PvERecordNotifyNormal))
 
 	case protocol.MsgCExchangeCrystal,
 		protocol.MsgCCrystalList,
@@ -1010,6 +1034,83 @@ func (s *Service) handleGATE(
 			return errors.New("missing bound profile")
 		}
 		return s.handleFlashMailFrame(ctx, cs, boundProfile, f)
+
+	case protocol.MsgCOpenFuncNotifyUI:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		uiType, err := protocol.DecodeFuncNotifyUI(f.Payload)
+		if err != nil {
+			return nil
+		}
+		s.subscribeRouletteUI(uiType, cs)
+		if uiType == protocol.FuncNotifyUIRollDragonBoat {
+			if giftPool, err := economy.GetRouletteGiftPool(ctx, s.pool, economy.RouletteTypeDragonBoat); err == nil {
+				_ = cs.Send(protocol.EncodeNotifyGlobalRouletteGiftNum(uint32(giftPool)))
+			}
+		}
+		if rlteType := rouletteTypeForUI(uiType); rlteType > 0 {
+			if frames, err := economy.GetRouletteLoginFrames(ctx, s.pool, boundProfile); err == nil {
+				_ = s.sendFrames(cs, frames)
+			}
+		}
+		return nil
+
+	case protocol.MsgCCloseFuncNotifyUI:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		uiType, err := protocol.DecodeFuncNotifyUI(f.Payload)
+		if err != nil {
+			return nil
+		}
+		s.unsubscribeRouletteUI(uiType, cs)
+		return nil
+
+	case protocol.MsgCRequestRouletteAwardList:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		rlteType, err := protocol.DecodeRequestRouletteAwardList(f.Payload)
+		if err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu lịch sử vòng quay không hợp lệ."))
+		}
+		if _, frame, err := economy.GetRouletteAwardList(ctx, s.pool, int(rlteType), economy.RouletteDefaultAwardListLimit); err == nil && len(frame) > 0 {
+			return cs.Send(frame)
+		}
+		return nil
+
+	case protocol.MsgCRequestRoulette:
+		if !bound {
+			return errors.New("missing bound profile")
+		}
+		if !s.isFinalSynced(cs) {
+			return nil
+		}
+		rollType, batch, err := protocol.DecodeRequestRoulette(f.Payload)
+		if err != nil {
+			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu vòng quay không hợp lệ."))
+		}
+		res := economy.SpinRoulette(ctx, s.pool, s.catalog, s.clk, boundProfile, int(rollType), batch, s.isProfileRestrictedForShop(boundProfile), nil)
+		if err := s.sendFrames(cs, res.Frames); err != nil {
+			return err
+		}
+		if res.ErrorMsg == "" {
+			if res.RouletteType == economy.RouletteTypeDragonBoat {
+				s.broadcastRouletteFrame(protocol.FuncNotifyUIRollDragonBoat, protocol.EncodeNotifyGlobalRouletteGiftNum(uint32(res.NewGiftPool)), cs)
+			}
+			if len(res.RareHits) > 0 {
+				if _, listFrame, err := economy.GetRouletteAwardList(ctx, s.pool, res.RouletteType, economy.RouletteDefaultAwardListLimit); err == nil && len(listFrame) > 0 {
+					s.broadcastRouletteFrame(uiTypeForRoulette(res.RouletteType), listFrame, nil)
+				}
+			}
+			if s.chatSvc != nil {
+				for _, b := range res.BroadcastMessages {
+					s.chatSvc.BroadcastBulletin(protocol.BulletinPosChat|protocol.BulletinPosRoll, "#FFD700", b.Message, b.PlayItemID)
+				}
+			}
+		}
+		return nil
 
 	case protocol.MsgCQuestV1Request:
 		if !bound {
@@ -1200,6 +1301,11 @@ func (s *Service) handleCHAT(
 		if !bound {
 			return errors.New("missing bound profile")
 		}
+		if msg, dErr := protocol.DecodeChatMessage(f.Payload); dErr == nil {
+			if s.handleFriendChatCommand(ctx, boundProfile, msg.Contents.Content) {
+				return nil
+			}
+		}
 		return s.chatSvc.HandleMessage(ctx, boundProfile, f.Payload)
 	default:
 		return nil
@@ -1227,6 +1333,78 @@ func (s *Service) clearConnToken(cs *session.ClientSession) {
 	delete(s.shopSessions, cs)
 	delete(s.roomsV1Subs, cs)
 	s.connMu.Unlock()
+	s.removeRouletteSubscriber(cs)
+}
+
+func rouletteTypeForUI(uiType uint32) int {
+	switch uiType {
+	case protocol.FuncNotifyUIRollDragonBoat:
+		return economy.RouletteTypeDragonBoat
+	default:
+		return 0
+	}
+}
+
+func uiTypeForRoulette(rlteType int) uint32 {
+	switch rlteType {
+	case economy.RouletteTypeDragonBoat:
+		return protocol.FuncNotifyUIRollDragonBoat
+	default:
+		return 0
+	}
+}
+
+func (s *Service) subscribeRouletteUI(uiType uint32, cs *session.ClientSession) {
+	if cs == nil || uiType == 0 {
+		return
+	}
+	s.rouletteSubsMu.Lock()
+	if s.rouletteSubs[uiType] == nil {
+		s.rouletteSubs[uiType] = make(map[*session.ClientSession]struct{})
+	}
+	s.rouletteSubs[uiType][cs] = struct{}{}
+	s.rouletteSubsMu.Unlock()
+}
+
+func (s *Service) unsubscribeRouletteUI(uiType uint32, cs *session.ClientSession) {
+	if cs == nil {
+		return
+	}
+	s.rouletteSubsMu.Lock()
+	if subs := s.rouletteSubs[uiType]; subs != nil {
+		delete(subs, cs)
+	}
+	s.rouletteSubsMu.Unlock()
+}
+
+func (s *Service) removeRouletteSubscriber(cs *session.ClientSession) {
+	if cs == nil {
+		return
+	}
+	s.rouletteSubsMu.Lock()
+	for _, subs := range s.rouletteSubs {
+		delete(subs, cs)
+	}
+	s.rouletteSubsMu.Unlock()
+}
+
+func (s *Service) broadcastRouletteFrame(uiType uint32, frame []byte, exclude *session.ClientSession) {
+	if uiType == 0 || len(frame) == 0 {
+		return
+	}
+	s.rouletteSubsMu.RLock()
+	subs := s.rouletteSubs[uiType]
+	targets := make([]*session.ClientSession, 0, len(subs))
+	for cs := range subs {
+		if cs == exclude {
+			continue
+		}
+		targets = append(targets, cs)
+	}
+	s.rouletteSubsMu.RUnlock()
+	for _, cs := range targets {
+		_ = cs.Send(frame)
+	}
 }
 
 func cloneSnapshotForHandshake(snap LobbySnapshot) LobbySnapshot {
@@ -1484,20 +1662,10 @@ WHERE season_id = GREATEST($1::integer, COALESCE((SELECT MAX(season_id) FROM ran
 	}
 	var pvePtr *modes.PvEProgress
 	if pveErr == nil {
-		prog := modes.PvEProgress{
-			Clears:           int(pveRow.Clears),
-			BestGrade:        int(pveRow.BestGrade),
-			SecondPetEarned:  pveRow.SecondPetEarned,
-			SecondPetPending: pveRow.SecondPetPending,
-			PendingV3:        int(pveRow.PendingV3),
-			LastRun:          pveRow.LastRun,
-			Maps:             make(map[int]modes.PvEMapProgress),
-			HardMaps:         make(map[int]modes.PvEMapProgress),
-		}
-		_ = json.Unmarshal([]byte(pveRow.MapsJson), &prog.Maps)
-		_ = json.Unmarshal([]byte(pveRow.HardMapsJson), &prog.HardMaps)
+		prog := decodePvEProgressRow(pveRow)
 		pvePtr = &prog
 	}
+	_, teamLevel, teamPvEOpen, _ := economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
 	return LobbySnapshot{
 		Profile:      profile,
 		Tanks:        tanks,
@@ -1505,12 +1673,41 @@ WHERE season_id = GREATEST($1::integer, COALESCE((SELECT MAX(season_id) FROM ran
 		Settings:     settings,
 		Stamina:      staminaPtr,
 		PvEProgress:  pvePtr,
+		TeamPvEOpen:  teamPvEOpen,
+		TeamLevel:    teamLevel,
 		MilitaryStar: uint32(economy.CountMilitaryStars(tanks)),
 		ELO:          elo,
 		ELOSection:   eloSection,
 		QueryURL:     s.queryURL,
 		NowUnix:      nowUnix,
 	}, nil
+}
+
+func decodePvEProgressRow(pveRow sqlcdb.PveProgress) modes.PvEProgress {
+	prog := modes.PvEProgress{
+		Clears:           int(pveRow.Clears),
+		BestGrade:        int(pveRow.BestGrade),
+		SecondPetEarned:  pveRow.SecondPetEarned,
+		SecondPetPending: pveRow.SecondPetPending,
+		PendingV3:        int(pveRow.PendingV3),
+		LastRun:          pveRow.LastRun,
+		Maps:             make(map[int]modes.PvEMapProgress),
+		HardMaps:         make(map[int]modes.PvEMapProgress),
+	}
+	_ = json.Unmarshal([]byte(pveRow.MapsJson), &prog.Maps)
+	_ = json.Unmarshal([]byte(pveRow.HardMapsJson), &prog.HardMaps)
+	return prog
+}
+
+func (s *Service) cityUpdateFrameForProfile(ctx context.Context, profileID int64, teamOpen bool, teamLevel int) []byte {
+	var prog modes.PvEProgress
+	if s.pool != nil {
+		if row, err := sqlcdb.New(s.pool).GetPvEProgress(ctx, profileID); err == nil {
+			prog = decodePvEProgressRow(row)
+		}
+	}
+	id1304, b1304 := modes.CityUpdatePacketWithTeamPvE(prog, teamOpen, teamLevel)
+	return protocol.EncodeFrame(id1304, b1304)
 }
 
 func validateEnterWorld(payload []byte, profile sqlcdb.Profile) error {
@@ -1581,6 +1778,21 @@ func (s *Service) handleFlashMailFrame(ctx context.Context, cs *session.ClientSe
 func (s *Service) handleGuildFrame(ctx context.Context, cs *session.ClientSession, profileID int64, f protocol.Frame) error {
 	_, inBattle := s.battleMgr.ActiveMatchForProfile(profileID)
 	res := economy.ApplyGuildOp(ctx, s.pool, s.catalog, s.clk, profileID, f.MsgID, f.Payload, inBattle, s.onlineProfileSet())
+	if len(res.TeamPvEUpdates) > 0 {
+		for _, upd := range res.TeamPvEUpdates {
+			for _, pid := range upd.MemberIDs {
+				frame := s.cityUpdateFrameForProfile(ctx, pid, upd.Open, upd.Level)
+				if pid == profileID {
+					res.CallerFrames = append(res.CallerFrames, frame)
+				} else {
+					if res.Events == nil {
+						res.Events = make(map[int64][][]byte)
+					}
+					res.Events[pid] = append(res.Events[pid], frame)
+				}
+			}
+		}
+	}
 	if err := s.sendFrames(cs, res.CallerFrames); err != nil {
 		return err
 	}
@@ -1946,11 +2158,12 @@ func (s *Service) pushQuestChanged(ctx context.Context, cs *session.ClientSessio
 
 func (s *Service) setSoloPvERoom(profileID int64, mapID int) {
 	s.connMu.Lock()
-	defer s.connMu.Unlock()
 	if s.soloPvERooms == nil {
 		s.soloPvERooms = make(map[int64]int)
 	}
 	s.soloPvERooms[profileID] = mapID
+	s.connMu.Unlock()
+	s.syncHallIdleState(profileID)
 }
 
 func (s *Service) getSoloPvERoom(profileID int64) (int, bool) {
@@ -1965,10 +2178,11 @@ func (s *Service) getSoloPvERoom(profileID int64) (int, bool) {
 
 func (s *Service) clearSoloPvERoom(profileID int64) {
 	s.connMu.Lock()
-	defer s.connMu.Unlock()
 	if s.soloPvERooms != nil {
 		delete(s.soloPvERooms, profileID)
 	}
+	s.connMu.Unlock()
+	s.syncHallIdleState(profileID)
 }
 
 type roomChatDirectory struct {

@@ -11,7 +11,7 @@ import (
 
 const advisoryLockProfile = `-- name: AdvisoryLockProfile :exec
 
-SELECT pg_advisory_xact_lock($1::bigint)
+SELECT pg_advisory_xact_lock((75001::bigint << 32) | ($1::bigint & 4294967295::bigint))
 `
 
 // Friends & Relations
@@ -322,6 +322,53 @@ func (q *Queries) IsFriend(ctx context.Context, arg IsFriendParams) (bool, error
 	return column_1, err
 }
 
+const listActiveBoosterItemsForProfiles = `-- name: ListActiveBoosterItemsForProfiles :many
+SELECT ii.profile_id, ii.container, ii.uuid, ii.template_id, ii.life_time, ii.ext_flag, ii.count, ii.level, ii.up_level, ii.exp, ii.rank, ii.up_cost, ii.rank_cost, ii.create_time, ii.slot_no
+FROM inventory_items ii
+JOIN booster_profiles bp
+  ON bp.profile_id = ii.profile_id
+ AND bp.active_uuid = ii.uuid
+WHERE ii.container = 5
+  AND ii.count > 0
+  AND ii.profile_id = ANY($1::bigint[])
+`
+
+func (q *Queries) ListActiveBoosterItemsForProfiles(ctx context.Context, dollar_1 []int64) ([]InventoryItem, error) {
+	rows, err := q.db.Query(ctx, listActiveBoosterItemsForProfiles, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []InventoryItem{}
+	for rows.Next() {
+		var i InventoryItem
+		if err := rows.Scan(
+			&i.ProfileID,
+			&i.Container,
+			&i.Uuid,
+			&i.TemplateID,
+			&i.LifeTime,
+			&i.ExtFlag,
+			&i.Count,
+			&i.Level,
+			&i.UpLevel,
+			&i.Exp,
+			&i.Rank,
+			&i.UpCost,
+			&i.RankCost,
+			&i.CreateTime,
+			&i.SlotNo,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFriendApplies = `-- name: ListFriendApplies :many
 SELECT
     a.applicant_profile_id, a.apply_origin, a.created_at_sec,
@@ -463,6 +510,13 @@ WHERE p.profile_id <> $1
       WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
          OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
   )
+  AND NOT EXISTS (
+      SELECT 1 FROM profile_settings ps
+      WHERE ps.profile_id = p.profile_id
+        AND ps.setting_key = 79
+        AND ps.value ~ '^[0-9]+$'
+        AND (ps.value::bigint & 32768) <> 0
+  )
 ORDER BY p.last_seen_sec DESC, p.profile_id DESC
 LIMIT $2
 `
@@ -474,6 +528,102 @@ type ListQuickAddCandidatesParams struct {
 
 func (q *Queries) ListQuickAddCandidates(ctx context.Context, arg ListQuickAddCandidatesParams) ([]Profile, error) {
 	rows, err := q.db.Query(ctx, listQuickAddCandidates, arg.ProfileID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Profile{}
+	for rows.Next() {
+		var i Profile
+		if err := rows.Scan(
+			&i.ProfileID,
+			&i.Username,
+			&i.CharUuid,
+			&i.Name,
+			&i.Level,
+			&i.Sex,
+			&i.VipLevel,
+			&i.Avatar,
+			&i.DecorateID,
+			&i.InventorySlots,
+			&i.SelectedTankUuid,
+			&i.TankID,
+			&i.TankLevel,
+			&i.TankStrength,
+			&i.TankExt,
+			&i.HaloID,
+			&i.SkinFrameType,
+			&i.Gold,
+			&i.Silver,
+			&i.Voucher,
+			&i.Honor,
+			&i.Crystal,
+			&i.PresentPoint,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Exp,
+			&i.VipExpiresAt,
+			&i.SuperVipExpiresAt,
+			&i.VipPoints,
+			&i.VipDailyGiftDate,
+			&i.VipClaimedLevelGifts,
+			&i.VipPointsToday,
+			&i.VipPointsDate,
+			&i.VipDecayDate,
+			&i.VipThewDate,
+			&i.GoldenPool,
+			&i.CashbackTimes,
+			&i.CashbackPicked,
+			&i.LastSeenSec,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQuickAddOnlineCandidates = `-- name: ListQuickAddOnlineCandidates :many
+SELECT p.profile_id, p.username, p.char_uuid, p.name, p.level, p.sex, p.vip_level, p.avatar, p.decorate_id, p.inventory_slots, p.selected_tank_uuid, p.tank_id, p.tank_level, p.tank_strength, p.tank_ext, p.halo_id, p.skin_frame_type, p.gold, p.silver, p.voucher, p.honor, p.crystal, p.present_point, p.created_at, p.updated_at, p.exp, p.vip_expires_at, p.super_vip_expires_at, p.vip_points, p.vip_daily_gift_date, p.vip_claimed_level_gifts, p.vip_points_today, p.vip_points_date, p.vip_decay_date, p.vip_thew_date, p.golden_pool, p.cashback_times, p.cashback_picked, p.last_seen_sec
+FROM profiles p
+WHERE p.profile_id = ANY($2::bigint[])
+  AND p.profile_id <> $1
+  AND NOT EXISTS (
+      SELECT 1 FROM friendships f
+      WHERE f.profile_id = $1 AND f.friend_profile_id = p.profile_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM player_relations r
+      WHERE r.relation_type = 2
+        AND ((r.profile_id = $1 AND r.target_profile_id = p.profile_id)
+          OR (r.profile_id = p.profile_id AND r.target_profile_id = $1))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM friend_applies a
+      WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
+         OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM profile_settings ps
+      WHERE ps.profile_id = p.profile_id
+        AND ps.setting_key = 79
+        AND ps.value ~ '^[0-9]+$'
+        AND (ps.value::bigint & 32768) <> 0
+  )
+LIMIT $3
+`
+
+type ListQuickAddOnlineCandidatesParams struct {
+	ProfileID int64   `json:"profile_id"`
+	Column2   []int64 `json:"column_2"`
+	Limit     int32   `json:"limit"`
+}
+
+func (q *Queries) ListQuickAddOnlineCandidates(ctx context.Context, arg ListQuickAddOnlineCandidatesParams) ([]Profile, error) {
+	rows, err := q.db.Query(ctx, listQuickAddOnlineCandidates, arg.ProfileID, arg.Column2, arg.Limit)
 	if err != nil {
 		return nil, err
 	}

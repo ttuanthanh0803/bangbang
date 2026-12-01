@@ -187,13 +187,13 @@ func TestHallWatchersAutoUnwatchOnRoomTransition(t *testing.T) {
 		t.Fatal("expected hallWatchers[pid] == true after C604 type=1")
 	}
 
-	// Client creates a Team PvE room via MsgCRoomCreate (C600) without sending MsgCOutHall.
+	// Client creates a room via MsgCRoomCreate (C600) without sending MsgCOutHall.
 	wc := protocol.NewWriter(32)
-	wc.WriteU8(3) // ROOM_TEAM_PVE
+	wc.WriteU8(1) // ROOM_FREELY
 	wc.WriteU8(0)
-	wc.WriteU32(201)
+	wc.WriteU32(19)
 	wc.WriteU32(0)
-	wc.WritePString("PvE")
+	wc.WritePString("Room")
 	if err := svc.handleRoomFrame(context.Background(), cs, pid, protocol.Frame{MsgID: protocol.MsgCRoomCreate, Payload: wc.Bytes()}); err != nil {
 		t.Fatalf("MsgCRoomCreate: %v", err)
 	}

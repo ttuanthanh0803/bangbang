@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1749,8 +1750,70 @@ func TestRoomObserverSwitchAndSpectate(t *testing.T) {
 	_ = pool
 }
 
+func seedOpenGuildTeamForTest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, clk clock.Clock, guildName, teamName string, memberIDs []int64, teamLevel int32, open bool) int64 {
+	t.Helper()
+	q := sqlcdb.New(pool)
+	nowSec := clk.Now().Unix()
+	day := clk.Now().Format("2006-01-02")
+	g, err := q.CreateGuild(ctx, sqlcdb.CreateGuildParams{
+		Name:            guildName,
+		LeaderProfileID: memberIDs[0],
+		ViceProfileID:   0,
+		CreatedAtSec:    nowSec,
+		Level:           1,
+		Coin:            1000,
+		Settings:        0,
+		MinLevel:        0,
+		MinLadder:       0,
+		Notice:          "",
+		Recruit:         "",
+		Channel:         "",
+		ResearchJson:    []byte("{}"),
+	})
+	if err != nil {
+		t.Fatalf("CreateGuild: %v", err)
+	}
+	team, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+		GuildID:         g.ID,
+		Name:            teamName,
+		LeaderProfileID: memberIDs[0],
+		CreatedAtSec:    nowSec,
+		Level:           teamLevel,
+		Coin:            10000,
+		Glory:           0,
+		Merit:           0,
+	})
+	if err != nil {
+		t.Fatalf("CreateGuildTeam: %v", err)
+	}
+	if open {
+		if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+			ID:         team.ID,
+			Coin:       team.Coin,
+			ExtFlag:    1,
+			PveFlagDay: day,
+		}); err != nil {
+			t.Fatalf("UpdateGuildTeamPvEFlag: %v", err)
+		}
+	}
+	for _, pid := range memberIDs {
+		if err := q.UpsertGuildMember(ctx, sqlcdb.UpsertGuildMemberParams{
+			ProfileID:        pid,
+			GuildID:          g.ID,
+			TeamID:           team.ID,
+			JoinedAtSec:      nowSec,
+			TransferredAtSec: 0,
+			Merit:            0,
+			AllMerit:         0,
+		}); err != nil {
+			t.Fatalf("UpsertGuildMember(%d): %v", pid, err)
+		}
+	}
+	return team.ID
+}
+
 func TestTeamPvERoomCreateJoinAndSharedBattle(t *testing.T) {
-	_, _, _, _, srv, _ := setupRoomsTestServer(t)
+	pool, _, _, _, srv, clk := setupRoomsTestServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -1758,12 +1821,33 @@ func TestTeamPvERoomCreateJoinAndSharedBattle(t *testing.T) {
 	defer func() { _ = alpha.ws.CloseNow() }()
 	beta := connectGateAccount(t, ctx, srv.URL, "tpve_beta", "password123")
 	defer func() { _ = beta.ws.CloseNow() }()
+	gamma := connectGateAccount(t, ctx, srv.URL, "tpve_gamma", "password123")
+	defer func() { _ = gamma.ws.CloseNow() }()
+	delta := connectGateAccount(t, ctx, srv.URL, "tpve_delta", "password123")
+	defer func() { _ = delta.ws.CloseNow() }()
+	outsider := connectGateAccount(t, ctx, srv.URL, "tpve_out", "password123")
+	defer func() { _ = outsider.ws.CloseNow() }()
 
-	// 1. Alpha creates a ROOM_TEAM_PVE (type=3) room on map 201 via C600.
+	// 0. Player without open team PvE cannot create ROOM_TEAM_PVE.
+	wCreateFail := protocol.NewWriter(32)
+	wCreateFail.WriteU8(3)
+	wCreateFail.WriteU8(1)
+	wCreateFail.WriteU32(13101)
+	wCreateFail.WriteU32(0)
+	wCreateFail.WritePString("Denied")
+	wCreateFail.WriteU32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreateFail.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSTip)
+
+	// Seed guild + team with ext_flag=1 for alpha..delta, and a separate closed team for outsider.
+	seedOpenGuildTeamForTest(t, ctx, pool, clk, "TPveG1", "TPveT1", []int64{alpha.profileID, beta.profileID, gamma.profileID, delta.profileID}, 1, true)
+	seedOpenGuildTeamForTest(t, ctx, pool, clk, "TPveG2", "TPveT2", []int64{outsider.profileID}, 1, true)
+
+	// 1. Alpha creates a ROOM_TEAM_PVE (type=3) room on CITY_HERO map 13101 via C600.
 	wCreate := protocol.NewWriter(32)
 	wCreate.WriteU8(3) // ROOM_TEAM_PVE
 	wCreate.WriteU8(1)
-	wCreate.WriteU32(201)
+	wCreate.WriteU32(13101)
 	wCreate.WriteU32(0)
 	wCreate.WritePString("Coop PvE")
 	wCreate.WriteU32(0)
@@ -1775,7 +1859,26 @@ func TestTeamPvERoomCreateJoinAndSharedBattle(t *testing.T) {
 		t.Fatalf("ROOM_TEAM_PVE S1700 MaxNum = %d, want 5", maxNum)
 	}
 
-	// 2. Beta lists C607(type=3) -> sees Alpha's room, joins via C601 -> Alpha gets S1702 + S1700.
+	// 2a. Outsider from another team sees 0 rooms in C607(type=3) and cannot join roomID via C601.
+	wHallOut := protocol.NewWriter(5)
+	wHallOut.WriteU8(3)
+	wHallOut.WriteI32(0)
+	_ = outsider.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallDisplay, wHallOut.Bytes()))
+	hallOut := readFramesUntil(t, ctx, outsider.ws, outsider.dec, protocol.MsgSHallDisplayList)
+	if cnt := binary.LittleEndian.Uint16(hallOut[len(hallOut)-1].Payload[0:2]); cnt != 0 {
+		t.Fatalf("outsider C607(type=3) room count = %d, want 0", cnt)
+	}
+	wJoinOut := protocol.NewWriter(18)
+	wJoinOut.WriteU32(roomID)
+	wJoinOut.WriteU8(3)
+	wJoinOut.WriteU8(0)
+	wJoinOut.WriteU32(0)
+	wJoinOut.WriteU32(0)
+	wJoinOut.WriteU32(0)
+	_ = outsider.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoinOut.Bytes()))
+	readFramesUntil(t, ctx, outsider.ws, outsider.dec, protocol.MsgSTip)
+
+	// 2b. Beta (same team) lists C607(type=3) -> sees Alpha's room, joins via C601.
 	wHall := protocol.NewWriter(5)
 	wHall.WriteU8(3)
 	wHall.WriteI32(0)
@@ -1785,45 +1888,261 @@ func TestTeamPvERoomCreateJoinAndSharedBattle(t *testing.T) {
 		t.Fatalf("C607(type=3) room count = %d, want 1", cnt)
 	}
 
-	wJoin := protocol.NewWriter(18)
-	wJoin.WriteU32(roomID)
-	wJoin.WriteU8(3)
-	wJoin.WriteU8(0)
-	wJoin.WriteU32(0)
-	wJoin.WriteU32(0)
-	wJoin.WriteU32(0)
-	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoin.Bytes()))
-	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	joinMember := func(member wsGateClient) {
+		wJoin := protocol.NewWriter(18)
+		wJoin.WriteU32(roomID)
+		wJoin.WriteU8(3)
+		wJoin.WriteU8(0)
+		wJoin.WriteU32(0)
+		wJoin.WriteU32(0)
+		wJoin.WriteU32(0)
+		_ = member.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomJoin, wJoin.Bytes()))
+		readFramesUntil(t, ctx, member.ws, member.dec, protocol.MsgSEnterRoomOK)
+		readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	}
+	readyMember := func(member wsGateClient) {
+		wReady := protocol.NewWriter(5)
+		wReady.WriteU8(2)
+		wReady.WriteU32(uint32(member.profileID))
+		_ = member.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes()))
+		readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
+		readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	}
 
-	// 3. Beta readies, Alpha starts (C602 op=24) -> both receive S1721 without needing Camp 2!
-	wReady := protocol.NewWriter(5)
-	wReady.WriteU8(2)
-	wReady.WriteU32(uint32(beta.profileID))
-	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wReady.Bytes()))
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSRoomOp)
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+	joinMember(beta)
+	readyMember(beta)
 
+	// 3a. Starting with only 2 players (< 4) is rejected.
 	wStart := protocol.NewWriter(5)
 	wStart.WriteU8(24)
 	wStart.WriteU32(0xFFFFFFFF)
 	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes()))
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPrebattlePair)
-	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSPrebattlePair)
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSTip)
 
-	// 4. Both lock -> S1705 -> C552 -> both receive MsgSBattleEnter in shared PvE arena!
+	// 3b. Gamma and Delta join, then Beta/Gamma/Delta ready up (joining resets ready flags) -> 4 players start -> all receive S1721.
+	joinMember(gamma)
+	joinMember(delta)
+	readyMember(beta)
+	readyMember(gamma)
+	readyMember(delta)
+
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wStart.Bytes()))
+	for _, c := range []wsGateClient{alpha, beta, gamma, delta} {
+		readFramesUntil(t, ctx, c.ws, c.dec, protocol.MsgSPrebattlePair)
+	}
+
+	// 4. All 4 lock -> S1704 carries canonical map 303 (not 13101) -> C552 -> MsgSBattleEnter!
 	wLock := protocol.NewWriter(4)
 	wLock.WriteU32(roomID)
-	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
-	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	for _, c := range []wsGateClient{alpha, beta, gamma, delta} {
+		_ = c.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPrebattleLock, wLock.Bytes()))
+	}
 	startA := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSStartGame)
-	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSStartGame)
-	sceneID := binary.LittleEndian.Uint32(startA[len(startA)-1].Payload[0:4])
+	for _, c := range []wsGateClient{beta, gamma, delta} {
+		readFramesUntil(t, ctx, c.ws, c.dec, protocol.MsgSStartGame)
+	}
+	s1704 := startA[len(startA)-1].Payload
+	sceneID := binary.LittleEndian.Uint32(s1704[0:4])
+	startMapID := binary.LittleEndian.Uint32(s1704[4:8])
+	if startMapID != 303 {
+		t.Fatalf("ROOM_TEAM_PVE S1704 mapID = %d, want canonical 303", startMapID)
+	}
 
 	w552 := protocol.NewWriter(4)
 	w552.WriteU32(sceneID)
-	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
-	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
-	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSBattleEnter)
-	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSBattleEnter)
+	for _, c := range []wsGateClient{alpha, beta, gamma, delta} {
+		_ = c.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCBattleSceneReady, w552.Bytes()))
+	}
+	for _, c := range []wsGateClient{alpha, beta, gamma, delta} {
+		readFramesUntil(t, ctx, c.ws, c.dec, protocol.MsgSBattleEnter)
+	}
+}
+
+func decodeNotifyPlayerListIDs(t *testing.T, payload []byte) (listType, pageNum uint8, acctIDs []uint32) {
+	t.Helper()
+	r := protocol.NewReader(payload)
+	var err error
+	listType, err = r.ReadU8()
+	if err != nil {
+		t.Fatalf("read listType: %v", err)
+	}
+	pageNum, err = r.ReadU8()
+	if err != nil {
+		t.Fatalf("read pageNum: %v", err)
+	}
+	cnt, err := r.ReadU16()
+	if err != nil {
+		t.Fatalf("read count: %v", err)
+	}
+	acctIDs = make([]uint32, 0, cnt)
+	for i := uint16(0); i < cnt; i++ {
+		acctID, err := r.ReadU32()
+		if err != nil {
+			t.Fatalf("read brief[%d].acctID: %v", i, err)
+		}
+		if _, err := r.ReadString(256, false); err != nil { // charUUID
+			t.Fatalf("read brief[%d].charUUID: %v", i, err)
+		}
+		if _, err := r.ReadString(256, false); err != nil { // name
+			t.Fatalf("read brief[%d].name: %v", i, err)
+		}
+		for j := 0; j < 33; j++ {
+			if _, err := r.ReadU8(); err != nil {
+				t.Fatalf("skip brief[%d]: %v", i, err)
+			}
+		}
+		if _, err := r.ReadString(256, true); err != nil { // teamName
+			t.Fatalf("read brief[%d].teamName: %v", i, err)
+		}
+		acctIDs = append(acctIDs, acctID)
+	}
+	return listType, pageNum, acctIDs
+}
+
+func TestLivePlayerListHallRoomFriendAndGuildTabs(t *testing.T) {
+	pool, _, lobbySvc, _, srv, _ := setupRoomsTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	alpha := connectGateAccount(t, ctx, srv.URL, "lpl_alpha", "password123")
+	defer func() { _ = alpha.ws.CloseNow() }()
+	beta := connectGateAccount(t, ctx, srv.URL, "lpl_beta", "password123")
+	defer func() { _ = beta.ws.CloseNow() }()
+	gamma := connectGateAccount(t, ctx, srv.URL, "lpl_gamma", "password123")
+	defer func() { _ = gamma.ws.CloseNow() }()
+
+	q := sqlcdb.New(pool)
+	nowSec := time.Now().Unix()
+	if err := q.InsertFriendshipPair(ctx, sqlcdb.InsertFriendshipPairParams{
+		ProfileID:       alpha.profileID,
+		FriendProfileID: beta.profileID,
+		CreatedAtSec:    nowSec,
+	}); err != nil {
+		t.Fatalf("InsertFriendshipPair: %v", err)
+	}
+	guild, err := q.CreateGuild(ctx, sqlcdb.CreateGuildParams{
+		Name:            "LPLGuild",
+		Level:           1,
+		LeaderProfileID: alpha.profileID,
+		CreatedAtSec:    nowSec,
+		ResearchJson:    []byte("{}"),
+	})
+	if err != nil {
+		t.Fatalf("CreateGuild: %v", err)
+	}
+	team, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+		GuildID:         guild.ID,
+		Name:            "Team1",
+		LeaderProfileID: alpha.profileID,
+		CreatedAtSec:    nowSec,
+		Level:           1,
+	})
+	if err != nil {
+		t.Fatalf("CreateGuildTeam: %v", err)
+	}
+	for _, pid := range []int64{alpha.profileID, beta.profileID} {
+		if err := q.UpsertGuildMember(ctx, sqlcdb.UpsertGuildMemberParams{
+			ProfileID:   pid,
+			GuildID:     guild.ID,
+			TeamID:      team.ID,
+			JoinedAtSec: nowSec,
+		}); err != nil {
+			t.Fatalf("UpsertGuildMember(%d): %v", pid, err)
+		}
+	}
+
+	// 1. Alpha enters Hall (C607) -> receives S1724 AND initial S1703(PLT_HALL=1) with beta & gamma.
+	wHall := protocol.NewWriter(5)
+	wHall.WriteU8(1)
+	wHall.WriteI32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCHallDisplay, wHall.Bytes()))
+	hallFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSNotifyPlayerList)
+	var s1703Payload []byte
+	for _, fr := range hallFrames {
+		if fr.MsgID == protocol.MsgSNotifyPlayerList {
+			s1703Payload = fr.Payload
+		}
+	}
+	lt, _, ids := decodeNotifyPlayerListIDs(t, s1703Payload)
+	if lt != 1 || !slices.Contains(ids, uint32(beta.profileID)) || !slices.Contains(ids, uint32(gamma.profileID)) {
+		t.Fatalf("C607 initial S1703 got listType=%d ids=%v, want type=1 with beta(%d) and gamma(%d)", lt, ids, beta.profileID, gamma.profileID)
+	}
+
+	// 2. Beta creates a room -> Alpha receives S1713 DelPlayerList for beta.
+	wCreate := protocol.NewWriter(32)
+	wCreate.WriteU8(1)
+	wCreate.WriteU8(0)
+	wCreate.WriteU32(19)
+	wCreate.WriteU32(0)
+	wCreate.WritePString("Beta Room")
+	wCreate.WriteU32(0)
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSEnterRoomOK)
+	delFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSDelPlayerList)
+	delID := binary.LittleEndian.Uint32(delFrames[len(delFrames)-1].Payload[:4])
+	if delID != uint32(beta.profileID) {
+		t.Fatalf("S1713 DelPlayerList acctID = %d, want %d", delID, beta.profileID)
+	}
+
+	// 3. Alpha queries BẠN tab (C604 type=2) -> sees beta even though beta is in a room!
+	wFriend := protocol.NewWriter(5)
+	wFriend.WriteU8(2)
+	wFriend.WriteI32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPlayerList, wFriend.Bytes()))
+	friendFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSNotifyPlayerList)
+	lt, _, ids = decodeNotifyPlayerListIDs(t, friendFrames[len(friendFrames)-1].Payload)
+	if lt != 2 || len(ids) != 1 || ids[0] != uint32(beta.profileID) {
+		t.Fatalf("C604(type=2) got listType=%d ids=%v, want type=2 [%d]", lt, ids, beta.profileID)
+	}
+
+	// 4. Alpha queries GUILD tab (C604 type=3) -> self at index 0 + beta (in room) at index 1!
+	wGuild := protocol.NewWriter(5)
+	wGuild.WriteU8(3)
+	wGuild.WriteI32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPlayerList, wGuild.Bytes()))
+	guildFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSNotifyPlayerList)
+	lt, _, ids = decodeNotifyPlayerListIDs(t, guildFrames[len(guildFrames)-1].Payload)
+	if lt != 3 || len(ids) != 2 || ids[0] != uint32(alpha.profileID) || ids[1] != uint32(beta.profileID) {
+		t.Fatalf("C604(type=3) got listType=%d ids=%v, want type=3 [%d %d]", lt, ids, alpha.profileID, beta.profileID)
+	}
+
+	// 5. Beta leaves room -> Alpha receives S1712 AddPlayerList for beta.
+	wLeave := protocol.NewWriter(5)
+	wLeave.WriteU8(1)
+	wLeave.WriteU32(uint32(beta.profileID))
+	_ = beta.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomOp, wLeave.Bytes()))
+	readFramesUntil(t, ctx, beta.ws, beta.dec, protocol.MsgSRoomOp)
+	addFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSAddPlayerList)
+	addID := binary.LittleEndian.Uint32(addFrames[len(addFrames)-1].Payload[:4])
+	if addID != uint32(beta.profileID) {
+		t.Fatalf("S1712 AddPlayerList acctID = %d, want %d", addID, beta.profileID)
+	}
+
+	// 6. Alpha quits Hall (C608), creates room (C600), and queries C604 with listType=0 (RoomPlayerListProxy)
+	// -> receives S1703 with listType=4 (PLT_ROOMINVITE), without re-enabling hallWatchers.
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCOutHall, nil))
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSEnterRoomOK)
+
+	wZero := protocol.NewWriter(5)
+	wZero.WriteU8(0)
+	wZero.WriteI32(0)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPlayerList, wZero.Bytes()))
+	roomInvFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSNotifyPlayerList)
+	lt, _, ids = decodeNotifyPlayerListIDs(t, roomInvFrames[len(roomInvFrames)-1].Payload)
+	if lt != 4 || !slices.Contains(ids, uint32(beta.profileID)) || !slices.Contains(ids, uint32(gamma.profileID)) {
+		t.Fatalf("C604(type=0) got listType=%d ids=%v, want type=4 with beta and gamma", lt, ids)
+	}
+
+	// Verify alpha is not a hallWatcher after C604(type=0): when gamma creates a room, alpha gets no S1713 before SPingReply.
+	_ = lobbySvc
+	_ = gamma.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCRoomCreate, wCreate.Bytes()))
+	readFramesUntil(t, ctx, gamma.ws, gamma.dec, protocol.MsgSEnterRoomOK)
+	_ = alpha.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(protocol.MsgCPing, nil))
+	alphaPingFrames := readFramesUntil(t, ctx, alpha.ws, alpha.dec, protocol.MsgSPingReply)
+	for _, fr := range alphaPingFrames {
+		if fr.MsgID == protocol.MsgSDelPlayerList {
+			t.Fatal("expected alpha in room not to receive S1713 hall delta")
+		}
+	}
 }

@@ -33,12 +33,15 @@ const (
 	GuildDonationSilverDailyPoints = GuildDonationSilverDailyCoins / 100 * 10
 	GuildDonationCashDailyPoints   = 10_000
 	GuildMaxTeamMembers            = 10
+
+	TeamExtFlagOpenPvE      uint32 = 1 << 0 // TMEF_OPEN_PVE
+	TeamExtFlagWillClosePvE uint32 = 1 << 1 // TMEF_WILL_CLOSE_PVE
 )
 
 var (
 	guildCardIDs   = map[int]bool{GuildCardCreateID: true, GuildCardRenameID: true, GuildCardRenameTeamID: true}
 	guildSkillSlot = []int{1, 5, 6, 7, 8}
-	guildDeferred  = map[uint16]bool{70: true, 71: true, 671: true, 673: true, 674: true, 675: true, 676: true}
+	guildDeferred  = map[uint16]bool{70: true, 71: true, 673: true, 674: true, 675: true, 676: true}
 )
 
 // GuildResult holds the frames for the caller, per-recipient broadcast frames, and any user-facing error.
@@ -46,11 +49,20 @@ type guildMsgError string
 
 func (e guildMsgError) Error() string { return string(e) }
 
+// TeamPvEStateUpdate describes a guild team whose PvE open flag or state changed.
+type TeamPvEStateUpdate struct {
+	TeamID    int64
+	Open      bool
+	Level     int
+	MemberIDs []int64
+}
+
 type GuildResult struct {
-	CallerFrames [][]byte
-	Events       map[int64][][]byte
-	GuildID      int64
-	ErrorMsg     string
+	CallerFrames   [][]byte
+	Events         map[int64][][]byte
+	GuildID        int64
+	ErrorMsg       string
+	TeamPvEUpdates []TeamPvEStateUpdate
 }
 
 type guildAccountState struct {
@@ -65,6 +77,7 @@ type guildAccountState struct {
 }
 
 type guildTables struct {
+	cat    *gamedata.Catalog
 	skills map[[2]int]gamedata.Row
 	levels map[int]gamedata.Row
 	types  map[int]int
@@ -75,6 +88,7 @@ func loadGuildTables(cat *gamedata.Catalog) (guildTables, error) {
 		return guildTables{}, guildMsgError("gamedata catalog unavailable")
 	}
 	out := guildTables{
+		cat:    cat,
 		skills: make(map[[2]int]gamedata.Row),
 		levels: make(map[int]gamedata.Row),
 		types:  make(map[int]int),
@@ -216,10 +230,148 @@ func UpdateGuildLastSeen(ctx context.Context, pool *pgxpool.Pool, profileID int6
 	})
 }
 
+// TeamPvEKeepFee returns the daily Team PvE upkeep cost (iPveKeepFee) for teamLevel.
+func TeamPvEKeepFee(cat *gamedata.Catalog, teamLevel int) int64 {
+	if teamLevel < 1 {
+		teamLevel = 1
+	}
+	if cat != nil {
+		if tbl, ok := cat.Table("TeamTemplate_table.xml"); ok {
+			lvlStr := strconv.Itoa(teamLevel)
+			for _, r := range tbl.Rows() {
+				if r["nLevel"] == lvlStr {
+					if fee, err := strconv.ParseInt(r["iPveKeepFee"], 10, 64); err == nil && fee > 0 {
+						return fee
+					}
+				}
+			}
+		}
+	}
+	if teamLevel > 9 {
+		teamLevel = 9
+	}
+	return 2000 + int64(teamLevel-1)*250
+}
+
+// SyncTeamPvEFlagForDay applies lazy daily reset / upkeep deduction for a team's PvE flag.
+func SyncTeamPvEFlagForDay(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	team *sqlcdb.GuildTeam,
+	today string,
+) (bool, error) {
+	if team == nil || today == "" || team.ExtFlag == 0 {
+		return false, nil
+	}
+	if team.PveFlagDay == "" {
+		team.PveFlagDay = today
+		if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+			ID:         team.ID,
+			Coin:       team.Coin,
+			ExtFlag:    team.ExtFlag,
+			PveFlagDay: team.PveFlagDay,
+		}); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if team.PveFlagDay >= today {
+		return false, nil
+	}
+	flags := uint32(team.ExtFlag)
+	if flags&TeamExtFlagWillClosePvE != 0 {
+		team.ExtFlag = 0
+	} else if flags&TeamExtFlagOpenPvE != 0 {
+		fee := TeamPvEKeepFee(cat, int(team.Level))
+		if team.Coin >= fee {
+			team.Coin -= fee
+			team.ExtFlag = int32(TeamExtFlagOpenPvE)
+		} else {
+			team.ExtFlag = 0
+		}
+	} else {
+		team.ExtFlag = 0
+	}
+	team.PveFlagDay = today
+	if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+		ID:         team.ID,
+		Coin:       team.Coin,
+		ExtFlag:    team.ExtFlag,
+		PveFlagDay: team.PveFlagDay,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// LoadProfileTeamPvEStatus returns the profile's guild team ID, level, and whether team PvE is open for today.
+func LoadProfileTeamPvEStatus(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	cat *gamedata.Catalog,
+	clk clock.Clock,
+	profileID int64,
+) (teamID int64, teamLevel int, open bool, err error) {
+	if pool == nil || profileID <= 0 {
+		return 0, 0, false, nil
+	}
+	if clk == nil {
+		clk = clock.NewReal()
+	}
+	today := clk.Now().Format("2006-01-02")
+	q := sqlcdb.New(pool)
+	mine, mErr := q.GetGuildMemberByProfile(ctx, profileID)
+	if mErr != nil {
+		if errors.Is(mErr, pgx.ErrNoRows) {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, mErr
+	}
+	if mine.TeamID <= 0 {
+		return 0, 0, false, nil
+	}
+	team, tErr := q.GetGuildTeamByID(ctx, mine.TeamID)
+	if tErr != nil {
+		if errors.Is(tErr, pgx.ErrNoRows) {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, tErr
+	}
+	if team.ExtFlag != 0 && (team.PveFlagDay == "" || team.PveFlagDay < today) {
+		if txErr := pgstore.WithTx(ctx, pool, func(ctx context.Context, tq *sqlcdb.Queries) error {
+			lockedTeam, lErr := tq.GetGuildTeamByID(ctx, team.ID)
+			if lErr != nil {
+				return lErr
+			}
+			if _, sErr := SyncTeamPvEFlagForDay(ctx, tq, cat, &lockedTeam, today); sErr != nil {
+				return sErr
+			}
+			team = lockedTeam
+			return nil
+		}); txErr != nil {
+			return 0, 0, false, txErr
+		}
+	}
+	return team.ID, int(team.Level), uint32(team.ExtFlag)&TeamExtFlagOpenPvE != 0, nil
+}
+
 // BuildGuildSnapshot builds the full Sixcube guild/skill packet snapshot for profileID.
 func BuildGuildSnapshot(
 	ctx context.Context,
 	q *sqlcdb.Queries,
+	profileID int64,
+	day string,
+	onlineProfiles map[int64]bool,
+) ([][]byte, error) {
+	return BuildGuildSnapshotWithCatalog(ctx, q, nil, profileID, day, onlineProfiles)
+}
+
+// BuildGuildSnapshotWithCatalog builds the guild snapshot while applying daily team PvE flag sync using cat.
+func BuildGuildSnapshotWithCatalog(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
 	profileID int64,
 	day string,
 	onlineProfiles map[int64]bool,
@@ -298,7 +450,11 @@ func BuildGuildSnapshot(
 		}
 
 		teamWires := make([]protocol.GuildTeamWire, 0, len(teams))
-		for _, t := range teams {
+		for i := range teams {
+			if _, sErr := SyncTeamPvEFlagForDay(ctx, q, cat, &teams[i], day); sErr != nil {
+				return nil, sErr
+			}
+			t := teams[i]
 			tLeader, _, lErr := loadProfAndAcct(t.LeaderProfileID)
 			if lErr != nil {
 				return nil, lErr
@@ -313,6 +469,7 @@ func BuildGuildSnapshot(
 				Coin:       int32(t.Coin),
 				Glory:      int32(t.Glory),
 				Merit:      int32(t.Merit),
+				ExtFlag:    uint32(t.ExtFlag),
 			})
 		}
 
@@ -467,7 +624,7 @@ func ApplyGuildOp(
 				if !protocol.AllZeroBytes(r.RemainingBytes()) {
 					return guildMsgError("Yêu cầu Guild không hợp lệ.")
 				}
-				snap, sErr := BuildGuildSnapshot(ctx, q, profileID, day, onlineProfiles)
+				snap, sErr := BuildGuildSnapshotWithCatalog(ctx, q, cat, profileID, day, onlineProfiles)
 				if sErr != nil {
 					return sErr
 				}
@@ -484,13 +641,41 @@ func ApplyGuildOp(
 
 		recipients := map[int64]bool{profileID: true}
 		if gid > 0 {
+			teams, err := q.ListGuildTeamsByGuild(ctx, gid)
+			if err != nil {
+				return err
+			}
 			members, err := q.ListGuildMembersByGuild(ctx, gid)
 			if err != nil {
 				return err
 			}
+			var callerTeamID int64
 			for _, m := range members {
+				if m.ProfileID == profileID {
+					callerTeamID = m.TeamID
+				}
 				if onlineProfiles[m.ProfileID] {
 					recipients[m.ProfileID] = true
+				}
+			}
+			for i := range teams {
+				changed, sErr := SyncTeamPvEFlagForDay(ctx, q, cat, &teams[i], day)
+				if sErr != nil {
+					return sErr
+				}
+				if changed || (msgID == protocol.MsgCGuildChangeTeamPvEFlag && teams[i].ID == callerTeamID) {
+					var teamMembers []int64
+					for _, m := range members {
+						if m.TeamID == teams[i].ID && (m.ProfileID == profileID || onlineProfiles[m.ProfileID]) {
+							teamMembers = append(teamMembers, m.ProfileID)
+						}
+					}
+					res.TeamPvEUpdates = append(res.TeamPvEUpdates, TeamPvEStateUpdate{
+						TeamID:    teams[i].ID,
+						Open:      uint32(teams[i].ExtFlag)&TeamExtFlagOpenPvE != 0,
+						Level:     int(teams[i].Level),
+						MemberIDs: teamMembers,
+					})
 				}
 			}
 		}
@@ -499,7 +684,7 @@ func ApplyGuildOp(
 		}
 
 		for uid := range recipients {
-			snap, sErr := BuildGuildSnapshot(ctx, q, uid, day, onlineProfiles)
+			snap, sErr := BuildGuildSnapshotWithCatalog(ctx, q, cat, uid, day, onlineProfiles)
 			if sErr != nil {
 				return sErr
 			}
@@ -1455,6 +1640,73 @@ func mutateGuildTx(
 		}
 		if !protocol.AllZeroBytes(r.RemainingBytes()) {
 			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
+		}
+
+	case protocol.MsgCGuildChangeTeamPvEFlag:
+		isOpenByte, err1 := r.ReadU8()
+		if err1 != nil || !protocol.AllZeroBytes(r.RemainingBytes()) {
+			return 0, nil, nil, guildMsgError("Yêu cầu Guild không hợp lệ.")
+		}
+		if mine.TeamID <= 0 {
+			return 0, nil, nil, guildMsgError("Bạn chưa thuộc đội nào trong Guild.")
+		}
+		t, err := q.GetGuildTeamByID(ctx, mine.TeamID)
+		if err != nil || t.GuildID != g.ID {
+			return 0, nil, nil, guildMsgError("Đội không thuộc Guild.")
+		}
+		if profile.ProfileID != t.LeaderProfileID &&
+			profile.ProfileID != g.LeaderProfileID &&
+			profile.ProfileID != g.ViceProfileID {
+			return 0, nil, nil, guildMsgError("Chỉ đội trưởng hoặc lãnh đạo Quân đoàn mới có quyền bật/tắt phụ bản team.")
+		}
+		if _, err := SyncTeamPvEFlagForDay(ctx, q, tables.cat, &t, day); err != nil {
+			return 0, nil, nil, err
+		}
+		flags := uint32(t.ExtFlag)
+		if isOpenByte != 0 {
+			if flags&TeamExtFlagOpenPvE != 0 {
+				if flags&TeamExtFlagWillClosePvE != 0 {
+					t.ExtFlag = int32(flags &^ TeamExtFlagWillClosePvE)
+					t.PveFlagDay = day
+					if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+						ID:         t.ID,
+						Coin:       t.Coin,
+						ExtFlag:    t.ExtFlag,
+						PveFlagDay: t.PveFlagDay,
+					}); err != nil {
+						return 0, nil, nil, err
+					}
+				}
+			} else {
+				fee := TeamPvEKeepFee(tables.cat, int(t.Level))
+				if t.Coin < fee {
+					return 0, nil, nil, guildMsgError(fmt.Sprintf("Quỹ đội không đủ %d xu để mở phụ bản team.", fee))
+				}
+				t.Coin -= fee
+				t.ExtFlag = int32(TeamExtFlagOpenPvE)
+				t.PveFlagDay = day
+				if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+					ID:         t.ID,
+					Coin:       t.Coin,
+					ExtFlag:    t.ExtFlag,
+					PveFlagDay: t.PveFlagDay,
+				}); err != nil {
+					return 0, nil, nil, err
+				}
+			}
+		} else {
+			if flags&TeamExtFlagOpenPvE != 0 && flags&TeamExtFlagWillClosePvE == 0 {
+				t.ExtFlag = int32(flags | TeamExtFlagWillClosePvE)
+				t.PveFlagDay = day
+				if err := q.UpdateGuildTeamPvEFlag(ctx, sqlcdb.UpdateGuildTeamPvEFlagParams{
+					ID:         t.ID,
+					Coin:       t.Coin,
+					ExtFlag:    t.ExtFlag,
+					PveFlagDay: t.PveFlagDay,
+				}); err != nil {
+					return 0, nil, nil, err
+				}
+			}
 		}
 
 	default:

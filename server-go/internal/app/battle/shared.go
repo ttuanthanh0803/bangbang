@@ -22,6 +22,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/vip"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
+	"github.com/bangbang/server-go/internal/store/postgres/sqlcdb"
 )
 
 // SharedHumanSpec defines one human participant starting in a shared Arena match.
@@ -688,6 +689,7 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 	var pveSettled map[int64]PvESettleOutcome
 	var pveWon bool
 	var pveReward modes.PvESettlementReward
+	var pveNewRecordFrame []byte
 	rewardByActor := make(map[int]MatchReward, len(sh.req.Humans))
 	rewardByProfile := make(map[int64]MatchReward, len(sh.req.Humans))
 
@@ -703,12 +705,15 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 		canonical, diff, _ := modes.ResolvePvERequest(sh.MapID)
 		pveWon = winnerCamp == 1 && !res.Abandoned
 		stars := 0
+		bestGrade := 0
+		pveElapsedSec := 0
 		if sh.PK != nil && sh.PK.PvE != nil {
 			scoring := buildPvEScoringProfile(m.catalog, canonical, diff, sh.MapID, 0)
 			elapsedSec := int((endedMS - sh.PK.PvE.Begin.AtMS) / 1000)
 			if elapsedSec < 0 {
 				elapsedSec = 0
 			}
+			pveElapsedSec = elapsedSec
 			metrics := modes.EvaluatePvEMetrics(scoring, modes.PvEMetricsInput{
 				Won:            pveWon,
 				Damage:         sh.PK.PvE.Damage,
@@ -716,10 +721,12 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 				Deaths:         3 - sh.PK.PvE.Lives,
 				ElapsedSeconds: elapsedSec,
 			})
+			grades := modes.CapPvEGradesForDifficulty(metrics.Grades, diff)
 			if pveWon {
-				if metrics.Grades[0] >= 6 {
+				bestGrade = grades[0]
+				if (diff == 0 && grades[0] >= 5) || grades[0] >= 6 {
 					stars = 3
-				} else if metrics.Grades[0] >= 4 {
+				} else if grades[0] >= 4 {
 					stars = 2
 				} else {
 					stars = 1
@@ -727,9 +734,10 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 			}
 		} else if pveWon {
 			stars = 1
+			bestGrade = 3
 		}
 		pveReward = modes.CalculatePvESettlement(canonical, pveWon, stars, true, false)
-		if !res.Abandoned && !res.Panicked && !sh.req.SkipDBCommit && m.pool != nil && roomType != 3 {
+		if !res.Abandoned && !res.Panicked && !sh.req.SkipDBCommit && m.pool != nil {
 			commitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			pveSettled = make(map[int64]PvESettleOutcome, len(sh.req.Humans))
@@ -740,7 +748,7 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 					CanonicalMapID: canonical,
 					Difficulty:     diff,
 					Won:            pveWon,
-					Grade:          stars,
+					Grade:          bestGrade,
 					StaminaCost:    0,
 					Exp:            pveReward.Exp,
 					Reward: MatchReward{
@@ -752,6 +760,24 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 					if pveWon {
 						_ = quest.RecordEvent(commitCtx, m.pool, m.catalog, m.clk, h.ProfileID, quest.Event{Kind: quest.CheckPvEWinCount, Delta: 1})
 					}
+				}
+			}
+			if pveWon && len(sh.req.Humans) > 0 {
+				q := sqlcdb.New(m.pool)
+				recPlayers := make([]PvERecordPlayer, 0, len(sh.req.Humans))
+				for _, h := range sh.req.Humans {
+					charUUID := ""
+					if profRow, pErr := q.GetProfileByID(commitCtx, h.ProfileID); pErr == nil {
+						charUUID = profRow.CharUuid
+					}
+					recPlayers = append(recPlayers, PvERecordPlayer{
+						AcctID:   uint32(h.ProfileID),
+						CharUUID: charUUID,
+						Name:     h.Name,
+					})
+				}
+				if rec, isNew, rErr := RecordPvEClear(commitCtx, m.pool, uint32(sh.MapID), pveElapsedSec, endedMS/1000, recPlayers); rErr == nil && isNew {
+					pveNewRecordFrame = EncodeNotifyPvERecord(rec, PvERecordNotifyNew)
 				}
 			}
 		}
@@ -970,8 +996,10 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 					if len(out.GoldenPoolFrame) > 0 {
 						playerFrames = append(playerFrames, out.GoldenPoolFrame)
 					}
-					id1304, b1304 := modes.CityUpdatePacket(out.Progress)
-					playerFrames = append(playerFrames, protocol.EncodeFrame(id1304, b1304))
+					playerFrames = append(playerFrames, m.cityUpdateFrame(pid, out.Progress))
+				}
+				if len(pveNewRecordFrame) > 0 {
+					playerFrames = append(playerFrames, pveNewRecordFrame)
 				}
 			}
 			if settled != nil {
@@ -986,6 +1014,13 @@ func (m *Manager) finishSharedMatch(sh *SharedMatchHandle, res arena.MatchResult
 				}
 			}
 			m.sink(pid, sh.SceneID, playerFrames)
+			if !res.Abandoned && !res.Panicked && !sh.req.SkipDBCommit && m.pool != nil && roomType != 1 {
+				qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if qFrames := m.questSyncFrames(qCtx, pid); len(qFrames) > 0 {
+					m.sink(pid, sh.SceneID, qFrames)
+				}
+				qCancel()
+			}
 		}
 		for _, specPID := range sh.connectedSpectators() {
 			m.sink(specPID, sh.SceneID, baseFrames)

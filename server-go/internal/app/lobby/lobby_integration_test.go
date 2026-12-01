@@ -756,7 +756,7 @@ func TestDeferredGuildOpcodesE2E(t *testing.T) {
 	defer func() { _ = client.ws.CloseNow() }()
 
 	const wantTipMsg = "Nhánh này chưa được mở trong bản Guild hiện tại."
-	deferredOps := []uint16{70, 71, 671, 673, 674, 675, 676}
+	deferredOps := []uint16{70, 71, 673, 674, 675, 676}
 
 	for _, mid := range deferredOps {
 		if err := client.ws.Write(ctx, websocket.MessageBinary, protocol.EncodeFrame(mid, nil)); err != nil {

@@ -55,6 +55,32 @@ func (m *Manager) ReleaseProfileLock(profileID int64, matchID string) {
 	}
 }
 
+func (m *Manager) cityUpdateFrame(profileID int64, prog modes.PvEProgress) []byte {
+	var teamLevel int
+	var teamOpen bool
+	if m != nil && m.pool != nil && profileID > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, teamLevel, teamOpen, _ = economy.LoadProfileTeamPvEStatus(ctx, m.pool, m.catalog, m.clk, profileID)
+		cancel()
+	}
+	id1304, b1304 := modes.CityUpdatePacketWithTeamPvE(prog, teamOpen, teamLevel)
+	return protocol.EncodeFrame(id1304, b1304)
+}
+
+func (m *Manager) questSyncFrames(ctx context.Context, profileID int64) [][]byte {
+	if m == nil || m.pool == nil || m.catalog == nil || profileID <= 0 {
+		return nil
+	}
+	var out [][]byte
+	if fr, err := quest.NotifyQuestChangedFrame(ctx, m.pool, m.catalog, m.clk, profileID); err == nil && len(fr) > 0 {
+		out = append(out, fr)
+	}
+	if fr, err := quest.BuildNativeQuestListFrame(ctx, m.pool, m.catalog, m.clk, profileID); err == nil && len(fr) > 0 {
+		out = append(out, fr)
+	}
+	return out
+}
+
 // PvEEntryRequest specifies parameters for entering a PvE match (ADR-0004 read-only check).
 type PvEEntryRequest struct {
 	MatchID        string
@@ -272,6 +298,9 @@ func settlePvEMatchTx(ctx context.Context, pool *pgxpool.Pool, cat *gamedata.Cat
 			return err
 		}
 		prog.LastRun = req.MatchID
+		if req.Difficulty == 0 && req.Grade > 5 {
+			req.Grade = 5
+		}
 		if req.Won {
 			cur := prog.MapProgress(req.CanonicalMapID, req.Difficulty)
 			cur.Clears++
@@ -1226,20 +1255,21 @@ func (m *Manager) StartPvEMatch(ctx context.Context, req PvEMatchRequest) (*Solo
 				Deaths:         max(0, startingLives-entry.State.Lives),
 				ElapsedSeconds: elapsedSec,
 			})
+			grades := modes.CapPvEGradesForDifficulty(metrics.Grades, diff)
 			stars := 0
 			if won {
-				if metrics.Grades[0] >= 6 {
+				if (diff == 0 && grades[0] >= 5) || grades[0] >= 6 {
 					stars = 3
-				} else if metrics.Grades[0] >= 4 {
+				} else if grades[0] >= 4 {
 					stars = 2
 				} else {
 					stars = 1
 				}
 			}
-			grades := metrics.Grades
 			reward := modes.CalculatePvESettlement(canonical, won, stars, true, false)
 			var settleOut PvESettleOutcome
 			var settledOK bool
+			var newRecordFrame []byte
 			if !req.SkipDBCommit && m.pool != nil {
 				if out, sErr := m.SettlePvEMatch(context.Background(), PvESettleRequest{
 					MatchID:        req.MatchID,
@@ -1247,7 +1277,7 @@ func (m *Manager) StartPvEMatch(ctx context.Context, req PvEMatchRequest) (*Solo
 					CanonicalMapID: canonical,
 					Difficulty:     diff,
 					Won:            won,
-					Grade:          stars,
+					Grade:          grades[0],
 					StaminaCost:    entry.StaminaCost,
 					Exp:            reward.Exp,
 					Reward: MatchReward{
@@ -1259,6 +1289,19 @@ func (m *Manager) StartPvEMatch(ctx context.Context, req PvEMatchRequest) (*Solo
 					settledOK = true
 					if won {
 						_ = quest.RecordEvent(context.Background(), m.pool, m.catalog, m.clk, req.ProfileID, quest.Event{Kind: quest.CheckPvEWinCount, Delta: 1})
+						recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						charUUID := ""
+						if profRow, pErr := sqlcdb.New(m.pool).GetProfileByID(recCtx, req.ProfileID); pErr == nil {
+							charUUID = profRow.CharUuid
+						}
+						if rec, isNew, rErr := RecordPvEClear(recCtx, m.pool, uint32(req.RequestedMapID), elapsedSec, m.clk.Now().Unix(), []PvERecordPlayer{{
+							AcctID:   uint32(req.ProfileID),
+							CharUUID: charUUID,
+							Name:     req.PlayerName,
+						}}); rErr == nil && isNew {
+							newRecordFrame = EncodeNotifyPvERecord(rec, PvERecordNotifyNew)
+						}
+						recCancel()
 					}
 				}
 			} else {
@@ -1292,8 +1335,13 @@ func (m *Manager) StartPvEMatch(ctx context.Context, req PvEMatchRequest) (*Solo
 					if len(settleOut.GoldenPoolFrame) > 0 {
 						frames = append(frames, settleOut.GoldenPoolFrame)
 					}
-					id1304, b1304 := modes.CityUpdatePacket(settleOut.Progress)
-					frames = append(frames, protocol.EncodeFrame(id1304, b1304))
+					frames = append(frames, m.cityUpdateFrame(req.ProfileID, settleOut.Progress))
+					if len(newRecordFrame) > 0 {
+						frames = append(frames, newRecordFrame)
+					}
+					qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					frames = append(frames, m.questSyncFrames(qCtx, req.ProfileID)...)
+					qCancel()
 				}
 				m.sink(req.ProfileID, sceneID, frames)
 			}

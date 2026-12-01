@@ -1175,6 +1175,7 @@ func buildMailRewardsCatalog(cat *gamedata.Catalog) *NormalShopCatalog {
 	materialIDs := map[int]bool{
 		2600002: true, 2600003: true, 2600006: true, 2600007: true,
 		8000002: true, 8000024: true, 4000001: true,
+		2003170: true,
 	}
 	if tbl, ok := cat.Table("TankUpTemplate_table.xml"); ok {
 		for _, r := range tbl.Rows() {

@@ -348,3 +348,154 @@ func TestChapter1To5ControllerProgressionAndDeadlines(t *testing.T) {
 		t.Fatalf("map 405 should finish with winner=1 after 2 template 1437 kills; finished=%v winner=%d", a.Finished(), st.Winner)
 	}
 }
+
+func TestPvEShootableDoorSwitches402_403_406(t *testing.T) {
+	cat := loadPvETestCatalog(t)
+	a, clk := newPvETestArena(t, cat, 402, 10000)
+	player := arena.NewTankActor(arena.TankActorConfig{
+		ID:       101,
+		Camp:     1,
+		Human:    true,
+		Stats:    gamedata.Row{"iHp": "2000", "iAttack": "200", "iSpeed": "180", "iFireInterv": "500"},
+		Position: geometry.IntPoint{X: 708, Y: 1956},
+	})
+	player.InRoom = true
+	a.AddActor(player, clk.NowMillis())
+
+	st := InstallPvE(402, clk.NowMillis())
+	pveCtrl, err := AttachPvEArena(a, st, 402, player, nil, clk.NowMillis())
+	if err != nil {
+		t.Fatalf("AttachPvEArena(402): %v", err)
+	}
+	ctrl := pveCtrl.Ch1To5
+
+	// Advance past 3s PvE intro + switch delay (1s) + door delay (3s).
+	for i := 0; i < 350; i++ {
+		clk.Advance(20 * time.Millisecond)
+		a.Step(clk.NowMillis())
+	}
+
+	var sw416, door414 *arena.TankActor
+	for _, act := range a.ActorsInOrder() {
+		if act.Alive && act.NPCTemplateID == 416 {
+			sw416 = act
+		}
+		if act.Alive && act.NPCTemplateID == 414 {
+			door414 = act
+		}
+	}
+	if sw416 == nil {
+		t.Fatalf("expected shootable switch 416 to spawn on map 402")
+	}
+	if sw416.Position != (geometry.IntPoint{X: 708, Y: 1860}) {
+		t.Fatalf("416 position = %v, want (708, 1860)", sw416.Position)
+	}
+	if door414 == nil {
+		t.Fatalf("expected door 414 to spawn on map 402")
+	}
+	if _, blocked := a.Map.WallContact(geometry.Point{X: 252, Y: 1820}, geometry.Point{X: 252, Y: 1900}, 0, nil, false); !blocked {
+		t.Fatalf("expected barrier at door 3 to block before shooting switch 416")
+	}
+
+	// Player shoots the red button at (708, 1860) across the movement wall.
+	proj := player.Shoot(a, geometry.Point{X: 708, Y: 1860}, arena.ShootOptions{
+		SkillTemplate: 1000001,
+		School:        combatmath.SchoolPhysical,
+		Basic:         true,
+		Raw:           pycompat.DecimalFromInt(500),
+	}, clk.NowMillis())
+	if proj == nil {
+		t.Fatalf("expected player bullet toward red button to launch")
+	}
+
+	for i := 0; i < 30; i++ {
+		clk.Advance(20 * time.Millisecond)
+		a.Step(clk.NowMillis())
+	}
+
+	if sw416.Alive {
+		t.Fatalf("expected switch 416 to be destroyed by shot (hp=%s)", sw416.HP.String())
+	}
+	if !ctrl.OpenDoors[3] {
+		t.Fatalf("expected door 3 to open after destroying switch 416")
+	}
+	if door414.Alive {
+		t.Fatalf("expected door 414 actor to be removed after switch 416 destroyed")
+	}
+	if _, blocked := a.Map.WallContact(geometry.Point{X: 252, Y: 1820}, geometry.Point{X: 252, Y: 1900}, 0, nil, false); blocked {
+		t.Fatalf("expected barrier at door 3 to be removed after switch 416 destroyed")
+	}
+	if st.Damage != 0 {
+		t.Fatalf("expected decor switch 416 damage to stay unscored, got %d", st.Damage)
+	}
+
+	// Switch 416 must not respawn once triggered.
+	for i := 0; i < 150; i++ {
+		clk.Advance(20 * time.Millisecond)
+		a.Step(clk.NowMillis())
+	}
+	for _, act := range a.ActorsInOrder() {
+		if act.Alive && act.NPCTemplateID == 416 {
+			t.Fatalf("switch 416 respawned unexpectedly after opening door")
+		}
+	}
+
+	// Verify 403 and 406 switch endpoints and shooting triggers as well.
+	cases := []struct {
+		mapID   int
+		tpl     int
+		shooter geometry.IntPoint
+		wantPos geometry.IntPoint
+		door    int
+	}{
+		{403, 416, geometry.IntPoint{X: 972, Y: 1884}, geometry.IntPoint{X: 972, Y: 1764}, 4},
+		{403, 416, geometry.IntPoint{X: 828, Y: 1884}, geometry.IntPoint{X: 828, Y: 1764}, 3},
+		{403, 416, geometry.IntPoint{X: 684, Y: 1884}, geometry.IntPoint{X: 684, Y: 1764}, 2},
+		{403, 416, geometry.IntPoint{X: 132, Y: 1524}, geometry.IntPoint{X: 132, Y: 1404}, 65},
+		{406, 1416, geometry.IntPoint{X: 540, Y: 1260}, geometry.IntPoint{X: 540, Y: 1140}, 48},
+	}
+	for _, tc := range cases {
+		ar, c2 := newPvETestArena(t, cat, tc.mapID, 10000)
+		p := arena.NewTankActor(arena.TankActorConfig{
+			ID:       101,
+			Camp:     1,
+			Human:    true,
+			Stats:    gamedata.Row{"iHp": "2000", "iAttack": "200", "iSpeed": "180", "iFireInterv": "500"},
+			Position: tc.shooter,
+		})
+		p.InRoom = true
+		ar.AddActor(p, c2.NowMillis())
+		s2 := InstallPvE(tc.mapID, c2.NowMillis())
+		pc2, err := AttachPvEArena(ar, s2, tc.mapID, p, nil, c2.NowMillis())
+		if err != nil {
+			t.Fatalf("AttachPvEArena(%d): %v", tc.mapID, err)
+		}
+		for i := 0; i < 350; i++ {
+			c2.Advance(20 * time.Millisecond)
+			ar.Step(c2.NowMillis())
+		}
+		var sw *arena.TankActor
+		for _, act := range ar.ActorsInOrder() {
+			if act.Alive && act.NPCTemplateID == tc.tpl && act.Position == tc.wantPos {
+				sw = act
+				break
+			}
+		}
+		if sw == nil {
+			t.Fatalf("map %d: expected switch %d at %v", tc.mapID, tc.tpl, tc.wantPos)
+		}
+		p.Shoot(ar, geometry.Point{X: float64(tc.wantPos.X), Y: float64(tc.wantPos.Y)}, arena.ShootOptions{
+			SkillTemplate: 1000001,
+			School:        combatmath.SchoolPhysical,
+			Basic:         true,
+			Raw:           pycompat.DecimalFromInt(500),
+		}, c2.NowMillis())
+		for i := 0; i < 30; i++ {
+			c2.Advance(20 * time.Millisecond)
+			ar.Step(c2.NowMillis())
+		}
+		if sw.Alive || !pc2.Ch1To5.OpenDoors[tc.door] {
+			t.Fatalf("map %d switch %v: alive=%v openDoor[%d]=%v", tc.mapID, tc.wantPos, sw.Alive, tc.door, pc2.Ch1To5.OpenDoors[tc.door])
+		}
+	}
+}

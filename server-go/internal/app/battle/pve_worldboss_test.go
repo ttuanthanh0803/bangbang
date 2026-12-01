@@ -689,9 +689,334 @@ func TestStartPvEMatchSettlementGradesWithBoosterAndTargetTime(t *testing.T) {
 	if !saw1708 {
 		t.Fatalf("expected S1708 settlement packet")
 	}
-	// total=7 (SSS), harm=5, dead=5, time=5, helper=7
+	// Normal mode caps grades at S (5).
+	want := [5]uint8{5, 5, 5, 5, 5}
+	if settleGrades != want {
+		t.Fatalf("Normal PvE settlement grades = %v, want %v", settleGrades, want)
+	}
+}
+
+func TestStartPvEMatchHardModeReachesSSS(t *testing.T) {
+	t.Parallel()
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	var mu sync.Mutex
+	var settleGrades [5]uint8
+	var saw1708 bool
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(_ int64, _ uint32, frames [][]byte) {
+			for _, fr := range frames {
+				if len(fr) >= 4 && binary.LittleEndian.Uint16(fr[2:4]) == protocol.MsgSBattleSettlement && len(fr) >= 155 {
+					mu.Lock()
+					saw1708 = true
+					copy(settleGrades[:], fr[8+21+121:8+21+126])
+					mu.Unlock()
+				}
+			}
+		},
+	})
+	handle, entry, err := mgr.StartPvEMatch(context.Background(), battle.PvEMatchRequest{
+		MatchID:        "pve-hard-grade-check",
+		ProfileID:      891,
+		PlayerName:     "PvEHardTester",
+		RequestedMapID: 5211,
+		PlayerTankID:   10000001,
+		PlayerLevel:    5,
+		PlayerBooster:  &economy.BoosterAttrs{Score: 50000},
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch(5211): %v", err)
+	}
+	entry.State.Damage = 1000
+	entry.State.DamageTotal = 1000
+	clk.Advance(10 * time.Second)
+	handle.Arena.ForceFinish(1, false)
+	<-handle.Done()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !saw1708 {
+		t.Fatalf("expected S1708 settlement packet")
+	}
 	want := [5]uint8{7, 5, 5, 5, 7}
 	if settleGrades != want {
-		t.Fatalf("PvE settlement grades = %v, want %v", settleGrades, want)
+		t.Fatalf("Hard PvE settlement grades = %v, want %v", settleGrades, want)
+	}
+}
+
+func TestStartPvEMatchPersistsSSSGradeToProgressAndS1304(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedTestProfile(t, ctx, q, "pve_sss_grade_player")
+	if _, err := q.EnsurePvEStamina(ctx, sqlcdb.EnsurePvEStaminaParams{
+		ProfileID: prof.ProfileID,
+		Thew:      100,
+		Tickets:   3,
+	}); err != nil {
+		t.Fatalf("EnsurePvEStamina: %v", err)
+	}
+
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	var mu sync.Mutex
+	var settleGrades [5]uint8
+	var saw1708, saw1304, saw60011, saw1250, saw1516 bool
+	var s1304Map201Grade, s1304Map211HardGrade, s1516NotifyType uint8
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Pool:    pool,
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(_ int64, _ uint32, frames [][]byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, fr := range frames {
+				if len(fr) < 4 {
+					continue
+				}
+				switch binary.LittleEndian.Uint16(fr[2:4]) {
+				case protocol.MsgSBattleSettlement:
+					if len(fr) >= 155 {
+						saw1708 = true
+						copy(settleGrades[:], fr[8+21+121:8+21+126])
+					}
+				case 1304:
+					if len(fr) >= 8+2+6*18 {
+						saw1304 = true
+						s1304Map201Grade = fr[8+2+8]
+						s1304Map211HardGrade = fr[8+2+5*18+9]
+					}
+				case 1516:
+					saw1516 = true
+					s1516NotifyType = fr[len(fr)-1]
+				case protocol.MsgSQuestV1Reply:
+					saw60011 = true
+				case protocol.MsgSNotifyQuestList:
+					saw1250 = true
+				}
+			}
+		},
+	})
+	handle, entry, err := mgr.StartPvEMatch(ctx, battle.PvEMatchRequest{
+		MatchID:        "pve-normal-persist-check",
+		ProfileID:      prof.ProfileID,
+		PlayerName:     prof.Name,
+		RequestedMapID: 201,
+		PlayerTankID:   10000001,
+		PlayerLevel:    5,
+		PlayerBooster:  &economy.BoosterAttrs{Score: 9000},
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   false,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch: %v", err)
+	}
+	entry.State.Damage = 1000
+	entry.State.DamageTotal = 1000
+	clk.Advance(10 * time.Second)
+	handle.Arena.ForceFinish(1, false)
+	<-handle.Done()
+
+	mu.Lock()
+	got1708 := saw1708
+	gotGrades := settleGrades
+	got1304 := saw1304
+	got1304Grade := s1304Map201Grade
+	got60011 := saw60011
+	got1250 := saw1250
+	got1516 := saw1516
+	got1516Type := s1516NotifyType
+	mu.Unlock()
+
+	if !got1708 || gotGrades[0] != 5 {
+		t.Fatalf("S1708 saw=%v grades=%v, want grades[0]=5 (Normal S)", got1708, gotGrades)
+	}
+	if !got1304 || got1304Grade != 5 {
+		t.Fatalf("S1304 saw=%v map 201 best_grade=%d, want 5", got1304, got1304Grade)
+	}
+	if !got1516 || got1516Type != battle.PvERecordNotifyNew {
+		t.Fatalf("expected S1516 NEW_RECORD (2), got saw=%v type=%d", got1516, got1516Type)
+	}
+	if !got60011 || !got1250 {
+		t.Fatalf("expected post-PvE quest sync frames: S60011=%v S1250=%v", got60011, got1250)
+	}
+
+	row, err := q.GetPvEProgress(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("GetPvEProgress: %v", err)
+	}
+	if row.BestGrade != 5 {
+		t.Fatalf("pve_progress.best_grade = %d, want 5", row.BestGrade)
+	}
+
+	rec201, err := battle.GetPvERecord(ctx, pool, 201, clk.Now().Unix())
+	if err != nil {
+		t.Fatalf("GetPvERecord(201): %v", err)
+	}
+	if rec201.UseTime != 7 || len(rec201.Players) != 1 || rec201.Players[0].Name != prof.Name {
+		t.Fatalf("unexpected GetPvERecord(201): %+v", rec201)
+	}
+
+	// Hard map 5211 must persist hard_grade = 7 (SSS), record 5211 clear time, and keep fastest time.
+	if _, err := pool.Exec(ctx, `UPDATE pve_progress SET maps_json = '{"211":{"clears":1,"best_grade":5}}'::jsonb WHERE profile_id = $1`, prof.ProfileID); err != nil {
+		t.Fatalf("unlock map 211 for hard 5211 test: %v", err)
+	}
+	mu.Lock()
+	saw1708, saw1304, saw1516 = false, false, false
+	mu.Unlock()
+	hardHandle, hardEntry, err := mgr.StartPvEMatch(ctx, battle.PvEMatchRequest{
+		MatchID:        "pve-hard-persist-check",
+		ProfileID:      prof.ProfileID,
+		PlayerName:     prof.Name,
+		RequestedMapID: 5211,
+		PlayerTankID:   10000001,
+		PlayerLevel:    5,
+		PlayerBooster:  &economy.BoosterAttrs{Score: 50000},
+		TickInterval:   10 * time.Millisecond,
+		SkipDBCommit:   false,
+	})
+	if err != nil {
+		t.Fatalf("StartPvEMatch(5211): %v", err)
+	}
+	hardEntry.State.Damage = 1000
+	hardEntry.State.DamageTotal = 1000
+	clk.Advance(15 * time.Second)
+	hardHandle.Arena.ForceFinish(1, false)
+	<-hardHandle.Done()
+
+	mu.Lock()
+	gotHardGrade := s1304Map211HardGrade
+	gotHard1516 := saw1516
+	mu.Unlock()
+	if gotHardGrade != 7 || !gotHard1516 {
+		t.Fatalf("Hard 5211: s1304 hard_grade=%d saw1516=%v, want 7 and true", gotHardGrade, gotHard1516)
+	}
+
+	// Slower clear (25s) must NOT overwrite 15s; faster clear (8s) MUST overwrite.
+	if _, isNewSlow, err := battle.RecordPvEClear(ctx, pool, 5211, 25, clk.Now().Unix(), []battle.PvERecordPlayer{{AcctID: 999, Name: "SlowPlayer"}}); err != nil || isNewSlow {
+		t.Fatalf("expected slower clear not to overwrite record, isNew=%v err=%v", isNewSlow, err)
+	}
+	if recFast, isNewFast, err := battle.RecordPvEClear(ctx, pool, 5211, 8, clk.Now().Unix(), []battle.PvERecordPlayer{{AcctID: 888, Name: "FastPlayer"}}); err != nil || !isNewFast || recFast.UseTime != 8 {
+		t.Fatalf("expected faster clear to overwrite record, rec=%+v isNew=%v err=%v", recFast, isNewFast, err)
+	}
+}
+
+func TestSharedTeamPvEMatchSettlesProgressAndQuestSync(t *testing.T) {
+	t.Parallel()
+	pool, _ := pgtest.OpenTestDB(t)
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	prof := seedTestProfile(t, ctx, q, "team_pve_settle_player")
+	if _, err := q.EnsurePvEStamina(ctx, sqlcdb.EnsurePvEStaminaParams{
+		ProfileID: prof.ProfileID,
+		Thew:      100,
+		Tickets:   3,
+	}); err != nil {
+		t.Fatalf("EnsurePvEStamina: %v", err)
+	}
+
+	cat, err := gamedata.Load(filepath.Join("..", "..", "..", "..", "data"))
+	if err != nil {
+		t.Fatalf("LoadDefaultCatalog: %v", err)
+	}
+	clk := clock.NewFake(time.UnixMilli(1_700_000_000_000))
+	var mu sync.Mutex
+	var saw1304, saw60011, saw1250, saw1516 bool
+	var s1304Map201Grade uint8
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Pool:    pool,
+		Catalog: cat,
+		Clock:   clk,
+		Sink: func(_ int64, _ uint32, frames [][]byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, fr := range frames {
+				if len(fr) < 4 {
+					continue
+				}
+				switch binary.LittleEndian.Uint16(fr[2:4]) {
+				case 1304:
+					if len(fr) >= 8+2+18 {
+						saw1304 = true
+						s1304Map201Grade = fr[8+2+8]
+					}
+				case 1516:
+					saw1516 = true
+				case protocol.MsgSQuestV1Reply:
+					saw60011 = true
+				case protocol.MsgSNotifyQuestList:
+					saw1250 = true
+				}
+			}
+		},
+	})
+	defer mgr.Close()
+
+	sh, err := mgr.StartSharedMatch(ctx, battle.SharedBattleRequest{
+		MatchUUID:    "team-pve-settle-001",
+		RoomID:       345678,
+		SceneID:      345678,
+		MapID:        201,
+		RoomType:     3,
+		Mode:         "pve",
+		TickInterval: 10 * time.Millisecond,
+		Humans: []battle.SharedHumanSpec{
+			{
+				ProfileID: prof.ProfileID,
+				AcctID:    uint32(prof.ProfileID),
+				ActorID:   1,
+				Name:      prof.Name,
+				Camp:      1,
+				TankID:    10000001,
+				TankLevel: 5,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSharedMatch(RoomType=3): %v", err)
+	}
+	sh.PK.PvE.Damage = 1000
+	sh.PK.PvE.DamageTotal = 1000
+	clk.Advance(10 * time.Second)
+	sh.Arena.ForceFinish(1, false)
+	<-sh.Done()
+
+	mu.Lock()
+	got1304, gotGrade, got60011, got1250, got1516 := saw1304, s1304Map201Grade, saw60011, saw1250, saw1516
+	mu.Unlock()
+
+	if !got1304 || gotGrade != 5 {
+		t.Fatalf("Team PvE S1304 saw=%v map 201 best_grade=%d, want 5 (Normal S)", got1304, gotGrade)
+	}
+	if !got1516 {
+		t.Fatalf("expected Team PvE S1516 record packet")
+	}
+	if !got60011 || !got1250 {
+		t.Fatalf("expected Team PvE quest sync frames: S60011=%v S1250=%v", got60011, got1250)
+	}
+
+	row, err := q.GetPvEProgress(ctx, prof.ProfileID)
+	if err != nil {
+		t.Fatalf("GetPvEProgress: %v", err)
+	}
+	if row.Clears != 1 || row.BestGrade != 5 {
+		t.Fatalf("Team PvE pve_progress = (clears=%d, best_grade=%d), want (1, 5)", row.Clears, row.BestGrade)
+	}
+	rec201, err := battle.GetPvERecord(ctx, pool, 201, clk.Now().Unix())
+	if err != nil || rec201.UseTime != 7 || len(rec201.Players) != 1 || rec201.Players[0].Name != prof.Name {
+		t.Fatalf("expected Team PvE GetPvERecord(201) populated, got %+v err=%v", rec201, err)
 	}
 }

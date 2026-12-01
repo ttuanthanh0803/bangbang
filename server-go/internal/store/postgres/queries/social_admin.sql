@@ -54,6 +54,11 @@ UPDATE guild_teams
 SET name = $2, leader_profile_id = $3, level = $4, coin = $5, glory = $6, merit = $7
 WHERE id = $1;
 
+-- name: UpdateGuildTeamPvEFlag :exec
+UPDATE guild_teams
+SET coin = $2, ext_flag = $3, pve_flag_day = $4
+WHERE id = $1;
+
 -- name: DeleteGuildTeam :exec
 DELETE FROM guild_teams WHERE id = $1;
 

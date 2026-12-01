@@ -63,6 +63,7 @@ type GuildTeamWire struct {
 	Coin       int32
 	Glory      int32
 	Merit      int32
+	ExtFlag    uint32
 }
 
 // GuildMemberWire describes a guild member row in S1831.
@@ -162,7 +163,7 @@ func EncodeGuildInfo(g GuildInfoWire, teams []GuildTeamWire, myTeamID uint32) []
 		w.WriteI32(t.Coin)
 		w.WriteI32(t.Glory)
 		w.WriteI32(t.Merit)
-		w.WriteU32(0)
+		w.WriteU32(t.ExtFlag)
 		w.WriteU32(0)
 	}
 	w.WriteU32(myTeamID)

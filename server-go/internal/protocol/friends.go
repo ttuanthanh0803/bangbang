@@ -256,6 +256,13 @@ func EncodeNotifyCharState(st CharStateWire) []byte {
 	return EncodeFrame(MsgSNotifyCharState, w.Bytes())
 }
 
+// EncodeUpdateBuddyBrief builds S1509 (UpdateBuddyBrief).
+func EncodeUpdateBuddyBrief(b GuildBuddyWire) []byte {
+	w := NewWriter(64)
+	WriteBuddyBrief(w, b)
+	return EncodeFrame(MsgSUpdateBuddyBrief, w.Bytes())
+}
+
 // DecodeRequestQuickAddFriend decodes C707 (RequestQuickAddFriend).
 func DecodeRequestQuickAddFriend(payload []byte) (uint32, error) {
 	r := NewReader(payload)

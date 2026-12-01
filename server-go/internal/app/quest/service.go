@@ -15,6 +15,7 @@ import (
 
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/clock"
+	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 	pgstore "github.com/bangbang/server-go/internal/store/postgres"
@@ -177,7 +178,7 @@ func loadLiveStatsTx(ctx context.Context, tx pgx.Tx, profileID int64) (liveStats
 			stats.clearedMaps[201] = true
 		}
 		parseClearedJSON(mapsRaw, stats.clearedMaps)
-		parseClearedJSON(hardRaw, stats.clearedMaps)
+		parseHardClearedJSON(hardRaw, stats.clearedMaps)
 	}
 	return stats, nil
 }
@@ -197,6 +198,32 @@ func parseClearedJSON(raw []byte, dst map[int]bool) {
 			if id, err := strconv.Atoi(k); err == nil && id > 0 {
 				dst[id] = true
 			}
+		}
+	}
+}
+
+func parseHardClearedJSON(raw []byte, dst map[int]bool) {
+	if len(raw) == 0 {
+		return
+	}
+	var m map[string]struct {
+		Clears int `json:"clears"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	for k, v := range m {
+		if v.Clears <= 0 {
+			continue
+		}
+		id, err := strconv.Atoi(k)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if hardID, ok := modes.NormalToHardMap[id]; ok {
+			dst[hardID] = true
+		} else if _, isHard := modes.HardToNormalMap[id]; isHard {
+			dst[id] = true
 		}
 	}
 }
@@ -426,6 +453,10 @@ func HandleQuestV1(
 		if err != nil {
 			return questErrResult(req.RequestID, req.Action, err)
 		}
+		nativeFrames = append(nativeFrames,
+			protocol.EncodeNotifyCompleteQuest(uint32(req.QuestID)),
+			protocol.EncodeNotifyQuestList(protocol.QuestListInit, nativeQuestsFromSnapshot(snap, uint32(max(0, nowSec)))),
+		)
 
 	case "claim":
 		frames, err := claimQuestTx(ctx, tx, q, gd, clk, qCat, &profile, req.QuestID, periodKey, nowSec)
@@ -438,6 +469,10 @@ func HandleQuestV1(
 		if err != nil {
 			return questErrResult(req.RequestID, req.Action, err)
 		}
+		nativeFrames = append(nativeFrames,
+			protocol.EncodeNotifyCompleteQuest(uint32(req.QuestID)),
+			protocol.EncodeNotifyQuestList(protocol.QuestListInit, nativeQuestsFromSnapshot(snap, uint32(max(0, nowSec)))),
+		)
 
 	case "claim_chest":
 		var spec *DailyChestSpec
@@ -488,6 +523,10 @@ func HandleQuestV1(
 		if err != nil {
 			return questErrResult(req.RequestID, req.Action, err)
 		}
+		nativeFrames = append(nativeFrames,
+			protocol.EncodeNotifyCompleteQuest(uint32(req.QuestID)),
+			protocol.EncodeNotifyQuestList(protocol.QuestListInit, nativeQuestsFromSnapshot(snap, uint32(max(0, nowSec)))),
+		)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -1,7 +1,7 @@
 -- Friends & Relations
 
 -- name: AdvisoryLockProfile :exec
-SELECT pg_advisory_xact_lock($1::bigint);
+SELECT pg_advisory_xact_lock((75001::bigint << 32) | ($1::bigint & 4294967295::bigint));
 
 -- name: GetProfileByNameLower :one
 SELECT * FROM profiles WHERE LOWER(name) = LOWER($1) ORDER BY profile_id ASC LIMIT 1;
@@ -125,6 +125,45 @@ LEFT JOIN guild_accounts ga ON ga.profile_id = p.profile_id
 WHERE r.profile_id = $1
 ORDER BY r.created_at_sec ASC, p.profile_id ASC;
 
+-- name: ListActiveBoosterItemsForProfiles :many
+SELECT ii.*
+FROM inventory_items ii
+JOIN booster_profiles bp
+  ON bp.profile_id = ii.profile_id
+ AND bp.active_uuid = ii.uuid
+WHERE ii.container = 5
+  AND ii.count > 0
+  AND ii.profile_id = ANY($1::bigint[]);
+
+-- name: ListQuickAddOnlineCandidates :many
+SELECT p.*
+FROM profiles p
+WHERE p.profile_id = ANY($2::bigint[])
+  AND p.profile_id <> $1
+  AND NOT EXISTS (
+      SELECT 1 FROM friendships f
+      WHERE f.profile_id = $1 AND f.friend_profile_id = p.profile_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM player_relations r
+      WHERE r.relation_type = 2
+        AND ((r.profile_id = $1 AND r.target_profile_id = p.profile_id)
+          OR (r.profile_id = p.profile_id AND r.target_profile_id = $1))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM friend_applies a
+      WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
+         OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM profile_settings ps
+      WHERE ps.profile_id = p.profile_id
+        AND ps.setting_key = 79
+        AND ps.value ~ '^[0-9]+$'
+        AND (ps.value::bigint & 32768) <> 0
+  )
+LIMIT $3;
+
 -- name: ListQuickAddCandidates :many
 SELECT p.*
 FROM profiles p
@@ -143,6 +182,13 @@ WHERE p.profile_id <> $1
       SELECT 1 FROM friend_applies a
       WHERE (a.target_profile_id = $1 AND a.applicant_profile_id = p.profile_id)
          OR (a.target_profile_id = p.profile_id AND a.applicant_profile_id = $1)
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM profile_settings ps
+      WHERE ps.profile_id = p.profile_id
+        AND ps.setting_key = 79
+        AND ps.value ~ '^[0-9]+$'
+        AND (ps.value::bigint & 32768) <> 0
   )
 ORDER BY p.last_seen_sec DESC, p.profile_id DESC
 LIMIT $2;

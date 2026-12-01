@@ -633,6 +633,9 @@ func planShopAction(
 
 	// open_box
 	ref := req.OpenItem
+	if _, hammerName, needsHammer := requiredHammerForBox(gd, int(ref.TemplateID)); needsHammer {
+		return nil, nil, newShopError("hammer_required", fmt.Sprintf("Vật phẩm cần %s để mở; hãy mở trực tiếp trong Túi đồ.", hammerName))
+	}
 	box, ok := resolveShopBox(cat, gd, int(ref.TemplateID))
 	if !ok {
 		slog.Warn("shop_v1 open_box box_unsupported",

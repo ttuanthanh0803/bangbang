@@ -498,6 +498,23 @@ func (g *NativeGuard) validateM8(mid uint16, body []byte) error {
 		if coin < 1 || coin > 6 || amount < 0 {
 			return errors.New("C78 coin vector")
 		}
+	case 161:
+		rt, _, err := protocol.DecodeRequestRoulette(body)
+		if err != nil || (rt != 13 && rt != 14) {
+			return errors.New("M8 roulette request")
+		}
+		return nil
+	case 354, 355:
+		if _, err := protocol.DecodeFuncNotifyUI(body); err != nil {
+			return errors.New("M8 func notify UI")
+		}
+		return nil
+	case 554:
+		rt, err := protocol.DecodeRequestRouletteAwardList(body)
+		if err != nil || (rt != 13 && rt != 14) {
+			return errors.New("M8 roulette award list")
+		}
+		return nil
 	case 166:
 		if _, err := r.ReadString(200, false); err != nil {
 			return err

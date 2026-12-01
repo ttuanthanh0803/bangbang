@@ -3,6 +3,7 @@ package rooms
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/bangbang/server-go/internal/protocol"
@@ -70,6 +71,9 @@ func (h *Hub) startSelectionLocked(room *roomRecord, actorID int64) error {
 	}
 	if !hasCamp1 || (!hasCamp2 && room.config.RoomType != 3) {
 		return newRoomError("empty_team", "Mỗi phe cần ít nhất một người hoặc bot để bắt đầu.")
+	}
+	if room.config.RoomType == 3 && room.config.MinPlayers > 0 && len(humans) < room.config.MinPlayers {
+		return newRoomError("not_enough_players", fmt.Sprintf("Cần ít nhất %d người chơi để bắt đầu phụ bản team.", room.config.MinPlayers))
 	}
 	for _, s := range humans {
 		if !s.connected || (s.accountID != room.ownerID && !s.ready) {

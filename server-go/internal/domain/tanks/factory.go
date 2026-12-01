@@ -425,6 +425,7 @@ func piercingStep(
 			hasWaterWall = true
 		}
 	}
+	waterStopped := hasWaterWall && (!hasStaticWall || waterFrac <= wallFrac)
 	hasWall := hasStaticWall || hasWaterWall
 	if hasWaterWall && (!hasStaticWall || waterFrac < wallFrac) {
 		wallFrac = waterFrac
@@ -481,7 +482,7 @@ func piercingStep(
 	if hasWall || nowMS >= finishMS {
 		a.UnregisterProjectile(proj.ID)
 		su := a.QueueSceneUpdate()
-		if hasStaticWall && (!hasWaterWall || wallFrac == staticWallFrac(hasStaticWall, wallFrac, hasWaterWall, waterFrac)) {
+		if hasStaticWall && !waterStopped {
 			su.BlownBullets = append(su.BlownBullets, proj.ID)
 		} else {
 			su.ExpiredBullets = append(su.ExpiredBullets, proj.ID)
@@ -498,11 +499,4 @@ func piercingStep(
 		}
 		owner.FlightStep(ar, proj, dueMS)
 	})
-}
-
-func staticWallFrac(hasStatic bool, staticF float64, hasWater bool, waterF float64) float64 {
-	if hasWater && (!hasStatic || waterF < staticF) {
-		return waterF
-	}
-	return staticF
 }

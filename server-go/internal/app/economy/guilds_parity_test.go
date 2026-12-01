@@ -301,3 +301,149 @@ func TestGuildDonationCumulativeLimitParity(t *testing.T) {
 		t.Fatalf("expected exact overflow error %q, got: %q", expectedErrMsg, res.ErrorMsg)
 	}
 }
+
+func TestGuildTeamPvEFlagAndDailyReset(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForEconomy(t)
+	clk := clock.NewFake(time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+	ctx := context.Background()
+
+	pLeader := seedProfileForEconomy(t, ctx, pool, "tpve_g_lead", 10000, 500000, 0)
+	pMember := seedProfileForEconomy(t, ctx, pool, "tpve_g_mem", 10000, 500000, 0)
+	online := map[int64]bool{pLeader.ProfileID: true, pMember.ProfileID: true}
+
+	// Create guild + default team (coin starts at 1000).
+	buyCard := encodeGuildBuyPayload(1, economy.GuildGoodsBase+economy.GuildCardCreateID, 2, economy.GuildCardPrice, 1)
+	res := economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCBuyCosmetic, buyCard, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("buy card failed: %s", res.ErrorMsg)
+	}
+	wCreate := protocol.NewWriter(32)
+	wCreate.WritePString("PvEGuild")
+	wCreate.WritePString("PvETeam")
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildCreate, wCreate.Bytes(), false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("create guild failed: %s", res.ErrorMsg)
+	}
+	gid := res.GuildID
+
+	q := sqlcdb.New(pool)
+	mLead, err := q.GetGuildMemberByProfile(ctx, pLeader.ProfileID)
+	if err != nil {
+		t.Fatalf("GetGuildMemberByProfile: %v", err)
+	}
+	teamID := mLead.TeamID
+
+	// Recruit pMember into the same team.
+	wApply := protocol.NewWriter(16)
+	wApply.WriteU32(uint32(gid))
+	wApply.WritePString("")
+	wApply.WriteU8(0)
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pMember.ProfileID, protocol.MsgCGuildApply, wApply.Bytes(), false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("apply failed: %s", res.ErrorMsg)
+	}
+	wAccept := protocol.NewWriter(24)
+	wAccept.WritePString(pMember.Name)
+	wAccept.WriteU32(uint32(teamID))
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildAcceptApply, wAccept.Bytes(), false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("accept failed: %s", res.ErrorMsg)
+	}
+
+	// 1. Non-leader member cannot toggle C671.
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pMember.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{1}, false, online)
+	if res.ErrorMsg == "" {
+		t.Fatalf("expected non-leader C671 to fail")
+	}
+
+	// 2. Insufficient team coin (1000 < 2000) cannot open.
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{1}, false, online)
+	if res.ErrorMsg == "" {
+		t.Fatalf("expected insufficient team coin C671 to fail")
+	}
+
+	// 3. Seed team coin to 4500 -> open deducts 2000 -> coin=2500, ext_flag=1.
+	team, err := q.GetGuildTeamByID(ctx, teamID)
+	if err != nil {
+		t.Fatalf("GetGuildTeamByID: %v", err)
+	}
+	if err := q.UpdateGuildTeam(ctx, sqlcdb.UpdateGuildTeamParams{
+		ID: team.ID, Name: team.Name, LeaderProfileID: team.LeaderProfileID,
+		Level: team.Level, Coin: 4500, Glory: team.Glory, Merit: team.Merit,
+	}); err != nil {
+		t.Fatalf("UpdateGuildTeam: %v", err)
+	}
+
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{1}, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("open C671 failed: %s", res.ErrorMsg)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 2500 || uint32(team.ExtFlag) != economy.TeamExtFlagOpenPvE {
+		t.Fatalf("after open: coin=%d ext_flag=%d, want 2500, 1", team.Coin, team.ExtFlag)
+	}
+
+	// 4. Close sets TMEF_WILL_CLOSE_PVE (ext_flag=3), stays open today; re-open clears bit 2 without charging.
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{0}, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("close C671 failed: %s", res.ErrorMsg)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 2500 || uint32(team.ExtFlag) != (economy.TeamExtFlagOpenPvE|economy.TeamExtFlagWillClosePvE) {
+		t.Fatalf("after close: coin=%d ext_flag=%d, want 2500, 3", team.Coin, team.ExtFlag)
+	}
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{1}, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("re-open C671 failed: %s", res.ErrorMsg)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 2500 || uint32(team.ExtFlag) != economy.TeamExtFlagOpenPvE {
+		t.Fatalf("after re-open same day: coin=%d ext_flag=%d, want 2500, 1", team.Coin, team.ExtFlag)
+	}
+
+	// 5. Advance 1 day while open -> lazy upkeep deducts 2000 (coin=500, ext_flag=1).
+	clk.Advance(24 * time.Hour)
+	_, _, open, err := economy.LoadProfileTeamPvEStatus(ctx, pool, cat, clk, pMember.ProfileID)
+	if err != nil || !open {
+		t.Fatalf("day+1 LoadProfileTeamPvEStatus = (open=%v, err=%v), want true, nil", open, err)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 500 || uint32(team.ExtFlag) != economy.TeamExtFlagOpenPvE {
+		t.Fatalf("day+1 upkeep: coin=%d ext_flag=%d, want 500, 1", team.Coin, team.ExtFlag)
+	}
+
+	// 6. Advance another day when coin=500 < 2000 -> auto-closes (ext_flag=0).
+	clk.Advance(24 * time.Hour)
+	_, _, open, err = economy.LoadProfileTeamPvEStatus(ctx, pool, cat, clk, pMember.ProfileID)
+	if err != nil || open {
+		t.Fatalf("day+2 low coin LoadProfileTeamPvEStatus = (open=%v, err=%v), want false, nil", open, err)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 500 || team.ExtFlag != 0 {
+		t.Fatalf("day+2 auto-close: coin=%d ext_flag=%d, want 500, 0", team.Coin, team.ExtFlag)
+	}
+
+	// 7. Re-fund, open, mark WILL_CLOSE, advance 1 day -> closes to 0 without deducting fee.
+	_ = q.UpdateGuildTeam(ctx, sqlcdb.UpdateGuildTeamParams{
+		ID: team.ID, Name: team.Name, LeaderProfileID: team.LeaderProfileID,
+		Level: team.Level, Coin: 5000, Glory: team.Glory, Merit: team.Merit,
+	})
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{1}, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("re-fund open failed: %s", res.ErrorMsg)
+	}
+	res = economy.ApplyGuildOp(ctx, pool, cat, clk, pLeader.ProfileID, protocol.MsgCGuildChangeTeamPvEFlag, []byte{0}, false, online)
+	if res.ErrorMsg != "" {
+		t.Fatalf("mark close failed: %s", res.ErrorMsg)
+	}
+	clk.Advance(24 * time.Hour)
+	_, _, open, err = economy.LoadProfileTeamPvEStatus(ctx, pool, cat, clk, pLeader.ProfileID)
+	if err != nil || open {
+		t.Fatalf("day+3 after WILL_CLOSE = (open=%v, err=%v), want false, nil", open, err)
+	}
+	team, _ = q.GetGuildTeamByID(ctx, teamID)
+	if team.Coin != 3000 || team.ExtFlag != 0 {
+		t.Fatalf("day+3 WILL_CLOSE reset: coin=%d ext_flag=%d, want 3000, 0", team.Coin, team.ExtFlag)
+	}
+}

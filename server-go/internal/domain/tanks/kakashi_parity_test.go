@@ -253,3 +253,26 @@ func TestKakashiBorrowedESwordGodMPCapAndStrangeRejectBuff(t *testing.T) {
 		t.Fatalf("expected borrowed Strange E not to grant passive silence immunity")
 	}
 }
+
+func TestKakashiBorrowedEStoneGodShieldBlockAndPenSnapshot(t *testing.T) {
+	// StoneGod (10000109): borrowed E must not retain shield 384111 or buff 384111.
+	ar, p1, _, _ := setupKakashiDuelArena(t, 10000109)
+	ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: 1, TargetID: 2, Slot: 1, DX: 600, DY: 612,
+	}), 1_000_020)
+	ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: 1, TargetID: 2, Slot: 1, DX: 600, DY: 612,
+	}), 1_000_040)
+	ar.Step(1_000_200)
+	if p1.HasBuff(384111, 1_000_200) || p1.ActiveShieldCeil(1_000_200) > 0 {
+		t.Fatalf("expected StoneGod borrowed E to block both shield and buff 384111, hasBuff=%v shield=%d",
+			p1.HasBuff(384111, 1_000_200), p1.ActiveShieldCeil(1_000_200))
+	}
+
+	// DarkKnight pen buff 305201 snapshot at borrowed E cast time.
+	ar2, p1b, _, kBeh2 := setupKakashiDuelArena(t, 10000019)
+	p1b.ApplyBuff(ar2, arena.BuffSpec{TemplateID: 305201, SourceID: p1b.ID, DurationMS: 3000, HasDuration: true}, 1_000_010)
+	if pen := kBeh2.AttrBonus(ar2, p1b, 34, 1_000_010); pen == nil || pen.String() != "0.25" {
+		t.Fatalf("expected attr 34 pen = 0.25 while 305201 active, got %v", pen)
+	}
+}

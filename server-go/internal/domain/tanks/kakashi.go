@@ -48,6 +48,7 @@ type kakashiBorrowSession struct {
 	used          bool
 	scatterCount  int
 	enhancedCount int
+	pen           *apd.Decimal
 	comboUntil    arena.Deadline
 	donor         arena.TankBehavior
 }
@@ -108,6 +109,9 @@ func (k *KakashiBehavior) BorrowedKitTankID(_ int64) (int, bool) {
 func (k *KakashiBehavior) WaterWallRects(nowMS int64) []geometry.Rect {
 	var rects []geometry.Rect
 	for _, s := range k.sessions {
+		if !s.used {
+			continue
+		}
 		if wp, ok := s.donor.(arena.WaterWallProvider); ok {
 			rects = append(rects, wp.WaterWallRects(nowMS)...)
 		}
@@ -115,14 +119,21 @@ func (k *KakashiBehavior) WaterWallRects(nowMS int64) []geometry.Rect {
 	return rects
 }
 
-// AbsorbProjectile delegates projectile absorption to any active borrowed Aquaman E.
+// AbsorbProjectile delegates projectile absorption to any active borrowed Aquaman/Tsubasa E.
 func (k *KakashiBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool {
-	for _, s := range k.sessions {
-		if !s.used {
+	for i := len(k.sessions) - 1; i >= 0; i-- {
+		s := k.sessions[i]
+		if !s.used || s.generation != self.Generation {
 			continue
 		}
 		if ab, ok := s.donor.(arena.ProjectileAbsorber); ok {
-			if ab.AbsorbProjectile(a, self, proj, start, end, prevMS, nowMS) {
+			snap := k.beginDonorRun(a, self, s, false, nowMS)
+			absorbed := ab.AbsorbProjectile(a, self, proj, start, end, prevMS, nowMS)
+			k.endDonorRun(a, self, s, snap, false, nowMS)
+			if absorbed {
+				if k.activeBorrow != nil && k.activeBorrow.used {
+					k.borrowFinished(a, self, k.activeBorrow, nowMS)
+				}
 				return true
 			}
 		}
@@ -704,8 +715,13 @@ func (k *KakashiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		return false
 	}
 	for _, s := range k.sessions {
-		if s.used && s.donor.HandleFlight(a, self, proj, nowMS) {
-			return true
+		if s.used && s.generation == self.Generation {
+			snap := k.beginDonorRun(a, self, s, false, nowMS)
+			handled := s.donor.HandleFlight(a, self, proj, nowMS)
+			k.endDonorRun(a, self, s, snap, false, nowMS)
+			if handled {
+				return true
+			}
 		}
 	}
 	return false
@@ -856,6 +872,11 @@ func (k *KakashiBehavior) castBorrowed(a *arena.Arena, self *arena.TankActor, re
 		self.BuffVersion(322201),
 		self.BuffVersion(305202),
 		self.BuffVersion(390201),
+	}
+	if self.HasBuff(305201, nowMS) {
+		sess.pen = pycompat.MustDecimal("0.25")
+	} else {
+		sess.pen = pycompat.DecimalFromInt(0)
 	}
 	snap := k.beginDonorRun(a, self, sess, false, nowMS)
 	used := sess.donor.Cast(a, self, req, nowMS)

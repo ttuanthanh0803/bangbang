@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -622,4 +623,392 @@ func TestFriendsEdgeCasesBlockingRenameAndFallback(t *testing.T) {
 	if !sawOffline {
 		t.Fatal("expected Bob to receive offline S10006 with LastSeen > 0 when Charlie disconnects")
 	}
+}
+
+func TestFriendsReviewedEdgeCases(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	catalog := loadRealCatalog(t)
+	clk := clock.NewFake(time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+	reg := session.NewOnlineRegistry()
+	authSvc := auth.NewService(pool, cache, clk, auth.DefaultConfig())
+	lobbySvc := lobby.NewService(pool, catalog, authSvc, cache, reg, clk, slog.New(slog.NewTextHandler(io.Discard, nil)), "127.0.0.1", 19083)
+	t.Cleanup(lobbySvc.Close)
+
+	tcpSrv := tcpbridge.NewServer(cache, lobbySvc, clk, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	lobbySvc.SetSessionCleanupRegistrar(tcpSrv.RegisterCleanup)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = tcpSrv.Serve(ctx, ln) }()
+
+	p1 := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "rev_p1")
+	p2 := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "rev_p2")
+	p3 := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "rev_p3")
+
+	// 1. DeleteFriend (C712) on non-friend must NOT emit S1911 to either caller or target.
+	w := protocol.NewWriter(32)
+	w.WriteU32(protocol.SocialRelTypeFriend)
+	w.WritePString(p2.charUUID)
+	sendGatePayload(t, p1, protocol.MsgCDeleteSocialRelation, w.Bytes())
+	sendGatePayload(t, p1, protocol.MsgCPing, nil)
+	p1Frames := readTCPFramesUntil(t, p1.gateConn, &p1.gateDec, protocol.MsgSPingReply)
+	for _, f := range p1Frames {
+		if f.MsgID == protocol.MsgSRemoveSocialRelation {
+			t.Fatal("expected no S1911 when deleting a non-friend")
+		}
+	}
+	sendGatePayload(t, p2, protocol.MsgCPing, nil)
+	p2Frames := readTCPFramesUntil(t, p2.gateConn, &p2.gateDec, protocol.MsgSPingReply)
+	for _, f := range p2Frames {
+		if f.MsgID == protocol.MsgSRemoveSocialRelation {
+			t.Fatal("expected no S1911 sent to non-friend target")
+		}
+	}
+
+	// 2. ApproveAllFriendApply (C752) with both lower ID (p1) and higher ID (p3) applying to p2.
+	w = protocol.NewWriter(32)
+	w.WritePString(p2.name)
+	w.WriteU8(1)
+	sendGatePayload(t, p1, protocol.MsgCRequestAddFriend, w.Bytes())
+	readTCPFramesUntil(t, p1.chatConn, &p1.chatDec, protocol.MsgSNotifyApplyFriendResult)
+	readTCPFramesUntil(t, p2.chatConn, &p2.chatDec, protocol.MsgSNotifyFriendApplyCount)
+
+	sendGatePayload(t, p3, protocol.MsgCRequestAddFriend, w.Bytes())
+	readTCPFramesUntil(t, p3.chatConn, &p3.chatDec, protocol.MsgSNotifyApplyFriendResult)
+	readTCPFramesUntil(t, p2.chatConn, &p2.chatDec, protocol.MsgSNotifyFriendApplyCount)
+
+	sendGatePayload(t, p2, protocol.MsgCApproveAllFriendApply, nil)
+	p2AppAll := readTCPFramesUntil(t, p2.chatConn, &p2.chatDec, protocol.MsgSNotifyFriendApplyCount)
+	var remainingCnt uint8 = 255
+	for _, f := range p2AppAll {
+		if f.MsgID == protocol.MsgSNotifyFriendApplyCount {
+			remainingCnt = f.Payload[0]
+		}
+	}
+	if remainingCnt != 0 {
+		t.Fatalf("p2 remaining apply count after C752 = %d, want 0", remainingCnt)
+	}
+	readTCPFramesUntil(t, p1.chatConn, &p1.chatDec, protocol.MsgSNotifyAddFriend)
+	readTCPFramesUntil(t, p3.chatConn, &p3.chatDec, protocol.MsgSNotifyAddFriend)
+
+	// 3. Reverse apply succeeds even if original applicant (p1) enables CSFB_REJECT_FRIEND_APPLY.
+	// Remove p1<->p3? They are not friends yet. p1 sends C750 to p3, then p1 enables reject-apply,
+	// then p3 sends C750 back to p1 -> must auto-accept into friends!
+	w = protocol.NewWriter(32)
+	w.WritePString(p3.name)
+	w.WriteU8(1)
+	sendGatePayload(t, p1, protocol.MsgCRequestAddFriend, w.Bytes())
+	readTCPFramesUntil(t, p1.chatConn, &p1.chatDec, protocol.MsgSNotifyApplyFriendResult)
+	readTCPFramesUntil(t, p3.chatConn, &p3.chatDec, protocol.MsgSNotifyFriendApplyCount)
+
+	w = protocol.NewWriter(4)
+	w.WriteU32(protocol.SettingFlagRejectFriendApply)
+	sendGatePayload(t, p1, protocol.MsgCSaveSettingFlags, w.Bytes())
+	readTCPFramesUntil(t, p1.gateConn, &p1.gateDec, protocol.MsgSSettingFlags)
+
+	w = protocol.NewWriter(32)
+	w.WritePString(p1.name)
+	w.WriteU8(1)
+	sendGatePayload(t, p3, protocol.MsgCRequestAddFriend, w.Bytes())
+	p3MutualFrames := readTCPFramesUntil(t, p3.chatConn, &p3.chatDec, protocol.MsgSNotifyFriendApplyCount)
+	var sawMutualAdd bool
+	for _, f := range p3MutualFrames {
+		if f.MsgID == protocol.MsgSNotifyAddFriend {
+			sawMutualAdd = true
+		}
+	}
+	if !sawMutualAdd {
+		t.Fatal("expected reverse apply to auto-accept even when original applicant enabled CSFB_REJECT_FRIEND_APPLY")
+	}
+
+	// 4. QuickAdd (C707) filters out profiles with CSFB_REJECT_FRIEND_APPLY in SQL and fills from eligible profiles.
+	q := sqlcdb.New(pool)
+	p4 := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "rev_p4")
+	// Set CSFB_REJECT_FRIEND_APPLY on p2 and p3; leave p1 with reject-apply too, then add a fresh eligible DB profile.
+	for _, cl := range []*tcpFlashClient{p2, p3} {
+		if err := q.UpsertProfileSetting(ctx, sqlcdb.UpsertProfileSettingParams{
+			ProfileID:  cl.profileID,
+			SettingKey: int32(protocol.MsgCSaveSettingFlags),
+			Value:      fmt.Sprintf("%d", protocol.SettingFlagRejectFriendApply),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = pool.Exec(ctx, `INSERT INTO users (username, password_hash) VALUES ('eligible_offline', 'x') ON CONFLICT DO NOTHING`)
+	var eligiblePID int64
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO profiles (username, char_uuid, name, last_seen_sec) VALUES ('eligible_offline', 'eligible-cu-1', 'EligibleOff', $1) RETURNING profile_id`,
+		clk.Now().Unix(),
+	).Scan(&eligiblePID); err != nil {
+		t.Fatal(err)
+	}
+
+	w = protocol.NewWriter(4)
+	w.WriteU32(4)
+	sendGatePayload(t, p4, protocol.MsgCRequestQuickAddFriend, w.Bytes())
+	qFrames := readTCPFramesUntil(t, p4.gateConn, &p4.gateDec, protocol.MsgSNotifyPlayerList)
+	s1703 := qFrames[len(qFrames)-1].Payload
+	r := protocol.NewReader(s1703)
+	listType, _ := r.ReadU8()
+	_, _ = r.ReadU8()
+	cnt, _ := r.ReadU16()
+	if listType != protocol.PlayerListTypeQuickFriendAdd || cnt != 1 {
+		t.Fatalf("QuickAdd got listType=%d cnt=%d, want listType=%d cnt=1 (only eligible_offline)", listType, cnt, protocol.PlayerListTypeQuickFriendAdd)
+	}
+	gotAcct, _ := r.ReadU32()
+	if int64(gotAcct) != eligiblePID {
+		t.Fatalf("QuickAdd candidate acctID = %d, want %d", gotAcct, eligiblePID)
+	}
+}
+
+func decodeTipText(t *testing.T, payload []byte) string {
+	t.Helper()
+	r := protocol.NewReader(payload)
+	if _, err := r.ReadU32(); err != nil {
+		t.Fatalf("decodeTipText reqMsgID: %v", err)
+	}
+	if _, err := r.ReadI32(); err != nil {
+		t.Fatalf("decodeTipText code: %v", err)
+	}
+	if _, err := r.ReadU16(); err != nil {
+		t.Fatalf("decodeTipText flag: %v", err)
+	}
+	msg, err := r.ReadPString()
+	if err != nil {
+		t.Fatalf("decodeTipText msg: %v", err)
+	}
+	return msg
+}
+
+func reloginTCPFlashClient(
+	t *testing.T,
+	ctx context.Context,
+	addr string,
+	authSvc *auth.Service,
+	username string,
+) *tcpFlashClient {
+	t.Helper()
+	loginRes, err := authSvc.Login(ctx, "127.0.0.1", username, "Pass123!")
+	if err != nil || !loginRes.Body.Success || loginRes.Body.LoginToken == "" {
+		t.Fatalf("relogin(%s) failed: %+v err=%v", username, loginRes.Body, err)
+	}
+	authConn := dialTCPConn(t, addr)
+	var authDec protocol.StreamDecoder
+	if _, err := authConn.Write(encodeC52("curVersion=1.0.1.8480")); err != nil {
+		t.Fatal(err)
+	}
+	readTCPFramesUntil(t, authConn, &authDec, protocol.MsgSVersionOK)
+	if _, err := authConn.Write(encodeC51(username, loginRes.Body.LoginToken)); err != nil {
+		t.Fatal(err)
+	}
+	authFrames := readTCPFramesUntil(t, authConn, &authDec, protocol.MsgSServerList)
+	var gameToken uint32
+	var profileID int64
+	for _, f := range authFrames {
+		if f.MsgID == protocol.MsgSAuthOK {
+			r := protocol.NewReader(f.Payload)
+			gameToken, _ = r.ReadU32()
+			_, _ = r.ReadU32()
+			_, _ = r.ReadU32()
+			pid32, _ := r.ReadU32()
+			profileID = int64(pid32)
+		}
+	}
+	_ = authConn.Close()
+
+	gateConn := dialTCPConn(t, addr)
+	var gateDec protocol.StreamDecoder
+	if _, err := gateConn.Write(encodeC52("1.0.1.8480")); err != nil {
+		t.Fatal(err)
+	}
+	readTCPFramesUntil(t, gateConn, &gateDec, protocol.MsgSVersionOK)
+	if _, err := gateConn.Write(encodeC54(gameToken, profileID)); err != nil {
+		t.Fatal(err)
+	}
+	f1008 := readTCPFramesUntil(t, gateConn, &gateDec, protocol.MsgSCharPickApproved)
+	charUUID, _ := protocol.NewReader(f1008[len(f1008)-1].Payload).ReadPString()
+	if _, err := gateConn.Write(encodeC56(charUUID, profileID)); err != nil {
+		t.Fatal(err)
+	}
+	readTCPFramesUntil(t, gateConn, &gateDec, protocol.MsgSCharacterData)
+	if _, err := gateConn.Write(protocol.EncodeFrame(protocol.MsgCClientReady, nil)); err != nil {
+		t.Fatal(err)
+	}
+	readTCPFramesUntil(t, gateConn, &gateDec, protocol.MsgSInventoryList)
+	if _, err := gateConn.Write(protocol.EncodeFrame(protocol.MsgCFinalSync, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	chatConn := dialTCPConn(t, addr)
+	var chatDec protocol.StreamDecoder
+	if _, err := chatConn.Write(encodeC54(gameToken, profileID)); err != nil {
+		t.Fatal(err)
+	}
+	readTCPFramesUntil(t, chatConn, &chatDec, protocol.MsgSChatConnected)
+
+	return &tcpFlashClient{
+		t:         t,
+		profileID: profileID,
+		charUUID:  charUUID,
+		name:      username,
+		gateConn:  gateConn,
+		gateDec:   gateDec,
+		chatConn:  chatConn,
+		chatDec:   chatDec,
+	}
+}
+
+func findFrameByID(t *testing.T, frames []protocol.Frame, msgID uint16) protocol.Frame {
+	t.Helper()
+	for i := len(frames) - 1; i >= 0; i-- {
+		if frames[i].MsgID == msgID {
+			return frames[i]
+		}
+	}
+	t.Fatalf("frame %d not found in %d frames", msgID, len(frames))
+	return protocol.Frame{}
+}
+
+func TestFriendsLegacyRelationSyncAndChatCommands(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	catalog := loadRealCatalog(t)
+	clk := clock.NewFake(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC))
+	cache := session.NewCache()
+	reg := session.NewOnlineRegistry()
+	authSvc := auth.NewService(pool, cache, clk, auth.DefaultConfig())
+	lobbySvc := lobby.NewService(pool, catalog, authSvc, cache, reg, clk, slog.New(slog.NewTextHandler(io.Discard, nil)), "127.0.0.1", 19083)
+	t.Cleanup(lobbySvc.Close)
+
+	tcpSrv := tcpbridge.NewServer(cache, lobbySvc, clk, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	lobbySvc.SetSessionCleanupRegistrar(tcpSrv.RegisterCleanup)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = tcpSrv.Serve(ctx, ln) }()
+
+	alice := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "leg_alice")
+	bob := connectTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "leg_bob")
+
+	// 1. C750 sends MsgSTip on GATE to receiver + S10002/S10003 on CHAT.
+	w := protocol.NewWriter(32)
+	w.WritePString(bob.name)
+	w.WriteU8(1)
+	sendGatePayload(t, alice, protocol.MsgCRequestAddFriend, w.Bytes())
+	readTCPFramesUntil(t, alice.chatConn, &alice.chatDec, protocol.MsgSNotifyApplyFriendResult)
+	readTCPFramesUntil(t, bob.chatConn, &bob.chatDec, protocol.MsgSNotifyFriendApplyCount)
+	bobTipFrames := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSTip)
+	if tip := decodeTipText(t, findFrameByID(t, bobTipFrames, protocol.MsgSTip).Payload); !strings.Contains(tip, alice.name) {
+		t.Fatalf("expected C750 receiver GATE tip to mention %q, got %q", alice.name, tip)
+	}
+
+	// 2. Receiver sends /loimoi on CHAT -> receives GATE MsgSTip listing sender.
+	bob.sendChat(protocol.ChatChannelNormal, "", "/loimoi")
+	loimoiFrames := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSTip)
+	if tip := decodeTipText(t, findFrameByID(t, loimoiFrames, protocol.MsgSTip).Payload); !strings.Contains(tip, alice.name) {
+		t.Fatalf("expected /loimoi tip to include %q, got %q", alice.name, tip)
+	}
+
+	// 3. Receiver sends /dongy on CHAT -> both become friends + receive S1903 on GATE + S10001 on CHAT.
+	bob.sendChat(protocol.ChatChannelNormal, "", "/dongy")
+	bobRelFrames := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSRelationAdd)
+	r1903Bob := protocol.NewReader(findFrameByID(t, bobRelFrames, protocol.MsgSRelationAdd).Payload)
+	if relType, _ := r1903Bob.ReadI32(); relType != protocol.RelationTypeAttention {
+		t.Fatalf("Bob S1903 relType = %d, want %d", relType, protocol.RelationTypeAttention)
+	}
+	aliceRelFrames := readTCPFramesUntil(t, alice.gateConn, &alice.gateDec, protocol.MsgSRelationAdd)
+	r1903Alice := protocol.NewReader(findFrameByID(t, aliceRelFrames, protocol.MsgSRelationAdd).Payload)
+	if relType, _ := r1903Alice.ReadI32(); relType != protocol.RelationTypeAttention {
+		t.Fatalf("Alice S1903 relType = %d, want %d", relType, protocol.RelationTypeAttention)
+	}
+	readTCPFramesUntil(t, bob.chatConn, &bob.chatDec, protocol.MsgSNotifyAddFriend)
+	readTCPFramesUntil(t, alice.chatConn, &alice.chatDec, protocol.MsgSNotifyAddFriend)
+
+	// 4 & 5. Bob disconnects & re-logs in -> GATE InitRelationFrames includes Alice in S1508 + S1900,
+	// and Alice receives S1509 on GATE + S10006 on CHAT on presence change.
+	_ = bob.gateConn.Close()
+	_ = bob.chatConn.Close()
+	readTCPFramesUntil(t, alice.gateConn, &alice.gateDec, protocol.MsgSUpdateBuddyBrief)
+	readTCPFramesUntil(t, alice.chatConn, &alice.chatDec, protocol.MsgSNotifyRefreshFriendData)
+
+	bob = reloginTCPFlashClient(t, ctx, ln.Addr().String(), authSvc, "leg_bob")
+	initFrames := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSRelationInit)
+	var sawS1508 bool
+	for _, f := range initFrames {
+		if f.MsgID == protocol.MsgSGuildBuddyList {
+			for _, b := range decodeBuddyBriefList(t, f.Payload) {
+				if b.CharUUID == alice.charUUID {
+					sawS1508 = true
+				}
+			}
+		}
+	}
+	if !sawS1508 {
+		t.Fatalf("expected Bob re-login S1508 to include Alice (%s)", alice.charUUID)
+	}
+	r1900 := protocol.NewReader(findFrameByID(t, initFrames, protocol.MsgSRelationInit).Payload)
+	attCnt, _ := r1900.ReadU16()
+	var sawAttAlice bool
+	for i := 0; i < int(attCnt); i++ {
+		u, _ := r1900.ReadPString()
+		_, _ = r1900.ReadU32()
+		if u == alice.charUUID {
+			sawAttAlice = true
+		}
+	}
+	if !sawAttAlice {
+		t.Fatalf("expected Bob re-login S1900 attentions to include Alice (%s)", alice.charUUID)
+	}
+	readTCPFramesUntil(t, alice.gateConn, &alice.gateDec, protocol.MsgSUpdateBuddyBrief)
+	readTCPFramesUntil(t, alice.chatConn, &alice.chatDec, protocol.MsgSNotifyRefreshFriendData)
+
+	// 6. C702 (relType=1) deletes friendship and sends S1902 + S1911 to both sides.
+	w = protocol.NewWriter(32)
+	w.WritePString(bob.charUUID)
+	w.WriteI32(protocol.RelationTypeAttention)
+	sendGatePayload(t, alice, protocol.MsgCRelationDelete, w.Bytes())
+	aliceDelFrames := readTCPFramesUntil(t, alice.gateConn, &alice.gateDec, protocol.MsgSRelationDelete)
+	bobDelFrames := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSRelationDelete)
+	var aliceSaw1911, bobSaw1911 bool
+	for _, f := range aliceDelFrames {
+		if f.MsgID == protocol.MsgSRemoveSocialRelation {
+			aliceSaw1911 = true
+		}
+	}
+	for _, f := range bobDelFrames {
+		if f.MsgID == protocol.MsgSRemoveSocialRelation {
+			bobSaw1911 = true
+		}
+	}
+	if !aliceSaw1911 || !bobSaw1911 {
+		t.Fatalf("expected both sides to receive S1911 on C702 relType=1, got alice=%v bob=%v", aliceSaw1911, bobSaw1911)
+	}
+
+	// 7. C701 (relType=1) routes to RequestAddFriend and notifies receiver.
+	w = protocol.NewWriter(32)
+	w.WritePString(bob.name)
+	w.WriteI32(protocol.RelationTypeAttention)
+	sendGatePayload(t, alice, protocol.MsgCRelationAdd, w.Bytes())
+	readTCPFramesUntil(t, alice.chatConn, &alice.chatDec, protocol.MsgSNotifyApplyFriendResult)
+	readTCPFramesUntil(t, bob.chatConn, &bob.chatDec, protocol.MsgSNotifyFriendApplyCount)
+	bobC701Tip := readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSTip)
+	if tip := decodeTipText(t, findFrameByID(t, bobC701Tip, protocol.MsgSTip).Payload); !strings.Contains(tip, alice.name) {
+		t.Fatalf("expected C701(relType=1) GATE tip to mention %q, got %q", alice.name, tip)
+	}
+
+	// 8. Receiver sends /tuchoi on CHAT -> clears pending apply, sends S10003(0) + GATE MsgSTip.
+	bob.sendChat(protocol.ChatChannelNormal, "", "/tuchoi")
+	bobRejectChat := readTCPFramesUntil(t, bob.chatConn, &bob.chatDec, protocol.MsgSNotifyFriendApplyCount)
+	if got := findFrameByID(t, bobRejectChat, protocol.MsgSNotifyFriendApplyCount).Payload[0]; got != 0 {
+		t.Fatalf("Bob apply count after /tuchoi = %d, want 0", got)
+	}
+	readTCPFramesUntil(t, bob.gateConn, &bob.gateDec, protocol.MsgSTip)
 }

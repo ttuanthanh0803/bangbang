@@ -133,6 +133,9 @@ func TestQuestLifecycleAndDailyChest(t *testing.T) {
 	if r1["ok"] != true || int(r1["daily_fizz"].(float64)) != 10 {
 		t.Fatalf("expected daily_fizz=10, got %v", r1)
 	}
+	if !hasMsgID(t, c1.Frames, protocol.MsgSNotifyCompleteQuest) || !hasMsgID(t, c1.Frames, protocol.MsgSNotifyQuestList) {
+		t.Fatalf("expected 1253 and 1250 after Quest V1 claim, got %d frames", len(c1.Frames))
+	}
 
 	// Duplicate claim must fail
 	dup := quest.HandleQuestV1(ctx, pool, cat, clk, prof.ProfileID, wrapQuestPayload(t, map[string]any{
@@ -186,5 +189,132 @@ func TestQuestLifecycleAndDailyChest(t *testing.T) {
 	nativeClaim := quest.ClaimNativeQuest(ctx, pool, cat, clk, prof.ProfileID, 1003, false)
 	if !hasMsgID(t, nativeClaim, protocol.MsgSNotifyCompleteQuest) || !hasMsgID(t, nativeClaim, protocol.MsgSNotifyQuestList) {
 		t.Fatalf("expected 1253 and 1250 after ClaimNativeQuest, got %d frames", len(nativeClaim))
+	}
+}
+
+func TestHardPvEMapClearQuestCompletesFromHardMapsJSON(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := pgtest.OpenTestDB(t)
+	dataDir := filepath.Join("..", "..", "..", "..", "data")
+	cat, err := gamedata.Load(dataDir)
+	if err != nil {
+		t.Fatalf("load gamedata: %v", err)
+	}
+	clk := clock.NewFake(time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC))
+
+	q := sqlcdb.New(pool)
+	if _, err := q.CreateUser(ctx, sqlcdb.CreateUserParams{
+		Username:     "quest_hard_pve_tester",
+		PasswordHash: "hash",
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	pid, err := q.NextProfileID(ctx)
+	if err != nil {
+		t.Fatalf("NextProfileID: %v", err)
+	}
+	prof, err := q.CreateProfile(ctx, sqlcdb.CreateProfileParams{
+		ProfileID:        pid,
+		Username:         "quest_hard_pve_tester",
+		CharUuid:         "char-quest-hard-1",
+		Name:             "QuestHardTester",
+		Level:            10,
+		Sex:              1,
+		Avatar:           2801001,
+		InventorySlots:   48,
+		SelectedTankUuid: "tank-1",
+		Gold:             0,
+		Silver:           0,
+	})
+	if err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+
+	// Mark pre-quest 8201 (normal map 211) as claimed, and record hard-mode clear for map 211 (hard ID 5211).
+	// Notice maps_json has NO clear for normal map 211 so we also verify hard_maps_json does not pollute normal map 211.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO quest_progress (profile_id, quest_id, period_key, progress, completed_at_sec, claimed_at_sec)
+		VALUES ($1, 8201, '', 1, 1000, 1000)
+	`, prof.ProfileID); err != nil {
+		t.Fatalf("insert pre-quest 8201: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO pve_progress (profile_id, clears, best_grade, maps_json, hard_maps_json, last_run)
+		VALUES ($1, 1, 7, '{}'::jsonb, '{"211":{"clears":1,"best_grade":7}}'::jsonb, 'run-1')
+	`, prof.ProfileID); err != nil {
+		t.Fatalf("insert pve_progress: %v", err)
+	}
+
+	res := quest.HandleQuestV1(ctx, pool, cat, clk, prof.ProfileID, wrapQuestPayload(t, map[string]any{
+		"v": 1, "request_id": "hard1", "action": "list",
+	}), false)
+	reply := decodeQuestReply(t, res.Frames)
+	if reply["ok"] != true {
+		t.Fatalf("quest list failed: %v", reply)
+	}
+	quests, _ := reply["quests"].([]any)
+	var found8211 bool
+	for _, raw := range quests {
+		qm, _ := raw.(map[string]any)
+		if int(qm["id"].(float64)) == 8211 {
+			found8211 = true
+			if qm["status"] != "claimable" || int(qm["progress"].(float64)) != 1 {
+				t.Fatalf("quest 8211 = %v, want status=claimable progress=1", qm)
+			}
+		}
+	}
+	if !found8211 {
+		t.Fatalf("quest 8211 not found in quest list")
+	}
+
+	// If pre-quest 8201 was NOT claimed and maps_json is empty, clearing hard 211 must not mark normal 211 as cleared.
+	if _, err := pool.Exec(ctx, `DELETE FROM quest_progress WHERE profile_id = $1 AND quest_id = 8201`, prof.ProfileID); err != nil {
+		t.Fatalf("delete 8201: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO quest_progress (profile_id, quest_id, period_key, progress, completed_at_sec, claimed_at_sec)
+		VALUES ($1, 8104, '', 1, 1000, 1000)
+	`, prof.ProfileID); err != nil {
+		t.Fatalf("insert 8104: %v", err)
+	}
+	res2 := quest.HandleQuestV1(ctx, pool, cat, clk, prof.ProfileID, wrapQuestPayload(t, map[string]any{
+		"v": 1, "request_id": "hard2", "action": "list",
+	}), false)
+	reply2 := decodeQuestReply(t, res2.Frames)
+	quests2, _ := reply2["quests"].([]any)
+	for _, raw := range quests2 {
+		qm, _ := raw.(map[string]any)
+		if int(qm["id"].(float64)) == 8201 {
+			if qm["status"] != "active" || int(qm["progress"].(float64)) != 0 {
+				t.Fatalf("quest 8201 (normal 211) = %v, want status=active progress=0", qm)
+			}
+		}
+	}
+}
+
+func TestBuildCatalogIncludesCheckType46PvEMapsOnly(t *testing.T) {
+	dataDir := filepath.Join("..", "..", "..", "..", "data")
+	cat, err := gamedata.Load(dataDir)
+	if err != nil {
+		t.Fatalf("load gamedata: %v", err)
+	}
+	qCat := quest.BuildCatalog(cat)
+
+	want := map[int]int{
+		8501: 301,
+		8502: 302,
+		8503: 303,
+	}
+	for qid, wantMap := range want {
+		tpl, ok := qCat.ByID[qid]
+		if !ok {
+			t.Fatalf("expected quest %d in catalog", qid)
+		}
+		if tpl.CheckKind != quest.CheckPvEMapClear || tpl.CheckParam != wantMap {
+			t.Fatalf("quest %d = (%s, %d), want (%s, %d)", qid, tpl.CheckKind, tpl.CheckParam, quest.CheckPvEMapClear, wantMap)
+		}
+	}
+	if _, ok := qCat.ByID[3702]; ok {
+		t.Fatalf("did not expect unsupported special dungeon quest 3702 in catalog")
 	}
 }

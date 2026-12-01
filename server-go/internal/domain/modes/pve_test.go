@@ -354,3 +354,60 @@ func TestPvERewardDropsAndSettlementPackets(t *testing.T) {
 		t.Fatalf("S1707 golden mismatch:\n got: %x\nwant: %x", pkt1707, want1707)
 	}
 }
+
+func TestTeamPvECitiesResolveAndUnlockPacket(t *testing.T) {
+	cases := []struct {
+		req      int
+		wantMap  int
+		wantDiff int
+		wantLvl  int
+	}{
+		{13101, 303, 0, 1},
+		{14101, 303, 1, 1},
+		{23101, 306, 0, 2},
+		{24101, 306, 1, 2},
+		{33101, 506, 0, 3},
+		{34101, 506, 1, 3},
+	}
+	for _, tc := range cases {
+		canon, diff, err := modes.ResolvePvERequest(tc.req)
+		if err != nil || canon != tc.wantMap || diff != tc.wantDiff {
+			t.Fatalf("ResolvePvERequest(%d) = (%d, %d, %v), want (%d, %d, nil)", tc.req, canon, diff, err, tc.wantMap, tc.wantDiff)
+		}
+		lvl, isHero := modes.TeamPvEMinLevel(tc.req)
+		if !isHero || lvl != tc.wantLvl {
+			t.Fatalf("TeamPvEMinLevel(%d) = (%d, %v), want (%d, true)", tc.req, lvl, isHero, tc.wantLvl)
+		}
+	}
+
+	prog := modes.PvEProgress{Maps: map[int]modes.PvEMapProgress{}}
+	checkCityFlags := func(teamOpen bool, teamLevel int, want [3]uint32) {
+		t.Helper()
+		mid, body := modes.CityBodyPacketWithTeamPvE(prog, teamOpen, teamLevel)
+		if mid != 1303 {
+			t.Fatalf("mid = %d, want 1303", mid)
+		}
+		cnt := int(binary.LittleEndian.Uint16(body[0:2]))
+		if cnt != 52 {
+			t.Fatalf("city count = %d, want 52", cnt)
+		}
+		got := make(map[uint32]uint32)
+		for i := 0; i < cnt; i++ {
+			off := 2 + i*18
+			cid := binary.LittleEndian.Uint32(body[off : off+4])
+			flags := binary.LittleEndian.Uint32(body[off+4 : off+8])
+			got[cid] = flags
+		}
+		cityIDs := [3]uint32{30701, 40701, 50701}
+		for i, cid := range cityIDs {
+			if got[cid] != want[i] {
+				t.Fatalf("open=%v lvl=%d city %d flags=%d, want %d", teamOpen, teamLevel, cid, got[cid], want[i])
+			}
+		}
+	}
+
+	checkCityFlags(false, 3, [3]uint32{0, 0, 0})
+	checkCityFlags(true, 1, [3]uint32{15, 0, 0})
+	checkCityFlags(true, 2, [3]uint32{15, 15, 0})
+	checkCityFlags(true, 3, [3]uint32{15, 15, 15})
+}

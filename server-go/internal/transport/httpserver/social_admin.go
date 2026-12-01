@@ -203,20 +203,28 @@ func handleGuildHTTP(w http.ResponseWriter, r *http.Request, pool *pgxpool.Pool,
 			return
 		}
 		byLevel := qs.Get("s") == "" || qs.Get("s") == "level"
-		if byLevel {
-			sort.SliceStable(teams, func(i, j int) bool {
+		sort.SliceStable(teams, func(i, j int) bool {
+			if byLevel {
 				if teams[i].Level != teams[j].Level {
 					return teams[i].Level > teams[j].Level
 				}
 				return teams[i].ID < teams[j].ID
-			})
-		}
+			}
+			if teams[i].Glory != teams[j].Glory {
+				return teams[i].Glory > teams[j].Glory
+			}
+			if teams[i].Merit != teams[j].Merit {
+				return teams[i].Merit > teams[j].Merit
+			}
+			if teams[i].Level != teams[j].Level {
+				return teams[i].Level > teams[j].Level
+			}
+			return teams[i].ID < teams[j].ID
+		})
 		rows := make([]map[string]any, 0, len(teams))
 		for idx, t := range teams {
 			row := buildTeamRow(ctx, q, t)
-			if byLevel {
-				row["rank"] = idx + 1
-			}
+			row["rank"] = idx + 1
 			rows = append(rows, row)
 		}
 		start := min((page-1)*size, len(rows))

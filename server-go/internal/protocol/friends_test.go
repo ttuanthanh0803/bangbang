@@ -105,6 +105,7 @@ func TestFriendResponseEncoders(t *testing.T) {
 		{"S1900", protocol.EncodeNotifyRelationInit([]protocol.RelationFriendWire{{FriendUUID: "cu-1", FriendFlag: 1}}, []string{"cu-9"}), protocol.MsgSRelationInit},
 		{"S1903", protocol.EncodeNotifyAddRelationInfo(protocol.RelationTypeBlack, buddy), protocol.MsgSRelationAdd},
 		{"S1902", protocol.EncodeNotifyDeleteRelation("cu-9", protocol.RelationTypeBlack), protocol.MsgSRelationDelete},
+		{"S1509", protocol.EncodeUpdateBuddyBrief(buddy), protocol.MsgSUpdateBuddyBrief},
 		{"S1716", protocol.EncodeNotifyCharState(protocol.CharStateWire{
 			TargetUUID: "cu-42",
 			State:      2,

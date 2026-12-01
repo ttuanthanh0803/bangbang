@@ -2588,7 +2588,7 @@ func NewFullPvENpcBehavior(
 		flying = true
 	}
 	switch templateID {
-	case 224, 265, 409, 414, 415, 605, 610, 612, 613, 632, 410, 411, 419, 420:
+	case 224, 265, 409, 414, 415, 416, 605, 610, 612, 613, 632, 410, 411, 419, 420:
 		stationary = true
 	}
 
@@ -2600,7 +2600,7 @@ func NewFullPvENpcBehavior(
 			hostage = true
 		}
 		flying = templateID == 311 || templateID == 312 || templateID == 313 || templateID == 1436
-		stationary = spdInt <= 0 || hostage
+		stationary = spdInt <= 0 || hostage || templateID == 1416
 	} else if ch == 4 {
 		switch templateID {
 		case 1350, 1351, 1353, 2612, 2613, 2673, 2676:
@@ -3083,8 +3083,8 @@ func (c *Chapter1To5Controller) schedule(a *arena.Arena, rec PvESpawnRecord, now
 	c.ActiveRules[rec.Index] = true
 	for n, tpl := range rec.Templates {
 		if (c.Chapter == 1 && tpl == 255) ||
-			(c.Chapter == 2 && (tpl == 416 || tpl == 440)) ||
-			(c.Chapter == 3 && (tpl == 1416 || tpl == 1440)) ||
+			(c.Chapter == 2 && tpl == 440) ||
+			(c.Chapter == 3 && tpl == 1440) ||
 			(c.Chapter == 4 && tpl == 2613) ||
 			(c.Chapter == 5 && tpl == 578) {
 			continue
@@ -3307,12 +3307,113 @@ func (c *Chapter1To5Controller) enterStage(a *arena.Arena, wave int, nowMS int64
 	}
 }
 
+func pveSwitchEndPosition(md *PvEMapData, rec PvESpawnRecord) geometry.IntPoint {
+	pos := geometry.IntPoint{X: rec.Position[0], Y: rec.Position[1]}
+	if md == nil {
+		return pos
+	}
+	var graph *PvELogicGroup
+	for i := range md.PvELogics {
+		if md.PvELogics[i].ID == rec.Logic {
+			graph = &md.PvELogics[i]
+			break
+		}
+	}
+	if graph == nil {
+		return pos
+	}
+	visited := map[int]bool{rec.Point: true}
+	cur := rec.Point
+	for {
+		var node *PvELogicNode
+		for i := range graph.Points {
+			if graph.Points[i].ID == cur {
+				node = &graph.Points[i]
+				break
+			}
+		}
+		if node == nil || len(node.Next) == 0 {
+			break
+		}
+		nxt := 0
+		for _, cand := range node.Next {
+			if !visited[cand] {
+				nxt = cand
+				break
+			}
+		}
+		if nxt == 0 {
+			break
+		}
+		visited[nxt] = true
+		for i := range md.PvEPaths {
+			e := &md.PvEPaths[i]
+			if len(e.Points) == 0 {
+				continue
+			}
+			if e.Ends[0] == cur && e.Ends[1] == nxt {
+				last := e.Points[len(e.Points)-1]
+				pos = geometry.IntPoint{X: last[0], Y: last[1]}
+				break
+			}
+			if e.Ends[1] == cur && e.Ends[0] == nxt {
+				first := e.Points[0]
+				pos = geometry.IntPoint{X: first[0], Y: first[1]}
+				break
+			}
+		}
+		cur = nxt
+	}
+	return pos
+}
+
+func (c *Chapter1To5Controller) switchDoorForPoint(mapID, point int) (int, bool) {
+	if c.Chapter == 2 {
+		door, ok := ch2Switches[mapID][point]
+		return door, ok
+	}
+	if c.Chapter == 3 && mapID == 406 && point == 51 {
+		return 48, true
+	}
+	return 0, false
+}
+
+func (c *Chapter1To5Controller) openSwitchDoor(a *arena.Arena, door int) {
+	if c.OpenDoors[door] {
+		return
+	}
+	c.OpenDoors[door] = true
+	arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
+	for _, act := range a.ActorsInOrder() {
+		if beh, ok := act.Behavior.(*FullPvENpcBehavior); ok && act.Alive &&
+			(beh.TemplateID == 414 || beh.TemplateID == 415 || beh.TemplateID == 1414) && beh.Point == door {
+			c.removeActor(a, act)
+		}
+	}
+	rem := make([]*PvEChapterSpawnEvent, 0, len(c.Spawns))
+	for _, s := range c.Spawns {
+		if !((s.Template == 414 || s.Template == 415 || s.Template == 1414) &&
+			s.Rule >= 0 && s.Rule < len(c.MapData.PvESpawns) && c.MapData.PvESpawns[s.Rule].Point == door) {
+			rem = append(rem, s)
+		}
+	}
+	c.Spawns = rem
+}
+
 func (c *Chapter1To5Controller) spawnEvent(a *arena.Arena, ev *PvEChapterSpawnEvent, nowMS int64) {
 	if ev.Rule < 0 || ev.Rule >= len(c.MapData.PvESpawns) {
 		return
 	}
 	rec := c.MapData.PvESpawns[ev.Rule]
 	tpl := ev.Template
+	if (tpl == 414 || tpl == 415 || tpl == 1414) && c.OpenDoors[rec.Point] {
+		return
+	}
+	if (c.Chapter == 2 && tpl == 416) || (c.Chapter == 3 && tpl == 1416) {
+		if door, ok := c.switchDoorForPoint(a.MapID, rec.Point); ok && c.OpenDoors[door] {
+			return
+		}
+	}
 	camp := rec.Camp
 	if c.Chapter == 1 && (tpl == 265 || tpl == 266 || tpl == 261 || tpl == 263 || tpl == 264) {
 		camp = 1
@@ -3322,6 +3423,9 @@ func (c *Chapter1To5Controller) spawnEvent(a *arena.Arena, ev *PvEChapterSpawnEv
 		unscored = ev.Loop || tpl == 265 || tpl == 266 || tpl == 261 || tpl == 263 || tpl == 264
 	}
 	pos := geometry.IntPoint{X: rec.Position[0], Y: rec.Position[1]}
+	if (c.Chapter == 2 && tpl == 416) || (c.Chapter == 3 && tpl == 1416) {
+		pos = pveSwitchEndPosition(c.MapData, rec)
+	}
 	if c.Chapter == 2 && a.MapID == 213 && tpl == 631 && rec.Point == 4 &&
 		pos == (geometry.IntPoint{X: 1188, Y: 2436}) && a.Map != nil &&
 		!a.Map.CanWalkTo(geometry.Point{X: 1188, Y: 2436}) &&
@@ -3428,6 +3532,11 @@ func (c *Chapter1To5Controller) OnNPCDeath(a *arena.Arena, victim *arena.TankAct
 			c.BossDead = true
 		}
 	case 2:
+		if tpl == 416 {
+			if door, ok := c.switchDoorForPoint(a.MapID, rec.Point); ok {
+				c.openSwitchDoor(a, door)
+			}
+		}
 		if tpl == ch2Bosses[a.MapID] {
 			c.BossKills++
 			need := 1
@@ -3439,6 +3548,11 @@ func (c *Chapter1To5Controller) OnNPCDeath(a *arena.Arena, victim *arena.TankAct
 			}
 		}
 	case 3:
+		if tpl == 1416 {
+			if door, ok := c.switchDoorForPoint(a.MapID, rec.Point); ok {
+				c.openSwitchDoor(a, door)
+			}
+		}
 		if goals, ok := ch3Goals[a.MapID]; ok {
 			if _, inGoal := goals[tpl]; inGoal && !beh.PvELoop {
 				c.GoalKills[tpl]++
@@ -3787,49 +3901,6 @@ func (c *Chapter1To5Controller) tickMechanisms(a *arena.Arena, player *arena.Tan
 	if !present {
 		return
 	}
-	if c.Chapter == 2 {
-		for pt, door := range ch2Switches[a.MapID] {
-			if c.OpenDoors[door] {
-				continue
-			}
-			for _, rec := range c.MapData.PvESpawns {
-				if rec.Point != pt {
-					continue
-				}
-				has416 := false
-				for _, t := range rec.Templates {
-					if t == 416 {
-						has416 = true
-						break
-					}
-				}
-				if !has416 {
-					continue
-				}
-				rad := 72.0
-				if (a.MapID == 402 && pt == 67) || (a.MapID == 403 && pt == 68) {
-					rad = 96.0
-				}
-				if math.Hypot(pPos.X-float64(rec.Position[0]), pPos.Y-float64(rec.Position[1])) <= rad {
-					c.OpenDoors[door] = true
-					arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
-					for _, act := range a.ActorsInOrder() {
-						if beh, ok := act.Behavior.(*FullPvENpcBehavior); ok && act.Alive &&
-							(beh.TemplateID == 414 || beh.TemplateID == 415) && beh.Point == door {
-							c.removeActor(a, act)
-						}
-					}
-					rem := make([]*PvEChapterSpawnEvent, 0, len(c.Spawns))
-					for _, s := range c.Spawns {
-						if !((s.Template == 414 || s.Template == 415) && c.MapData.PvESpawns[s.Rule].Point == door) {
-							rem = append(rem, s)
-						}
-					}
-					c.Spawns = rem
-				}
-			}
-		}
-	}
 	if c.Chapter == 3 && a.MapID == 405 && c.Stage == 2 {
 		for _, pt := range []int{14, 15} {
 			if c.ClaimedGuns[pt] {
@@ -3879,34 +3950,6 @@ func (c *Chapter1To5Controller) tickMechanisms(a *arena.Arena, player *arena.Tan
 					c.ClaimedGuns[pt] = true
 					c.schedule(a, rec, nowMS, nil, nil, true)
 				}
-			}
-		}
-	}
-	if c.Chapter == 3 && a.MapID == 406 && !c.OpenDoors[48] {
-		for _, rec := range c.MapData.PvESpawns {
-			has1416 := false
-			for _, t := range rec.Templates {
-				if t == 1416 {
-					has1416 = true
-					break
-				}
-			}
-			if has1416 && math.Hypot(pPos.X-float64(rec.Position[0]), pPos.Y-float64(rec.Position[1])) <= 96 {
-				c.OpenDoors[48] = true
-				arena.RebuildMapGeometry(a, c.openedBarrierRects(a)...)
-				for _, act := range a.ActorsInOrder() {
-					if act.Alive && act.NPCTemplateID == 1414 {
-						c.removeActor(a, act)
-					}
-				}
-				rem := make([]*PvEChapterSpawnEvent, 0, len(c.Spawns))
-				for _, s := range c.Spawns {
-					if s.Template != 1414 {
-						rem = append(rem, s)
-					}
-				}
-				c.Spawns = rem
-				break
 			}
 		}
 	}

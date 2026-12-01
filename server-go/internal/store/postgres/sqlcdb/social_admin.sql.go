@@ -114,7 +114,7 @@ INSERT INTO guild_teams (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8
 )
-RETURNING id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit
+RETURNING id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit, ext_flag, pve_flag_day
 `
 
 type CreateGuildTeamParams struct {
@@ -151,6 +151,8 @@ func (q *Queries) CreateGuildTeam(ctx context.Context, arg CreateGuildTeamParams
 		&i.Coin,
 		&i.Glory,
 		&i.Merit,
+		&i.ExtFlag,
+		&i.PveFlagDay,
 	)
 	return i, err
 }
@@ -401,7 +403,7 @@ func (q *Queries) GetGuildRequest(ctx context.Context, arg GetGuildRequestParams
 }
 
 const getGuildTeamByID = `-- name: GetGuildTeamByID :one
-SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit FROM guild_teams WHERE id = $1
+SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit, ext_flag, pve_flag_day FROM guild_teams WHERE id = $1
 `
 
 func (q *Queries) GetGuildTeamByID(ctx context.Context, id int64) (GuildTeam, error) {
@@ -417,6 +419,8 @@ func (q *Queries) GetGuildTeamByID(ctx context.Context, id int64) (GuildTeam, er
 		&i.Coin,
 		&i.Glory,
 		&i.Merit,
+		&i.ExtFlag,
+		&i.PveFlagDay,
 	)
 	return i, err
 }
@@ -735,7 +739,7 @@ func (q *Queries) InsertPlayerMail(ctx context.Context, arg InsertPlayerMailPara
 }
 
 const listAllGuildTeams = `-- name: ListAllGuildTeams :many
-SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit FROM guild_teams ORDER BY id ASC
+SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit, ext_flag, pve_flag_day FROM guild_teams ORDER BY id ASC
 `
 
 func (q *Queries) ListAllGuildTeams(ctx context.Context) ([]GuildTeam, error) {
@@ -757,6 +761,8 @@ func (q *Queries) ListAllGuildTeams(ctx context.Context) ([]GuildTeam, error) {
 			&i.Coin,
 			&i.Glory,
 			&i.Merit,
+			&i.ExtFlag,
+			&i.PveFlagDay,
 		); err != nil {
 			return nil, err
 		}
@@ -1002,7 +1008,7 @@ func (q *Queries) ListGuildMembersByTeam(ctx context.Context, teamID int64) ([]G
 }
 
 const listGuildTeamsByGuild = `-- name: ListGuildTeamsByGuild :many
-SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit FROM guild_teams WHERE guild_id = $1 ORDER BY id ASC
+SELECT id, guild_id, name, leader_profile_id, created_at_sec, level, coin, glory, merit, ext_flag, pve_flag_day FROM guild_teams WHERE guild_id = $1 ORDER BY id ASC
 `
 
 func (q *Queries) ListGuildTeamsByGuild(ctx context.Context, guildID int64) ([]GuildTeam, error) {
@@ -1024,6 +1030,8 @@ func (q *Queries) ListGuildTeamsByGuild(ctx context.Context, guildID int64) ([]G
 			&i.Coin,
 			&i.Glory,
 			&i.Merit,
+			&i.ExtFlag,
+			&i.PveFlagDay,
 		); err != nil {
 			return nil, err
 		}
@@ -1428,6 +1436,29 @@ func (q *Queries) UpdateGuildTeam(ctx context.Context, arg UpdateGuildTeamParams
 		arg.Coin,
 		arg.Glory,
 		arg.Merit,
+	)
+	return err
+}
+
+const updateGuildTeamPvEFlag = `-- name: UpdateGuildTeamPvEFlag :exec
+UPDATE guild_teams
+SET coin = $2, ext_flag = $3, pve_flag_day = $4
+WHERE id = $1
+`
+
+type UpdateGuildTeamPvEFlagParams struct {
+	ID         int64  `json:"id"`
+	Coin       int64  `json:"coin"`
+	ExtFlag    int32  `json:"ext_flag"`
+	PveFlagDay string `json:"pve_flag_day"`
+}
+
+func (q *Queries) UpdateGuildTeamPvEFlag(ctx context.Context, arg UpdateGuildTeamPvEFlagParams) error {
+	_, err := q.db.Exec(ctx, updateGuildTeamPvEFlag,
+		arg.ID,
+		arg.Coin,
+		arg.ExtFlag,
+		arg.PveFlagDay,
 	)
 	return err
 }

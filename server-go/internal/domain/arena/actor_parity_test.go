@@ -615,3 +615,33 @@ func TestActorCleanseObserverWorldBossBeamAndEmergencyReactor(t *testing.T) {
 		t.Fatalf("expected Damage resolution to trigger EmergencyCheck on EmergencyReactor")
 	}
 }
+
+func TestActorParityRemoveBuffByTemplateCleansUpDependentsWhenParentAbsent(t *testing.T) {
+	cat := loadTestCatalog(t)
+	bm := loadMap101(t, cat)
+	fc := clock.NewFake(time.UnixMilli(1000))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "remove-dependent-fallback", SceneID: 1, MapID: 101, Map: bm, Catalog: cat, Clock: fc,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	stats, _ := cat.TankStats(10000001, 1, 0)
+	a1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, TankID: 10000001, Camp: 1, Position: geometry.IntPoint{X: 444, Y: 612}, Stats: stats,
+	})
+	ar.AddActor(a1, 1000)
+
+	a1.MapShieldHits = 3
+	a1.RemoveBuffByTemplate(ar, 30101, 1000)
+	if a1.MapShieldHits != 0 {
+		t.Fatalf("expected MapShieldHits reset to 0 when 30101 removed while absent, got %d", a1.MapShieldHits)
+	}
+
+	a1.ApplyBuff(ar, arena.BuffSpec{TemplateID: 30108, SourceID: 1, DurationMS: 5000, HasDuration: true}, 1000)
+	a1.ApplyBuff(ar, arena.BuffSpec{TemplateID: 30109, SourceID: 1, DurationMS: 5000, HasDuration: true}, 1000)
+	a1.RemoveBuffByTemplate(ar, 30102, 1000)
+	if a1.HasBuff(30108, 1000) || a1.HasBuff(30109, 1000) {
+		t.Fatalf("expected dependent buffs 30108/30109 removed when 30102 removed while absent")
+	}
+}

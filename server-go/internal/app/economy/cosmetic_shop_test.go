@@ -615,6 +615,179 @@ func TestCosmeticShopParity(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("OpenBrightStone3000153Batch", func(t *testing.T) {
+		p := seedProfileForEconomy(t, ctx, pool, "player_bright_stone", 0, 1000, 0)
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "bright-stone-uuid-75",
+			TemplateID: 3000153,
+			ExtFlag:    1,
+			Count:      75,
+			SlotNo:     11,
+		})
+
+		res := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 11, 75), false)
+		if res.ErrorMsg != "" {
+			t.Fatalf("open 3000153 failed: %s", res.ErrorMsg)
+		}
+
+		itemsAfter, _ := q.ListInventoryItemsByProfile(ctx, p.ProfileID)
+		var crystalTotal int32
+		for _, it := range itemsAfter {
+			if it.Uuid == "bright-stone-uuid-75" {
+				t.Fatalf("expected all 75 Đá Bright to be consumed, remaining count=%d", it.Count)
+			}
+			if it.Container == 3 && (it.TemplateID == 3000147 || it.TemplateID == 3000148) {
+				crystalTotal += it.Count
+			}
+		}
+		if crystalTotal != 75 {
+			t.Fatalf("expected 75 total crystals (3000147 + 3000148), got %d", crystalTotal)
+		}
+	})
+
+	t.Run("UsePreviouslyUnsupportedItems", func(t *testing.T) {
+		p := seedProfileForEconomy(t, ctx, pool, "player_all_usable_items", 0, 1000, 0)
+
+		// 1. nType=44 Guild Contribution Card (2700004): requires guild membership.
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "guild-card-2700004",
+			TemplateID: 2700004,
+			ExtFlag:    1,
+			Count:      2,
+			SlotNo:     0,
+		})
+		resNoGuild := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 0, 1), false)
+		if !strings.Contains(resNoGuild.ErrorMsg, "Bạn chưa tham gia Guild") {
+			t.Fatalf("expected guild required error, got %q", resNoGuild.ErrorMsg)
+		}
+
+		// Create guild and use 2x 2700004 -> +20000 guild coin & merit.
+		g, err := q.CreateGuild(ctx, sqlcdb.CreateGuildParams{
+			Name:            "TestGuildItems",
+			Level:           1,
+			Coin:            1000,
+			LeaderProfileID: p.ProfileID,
+			ResearchJson:    []byte("{}"),
+		})
+		if err != nil {
+			t.Fatalf("CreateGuild: %v", err)
+		}
+		gt, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+			GuildID:         g.ID,
+			Name:            "Team1",
+			LeaderProfileID: p.ProfileID,
+			Level:           1,
+		})
+		if err != nil {
+			t.Fatalf("CreateGuildTeam: %v", err)
+		}
+		if err := q.UpsertGuildMember(ctx, sqlcdb.UpsertGuildMemberParams{
+			ProfileID: p.ProfileID,
+			GuildID:   g.ID,
+			TeamID:    gt.ID,
+		}); err != nil {
+			t.Fatalf("UpsertGuildMember: %v", err)
+		}
+		resGuild := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 0, 0), false)
+		if resGuild.ErrorMsg != "" {
+			t.Fatalf("use 2700004 in guild failed: %s", resGuild.ErrorMsg)
+		}
+		gAfter, _ := q.GetGuildByID(ctx, g.ID)
+		mAfter, _ := q.GetGuildMemberByProfile(ctx, p.ProfileID)
+		if gAfter.Coin != 21000 || mAfter.Merit != 20000 || mAfter.AllMerit != 20000 {
+			t.Fatalf("unexpected guild totals after 2x 2700004: coin=%d merit=%d all_merit=%d", gAfter.Coin, mAfter.Merit, mAfter.AllMerit)
+		}
+
+		// 2. Non-VN nType=69 egg (2003065), nType=27 tank egg (2003067), random boxes (2001512, 2004155, 3000152),
+		// voucher card nType=51 (2004279), EXP card nType=25 (2500003).
+		testItems := []struct {
+			uuid string
+			tid  int32
+			slot int16
+		}{
+			{"egg-2003065", 2003065, 1},
+			{"egg-2003067", 2003067, 2},
+			{"box-2001512", 2001512, 3},
+			{"box-2004155", 2004155, 4},
+			{"mat-3000152", 3000152, 5},
+			{"voucher-2004279", 2004279, 6},
+			{"exp-2500003", 2500003, 7},
+		}
+		for _, ti := range testItems {
+			_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+				ProfileID:  p.ProfileID,
+				Container:  2,
+				Uuid:       ti.uuid,
+				TemplateID: ti.tid,
+				ExtFlag:    1,
+				Count:      1,
+				SlotNo:     ti.slot,
+			})
+			r := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, ti.slot, 1), false)
+			if r.ErrorMsg != "" {
+				t.Fatalf("use item %d (%s) failed: %s", ti.tid, ti.uuid, r.ErrorMsg)
+			}
+		}
+
+		pAfter, _ := q.GetProfileByID(ctx, p.ProfileID)
+		if pAfter.Voucher < 500 {
+			t.Fatalf("expected voucher >= 500 after 2004279, got %d", pAfter.Voucher)
+		}
+		if pAfter.Exp < 200 && pAfter.Level <= 10 {
+			t.Fatalf("expected exp >= 200 or level up after 2500003, got level=%d exp=%d", pAfter.Level, pAfter.Exp)
+		}
+
+		// 3. Hammer-gated item (3000257 Áo Xanh requires 3000156 Búa Vạn Năng).
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "mat-3000257",
+			TemplateID: 3000257,
+			ExtFlag:    1,
+			Count:      1,
+			SlotNo:     8,
+		})
+		resNoHammer := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 8, 1), false)
+		if !strings.Contains(resNoHammer.ErrorMsg, "Cần có") {
+			t.Fatalf("expected missing hammer error, got %q", resNoHammer.ErrorMsg)
+		}
+		_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+			ProfileID:  p.ProfileID,
+			Container:  2,
+			Uuid:       "hammer-3000156",
+			TemplateID: 3000156,
+			ExtFlag:    1,
+			Count:      1,
+			SlotNo:     9,
+		})
+		resWithHammer := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, 8, 1), false)
+		if resWithHammer.ErrorMsg != "" {
+			t.Fatalf("smash 3000257 with hammer failed: %s", resWithHammer.ErrorMsg)
+		}
+
+		// 4. Verify Box Animal (2600078) and all Box Movie..Manga (2600075..2600082) + Roulette items resolve and open cleanly.
+		for idx, tid := range []int32{2600075, 2600076, 2600077, 2600078, 2600079, 2600080, 2600081, 2600082, 2001521, 2003004, 2009417, 2009418, 2009436, 2009437, 2009444, 2009445} {
+			slot := int16(10 + idx)
+			_ = q.InsertInventoryItem(ctx, sqlcdb.InsertInventoryItemParams{
+				ProfileID:  p.ProfileID,
+				Container:  2,
+				Uuid:       "box-extra-" + strconv.Itoa(int(tid)),
+				TemplateID: tid,
+				ExtFlag:    1,
+				Count:      1,
+				SlotNo:     slot,
+			})
+			rb := economy.ApplyCosmeticUse(ctx, pool, cat, p.ProfileID, p.CharUuid, encodeCosmeticUsePayloadWithCount(2, slot, 1), false)
+			if rb.ErrorMsg != "" {
+				t.Fatalf("open special box %d failed: %s", tid, rb.ErrorMsg)
+			}
+		}
+	})
 }
 
 func encodeCosmeticUsePayloadWithCount(container uint32, slot int16, count int32) []byte {

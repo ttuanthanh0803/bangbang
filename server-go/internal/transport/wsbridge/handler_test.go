@@ -828,4 +828,31 @@ func TestGuardBlowfishZeroPaddingToleration(t *testing.T) {
 			t.Fatalf("expected C%d with non-zero trailing byte to fail", mid)
 		}
 	}
+
+	// Roulette M8 messages: C161, C354, C355, C554.
+	w161 := protocol.NewWriter(5)
+	w161.WriteU32(14)
+	w161.WriteU8(1)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestRoulette, w161.Bytes())); err != nil {
+		t.Fatalf("expected C161 to be accepted, got: %v", err)
+	}
+	w161Bad := protocol.NewWriter(5)
+	w161Bad.WriteU32(99)
+	w161Bad.WriteU8(0)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestRoulette, w161Bad.Bytes())); err == nil {
+		t.Fatal("expected C161 with invalid rollType to fail")
+	}
+	wU32 := protocol.NewWriter(4)
+	wU32.WriteU32(2)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCOpenFuncNotifyUI, wU32.Bytes())); err != nil {
+		t.Fatalf("expected C354 to be accepted, got: %v", err)
+	}
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCCloseFuncNotifyUI, wU32.Bytes())); err != nil {
+		t.Fatalf("expected C355 to be accepted, got: %v", err)
+	}
+	w554 := protocol.NewWriter(4)
+	w554.WriteU32(13)
+	if _, err := gate().Feed(ctx, protocol.EncodeFrame(protocol.MsgCRequestRouletteAwardList, w554.Bytes())); err != nil {
+		t.Fatalf("expected C554 to be accepted, got: %v", err)
+	}
 }

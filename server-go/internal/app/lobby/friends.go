@@ -2,7 +2,10 @@ package lobby
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 
 	"github.com/bangbang/server-go/internal/app/economy"
 	"github.com/bangbang/server-go/internal/domain/ranked"
@@ -91,6 +94,10 @@ func (s *Service) broadcastFriendPresenceIfChanged(ctx context.Context, profileI
 	online, st, rt := s.friendPresence(profileID)
 	key := [3]uint8{boolToU8(online), st, rt}
 	s.connMu.Lock()
+	if s.peerSessions[profileID] == nil {
+		s.connMu.Unlock()
+		return
+	}
 	if s.lastPresence == nil {
 		s.lastPresence = make(map[int64][3]uint8)
 	}
@@ -104,15 +111,20 @@ func (s *Service) broadcastFriendPresenceIfChanged(ctx context.Context, profileI
 }
 
 func (s *Service) broadcastFriendPresence(ctx context.Context, profileID int64) {
-	if s.friendSvc == nil || s.chatSvc == nil {
+	if s.friendSvc == nil {
 		return
 	}
-	perFriend, err := s.friendSvc.NotifyPresenceChange(ctx, profileID)
-	if err != nil || len(perFriend) == 0 {
+	chatFrames, gateFrames, err := s.friendSvc.NotifyPresenceChangeDual(ctx, profileID)
+	if err != nil {
 		return
 	}
-	for fid, frames := range perFriend {
-		s.chatSvc.SendToProfile(fid, frames)
+	if s.chatSvc != nil {
+		for fid, frames := range chatFrames {
+			s.chatSvc.SendToProfile(fid, frames)
+		}
+	}
+	for fid, frames := range gateFrames {
+		s.sendGateFramesToProfile(nil, 0, fid, frames)
 	}
 }
 
@@ -245,7 +257,13 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 	case protocol.MsgCRequestAddFriend:
 		targetName, origin, err := protocol.DecodeRequestAddFriend(f.Payload)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C750 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C750 request add", slog.Int64("profile_id", profileID), slog.String("target", targetName), slog.Int("origin", int(origin)))
 		}
 		res, err := s.friendSvc.RequestAddFriend(ctx, profileID, targetName, origin)
 		if err != nil {
@@ -257,7 +275,13 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 	case protocol.MsgCApproveFriendApply:
 		approveUUID, err := protocol.DecodeApproveFriendApply(f.Payload)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C751 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C751 approve apply", slog.Int64("profile_id", profileID), slog.String("uuid", approveUUID))
 		}
 		res, err := s.friendSvc.ApproveFriendApply(ctx, profileID, approveUUID)
 		if err != nil {
@@ -267,6 +291,9 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 		return nil
 
 	case protocol.MsgCApproveAllFriendApply:
+		if s.logger != nil {
+			s.logger.Info("friend C752 approve all", slog.Int64("profile_id", profileID))
+		}
 		res, err := s.friendSvc.ApproveAllFriendApply(ctx, profileID)
 		if err != nil {
 			return err
@@ -277,7 +304,13 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 	case protocol.MsgCIgnoreFriendApply:
 		ignoreUUID, err := protocol.DecodeIgnoreFriendApply(f.Payload)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C753 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C753 ignore apply", slog.Int64("profile_id", profileID), slog.String("uuid", ignoreUUID))
 		}
 		res, err := s.friendSvc.IgnoreFriendApply(ctx, profileID, ignoreUUID)
 		if err != nil {
@@ -287,6 +320,9 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 		return nil
 
 	case protocol.MsgCIgnoreAllFriendApply:
+		if s.logger != nil {
+			s.logger.Info("friend C754 ignore all", slog.Int64("profile_id", profileID))
+		}
 		res, err := s.friendSvc.IgnoreAllFriendApply(ctx, profileID)
 		if err != nil {
 			return err
@@ -316,8 +352,17 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 
 	case protocol.MsgCDeleteSocialRelation:
 		relType, targetUUID, err := protocol.DecodeDeleteSocialRelation(f.Payload)
-		if err != nil || relType != protocol.SocialRelTypeFriend {
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C712 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if relType != protocol.SocialRelTypeFriend {
+			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C712 delete friend", slog.Int64("profile_id", profileID), slog.String("target_uuid", targetUUID))
 		}
 		res, err := s.friendSvc.DeleteFriend(ctx, profileID, targetUUID)
 		if err != nil {
@@ -329,7 +374,13 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 	case protocol.MsgCRelationAdd:
 		targetName, relType, err := protocol.DecodeRequestAddRelation(f.Payload)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C701 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C701 add relation", slog.Int64("profile_id", profileID), slog.String("target", targetName), slog.Int("rel_type", int(relType)))
 		}
 		res, err := s.friendSvc.AddRelation(ctx, profileID, targetName, relType)
 		if err != nil {
@@ -341,7 +392,13 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 	case protocol.MsgCRelationDelete:
 		targetUUID, relType, err := protocol.DecodeRequestDeleteRelation(f.Payload)
 		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend decode C702 failed", slog.Int("mid", int(f.MsgID)), slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
 			return nil
+		}
+		if s.logger != nil {
+			s.logger.Info("friend C702 delete relation", slog.Int64("profile_id", profileID), slog.String("target_uuid", targetUUID), slog.Int("rel_type", int(relType)))
 		}
 		res, err := s.friendSvc.DeleteRelation(ctx, profileID, targetUUID, relType)
 		if err != nil {
@@ -352,5 +409,79 @@ func (s *Service) handleFriendFrame(ctx context.Context, cs *session.ClientSessi
 
 	default:
 		return nil
+	}
+}
+
+func (s *Service) handleFriendChatCommand(ctx context.Context, profileID int64, rawContent string) bool {
+	if s.friendSvc == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawContent)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	cmd := trimmed
+	arg := ""
+	if idx := strings.IndexAny(trimmed, " \t"); idx >= 0 {
+		cmd = trimmed[:idx]
+		arg = strings.TrimSpace(trimmed[idx+1:])
+	}
+	switch strings.ToLower(cmd) {
+	case "/loimoi", "/applies":
+		names, err := s.friendSvc.ListPendingApplyNames(ctx, profileID)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend chat /loimoi failed", slog.Int64("profile_id", profileID), slog.Any("err", err))
+			}
+			return true
+		}
+		msg := "Hiện không có lời mời kết bạn nào."
+		if len(names) > 0 {
+			msg = fmt.Sprintf("Lời mời kết bạn (%d): %s. Gõ /dongy [tên] để đồng ý hoặc /tuchoi [tên] để từ chối.", len(names), strings.Join(names, ", "))
+		}
+		s.sendGateFramesToProfile(nil, 0, profileID, [][]byte{
+			protocol.EncodeTip(uint32(protocol.MsgCRequestFriendApplyList), msg),
+		})
+		return true
+
+	case "/dongy", "/accept", "/kb":
+		res, ok, err := s.friendSvc.ApproveFriendApplyByName(ctx, profileID, arg)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend chat /dongy failed", slog.Int64("profile_id", profileID), slog.String("arg", arg), slog.Any("err", err))
+			}
+			return true
+		}
+		if !ok {
+			s.sendGateFramesToProfile(nil, 0, profileID, [][]byte{
+				protocol.EncodeTip(uint32(protocol.MsgCApproveFriendApply), "Hiện không có lời mời kết bạn nào để đồng ý."),
+			})
+			return true
+		}
+		s.deliverFriendResult(nil, 0, res)
+		return true
+
+	case "/tuchoi", "/ignore":
+		res, ok, err := s.friendSvc.IgnoreFriendApplyByName(ctx, profileID, arg)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("friend chat /tuchoi failed", slog.Int64("profile_id", profileID), slog.String("arg", arg), slog.Any("err", err))
+			}
+			return true
+		}
+		if !ok {
+			s.sendGateFramesToProfile(nil, 0, profileID, [][]byte{
+				protocol.EncodeTip(uint32(protocol.MsgCIgnoreFriendApply), "Hiện không có lời mời kết bạn nào để từ chối."),
+			})
+			return true
+		}
+		s.deliverFriendResult(nil, 0, res)
+		s.sendGateFramesToProfile(nil, 0, profileID, [][]byte{
+			protocol.EncodeTip(uint32(protocol.MsgCIgnoreFriendApply), "Đã từ chối lời mời kết bạn."),
+		})
+		return true
+
+	default:
+		return false
 	}
 }

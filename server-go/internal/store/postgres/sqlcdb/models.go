@@ -139,6 +139,8 @@ type GuildTeam struct {
 	Coin            int64  `json:"coin"`
 	Glory           int64  `json:"glory"`
 	Merit           int64  `json:"merit"`
+	ExtFlag         int32  `json:"ext_flag"`
+	PveFlagDay      string `json:"pve_flag_day"`
 }
 
 type InventoryItem struct {
@@ -306,6 +308,14 @@ type PveProgress struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+type PveRecord struct {
+	MapID       int32     `json:"map_id"`
+	PassTime    int64     `json:"pass_time"`
+	UseTime     int32     `json:"use_time"`
+	PlayersJson []byte    `json:"players_json"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 type PveStamina struct {
 	ProfileID int64     `json:"profile_id"`
 	Thew      int32     `json:"thew"`
@@ -351,6 +361,31 @@ type RankSeason struct {
 	SeasonID int32 `json:"season_id"`
 	StartsAt int64 `json:"starts_at"`
 	EndsAt   int64 `json:"ends_at"`
+}
+
+type RouletteAward struct {
+	ID           int64  `json:"id"`
+	RouletteType int32  `json:"roulette_type"`
+	ProfileID    int64  `json:"profile_id"`
+	CharName     string `json:"char_name"`
+	RollID       int32  `json:"roll_id"`
+	ItemCount    int32  `json:"item_count"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+type RoulettePlayerStat struct {
+	RouletteType int32     `json:"roulette_type"`
+	SeasonID     int32     `json:"season_id"`
+	ProfileID    int64     `json:"profile_id"`
+	SpinCount    int32     `json:"spin_count"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type RoulettePool struct {
+	RouletteType int32     `json:"roulette_type"`
+	GiftPool     int64     `json:"gift_pool"`
+	SeasonID     int32     `json:"season_id"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type Session struct {

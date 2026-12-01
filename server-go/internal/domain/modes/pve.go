@@ -125,6 +125,32 @@ var (
 	}()
 )
 
+// TeamPvECity describes a guild team PvE (CITY_HERO) stage and its canonical boss map alias.
+type TeamPvECity struct {
+	CityID       int
+	NormalMapID  int
+	HardMapID    int
+	MinTeamLevel int
+	CanonicalMap int
+}
+
+// TeamPvECities lists the three guild team PvE stages from CityTemplate_table.xml.
+var TeamPvECities = []TeamPvECity{
+	{CityID: 30701, NormalMapID: 13101, HardMapID: 14101, MinTeamLevel: 1, CanonicalMap: 303},
+	{CityID: 40701, NormalMapID: 23101, HardMapID: 24101, MinTeamLevel: 2, CanonicalMap: 306},
+	{CityID: 50701, NormalMapID: 33101, HardMapID: 34101, MinTeamLevel: 3, CanonicalMap: 506},
+}
+
+// TeamPvEMinLevel returns the required guild team level for a CITY_HERO map ID.
+func TeamPvEMinLevel(mapID int) (int, bool) {
+	for _, tc := range TeamPvECities {
+		if mapID == tc.NormalMapID || mapID == tc.HardMapID {
+			return tc.MinTeamLevel, true
+		}
+	}
+	return 0, false
+}
+
 // ResolvePvERequest returns (canonicalMapID, difficulty) or an error for unsupported maps.
 func ResolvePvERequest(mapID int) (int, int, error) {
 	if _, ok := pveMapIndex[mapID]; ok {
@@ -132,6 +158,14 @@ func ResolvePvERequest(mapID int) (int, int, error) {
 	}
 	if normal, ok := HardToNormalMap[mapID]; ok {
 		return normal, 1, nil
+	}
+	for _, tc := range TeamPvECities {
+		if mapID == tc.NormalMapID {
+			return tc.CanonicalMap, 0, nil
+		}
+		if mapID == tc.HardMapID {
+			return tc.CanonicalMap, 1, nil
+		}
 	}
 	return 0, 0, fmt.Errorf("unsupported pve map %d", mapID)
 }
@@ -240,6 +274,10 @@ func IsPvEMapUnlocked(p PvEProgress, requestedMapID int) bool {
 // CityRecordBytes encodes a single 18-byte PvE city record.
 // Locked stages use flags=0 (clearing ENABLE) so the Flash client grays them out.
 func CityRecordBytes(clears, bestGrade, mapID int, unlocked bool, hardClears, hardGrade int) []byte {
+	return cityRecordBytesForCityID(PvECityIDs[mapID], clears, bestGrade, unlocked, hardClears, hardGrade)
+}
+
+func cityRecordBytesForCityID(cityID, clears, bestGrade int, unlocked bool, hardClears, hardGrade int) []byte {
 	flags := uint32(0)
 	if unlocked {
 		flags = 15
@@ -251,7 +289,7 @@ func CityRecordBytes(clears, bestGrade, mapID int, unlocked bool, hardClears, ha
 		flags |= 32
 	}
 	buf := make([]byte, 18)
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(PvECityIDs[mapID]))
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(cityID))
 	binary.LittleEndian.PutUint32(buf[4:8], flags)
 	buf[8] = uint8(bestGrade)
 	buf[9] = uint8(hardGrade)
@@ -260,10 +298,26 @@ func CityRecordBytes(clears, bestGrade, mapID int, unlocked bool, hardClears, ha
 
 // CityBodyPacket encodes S1303 city unlock/progress packet across all 49 PvE maps.
 func CityBodyPacket(p PvEProgress) (uint16, []byte) {
-	buf := make([]byte, 2, 2+len(PvEMaps)*18)
-	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(PvEMaps)))
+	return encodeCityBodyPacket(p, false, 0, false)
+}
+
+// CityBodyPacketWithTeamPvE encodes S1303 across all 49 PvE maps plus the 3 CITY_HERO team PvE nodes.
+func CityBodyPacketWithTeamPvE(p PvEProgress, teamPvEOpen bool, teamLevel int) (uint16, []byte) {
+	return encodeCityBodyPacket(p, teamPvEOpen, teamLevel, true)
+}
+
+func encodeCityBodyPacket(p PvEProgress, teamPvEOpen bool, teamLevel int, includeTeamPvE bool) (uint16, []byte) {
+	total := len(PvEMaps)
+	if includeTeamPvE {
+		total += len(TeamPvECities)
+	}
+	buf := make([]byte, 2, 2+total*18)
+	binary.LittleEndian.PutUint16(buf[0:2], uint16(total))
 	for _, m := range PvEMaps {
 		norm := p.MapProgress(m, 0)
+		if norm.BestGrade > 5 {
+			norm.BestGrade = 5
+		}
 		var hard PvEMapProgress
 		if _, hasHard := NormalToHardMap[m]; hasHard {
 			hard = p.MapProgress(m, 1)
@@ -271,7 +325,27 @@ func CityBodyPacket(p PvEProgress) (uint16, []byte) {
 		rec := CityRecordBytes(norm.Clears, norm.BestGrade, m, IsPvEMapUnlocked(p, m), hard.Clears, hard.BestGrade)
 		buf = append(buf, rec...)
 	}
+	if includeTeamPvE {
+		for _, tc := range TeamPvECities {
+			unlocked := teamPvEOpen && teamLevel >= tc.MinTeamLevel
+			rec := cityRecordBytesForCityID(tc.CityID, 0, 0, unlocked, 0, 0)
+			buf = append(buf, rec...)
+		}
+	}
 	return 1303, buf
+}
+
+// CapPvEGradesForDifficulty caps Normal-mode PvE grades at S (5); Hard mode allows up to SSS (7).
+func CapPvEGradesForDifficulty(grades [5]int, difficulty int) [5]int {
+	if difficulty != 0 {
+		return grades
+	}
+	for i := range grades {
+		if grades[i] > 5 {
+			grades[i] = 5
+		}
+	}
+	return grades
 }
 
 // =============================================================================
@@ -847,6 +921,12 @@ func EncodePvEExitEndPacket(sceneID, acctID uint32) (uint16, []byte) {
 // CityUpdatePacket builds S1304 (MsgSCityUpdate).
 func CityUpdatePacket(p PvEProgress) (uint16, []byte) {
 	_, body := CityBodyPacket(p)
+	return 1304, body
+}
+
+// CityUpdatePacketWithTeamPvE builds S1304 (MsgSCityUpdate) including the 3 CITY_HERO team PvE nodes.
+func CityUpdatePacketWithTeamPvE(p PvEProgress, teamPvEOpen bool, teamLevel int) (uint16, []byte) {
+	_, body := CityBodyPacketWithTeamPvE(p, teamPvEOpen, teamLevel)
 	return 1304, body
 }
 

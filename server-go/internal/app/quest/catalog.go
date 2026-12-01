@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bangbang/server-go/internal/domain/modes"
 	"github.com/bangbang/server-go/internal/gamedata"
 )
 
@@ -99,7 +100,7 @@ var fallbackVi = map[int]viEntry{
 	1014: {Name: "Cuồng Nhân Phụ Bản", Desc: "Vượt ải PvE thành công 15 lần trong ngày.", CheckDesc: "Vượt ải PvE 15 lần"},
 	1017: {Name: "Đại Chiến Xếp Hạng", Desc: "Tham gia 1 trận Đấu Xếp Hạng.", CheckDesc: "Tham gia 1 trận Xếp Hạng"},
 	8007: {Name: "Nhiệt Huyết Diệt Địch", Desc: "Tham gia 1 trận Đấu Thường (So Tài) với người chơi hoặc bot.", CheckDesc: "Hoàn thành 1 trận So Tài"},
-	4701: {Name: "Chúa Tể Chiến Tranh", Desc: "Tham gia chiến đấu để nâng cấp nhân vật lên cấp 6.", CheckDesc: "Đạt cấp nhân vật 6"},
+	4701:  {Name: "Chúa Tể Chiến Tranh", Desc: "Tham gia chiến đấu để nâng cấp nhân vật lên cấp 6.", CheckDesc: "Đạt cấp nhân vật 6"},
 }
 
 // Catalog holds all active quest templates indexed by ID.
@@ -263,6 +264,13 @@ func mapCheckKind(qid, ntype, ct, cid int) (CheckKind, int, bool) {
 		return CheckPvEWinCount, 0, true
 	case 63:
 		if cid > 0 {
+			return CheckPvEMapClear, cid, true
+		}
+	case 46:
+		if _, isNorm := modes.PvECityIDs[cid]; isNorm {
+			return CheckPvEMapClear, cid, true
+		}
+		if _, isHard := modes.HardToNormalMap[cid]; isHard {
 			return CheckPvEMapClear, cid, true
 		}
 	case 24:

@@ -111,6 +111,10 @@ func (s *Service) registerPeerSession(ctx context.Context, profileID int64, cs *
 	s.connMu.Lock()
 	s.peerSessions[profileID] = cs
 	s.peerGens[profileID] = gen
+	if s.lastHallIdle == nil {
+		s.lastHallIdle = make(map[int64]bool)
+	}
+	s.lastHallIdle[profileID] = true
 	s.connMu.Unlock()
 	s.broadcastHallDelta(profileID, protocol.EncodeAddPlayerList(serializePeerPlayerBrief(prof)))
 	return gen, nil
@@ -126,6 +130,7 @@ func (s *Service) unregisterPeerSession(profileID int64, cs *session.ClientSessi
 	delete(s.peerSessions, profileID)
 	delete(s.peerGens, profileID)
 	delete(s.hallWatchers, profileID)
+	delete(s.lastHallIdle, profileID)
 	delete(s.lastPresence, profileID)
 	s.connMu.Unlock()
 
@@ -349,6 +354,10 @@ const (
 )
 
 func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) error {
+	return s.handleHallDisplayForProfile(cs.Context(), cs, 0, payload)
+}
+
+func (s *Service) handleHallDisplayForProfile(ctx context.Context, cs *session.ClientSession, profileID int64, payload []byte) error {
 	reqType := uint8(0)
 	site := int32(0)
 	if len(payload) >= 1 {
@@ -368,6 +377,11 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 		}
 		return cs.Send(frame)
 	}
+	var callerTeamID int64
+	var teamOpen bool
+	if reqType == 3 && profileID > 0 && s.pool != nil {
+		callerTeamID, _, teamOpen, _ = economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
+	}
 	waiting := s.roomHub.ListRooms()
 	filtered := make([]rooms.RoomView, 0, len(waiting))
 	for _, r := range waiting {
@@ -377,7 +391,7 @@ func (s *Service) handleHallDisplay(cs *session.ClientSession, payload []byte) e
 		if reqType == 2 && r.RoomType != 1 && r.RoomType != 2 {
 			continue
 		}
-		if reqType == 3 && r.RoomType != 3 {
+		if reqType == 3 && (r.RoomType != 3 || !teamOpen || callerTeamID <= 0 || r.GuildTeamID != callerTeamID) {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -657,25 +671,36 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		var cfg rooms.RoomConfig
 		var specs []rooms.BotSpec
 		if reqType == 3 {
-			// ROOM_TEAM_PVE (Phó bản tổ đội): 5-player co-op PvE waiting room.
+			// ROOM_TEAM_PVE (Phó bản tổ đội): 5-player co-op PvE waiting room bound to a guild team.
+			teamID, teamLevel, open, tErr := economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
+			if tErr != nil {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không thể kiểm tra trạng thái phụ bản team."))
+			}
+			if teamID <= 0 || !open {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Đội của bạn chưa mở phụ bản team."))
+			}
 			if reqMapID == 0 {
-				reqMapID = 201
+				reqMapID = 13101
 			}
 			if _, _, mErr := modes.ResolvePvERequest(reqMapID); mErr != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), mErr.Error()))
+			}
+			if reqLvl, isHero := modes.TeamPvEMinLevel(reqMapID); isHero && teamLevel < reqLvl {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Cấp đội chưa đủ để chọn phụ bản này."))
 			}
 			if roomName == "" {
 				roomName = "Phó Bản Tổ Đội"
 			}
 			cfg = rooms.RoomConfig{
-				Name:       roomName,
-				MapID:      reqMapID,
-				Mode:       1,
-				ModeKey:    "pve",
-				RoomType:   3,
-				MaxPlayers: 5,
-				MinPlayers: 1,
-				Password:   reqPass,
+				Name:        roomName,
+				MapID:       reqMapID,
+				Mode:        1,
+				ModeKey:     "pve",
+				RoomType:    3,
+				MaxPlayers:  5,
+				MinPlayers:  4,
+				Password:    reqPass,
+				GuildTeamID: teamID,
 			}
 		} else if reqType == 2 {
 			// ROOM_PVP (Đấu Ngẫu Nhiên): 5-player party waiting room, 0 bots, random map.
@@ -755,6 +780,15 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			if accErr != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), accErr.Error()))
 			}
+			if rv, ok := s.roomHub.RoomViewByCode(codeStr); ok && rv.RoomType == 3 {
+				teamID, _, open, tErr := economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
+				if tErr != nil {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không thể kiểm tra trạng thái phụ bản team."))
+				}
+				if teamID <= 0 || !open || teamID != rv.GuildTeamID {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Chỉ thành viên cùng đội đã mở phụ bản team mới có thể vào phòng này."))
+				}
+			}
 			if _, err := s.roomHub.Join(profileID, gen, codeStr, nil); err != nil {
 				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
 			}
@@ -763,9 +797,24 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			if len(f.Payload) >= 5 && (f.Payload[4] == 1 || f.Payload[4] == 2 || f.Payload[4] == 3) {
 				reqType = f.Payload[4]
 			}
+			var callerTeamID int64
+			if reqType == 3 {
+				var open bool
+				var tErr error
+				callerTeamID, _, open, tErr = economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
+				if tErr != nil {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không thể kiểm tra trạng thái phụ bản team."))
+				}
+				if callerTeamID <= 0 || !open {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Đội của bạn chưa mở phụ bản team."))
+				}
+			}
 			joined := false
 			for _, candidate := range s.roomHub.ListRooms() {
 				if candidate.HasPassword || candidate.RoomType != int(reqType) || candidate.HumanCount >= candidate.MaxPlayers {
+					continue
+				}
+				if reqType == 3 && candidate.GuildTeamID != callerTeamID {
 					continue
 				}
 				if _, err := s.roomHub.Join(profileID, gen, candidate.Code, nil); err == nil {
@@ -781,13 +830,14 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			if !joined {
 				if reqType == 3 {
 					cfg := rooms.RoomConfig{
-						Name:       "Phó Bản Tổ Đội",
-						MapID:      201,
-						Mode:       1,
-						ModeKey:    "pve",
-						RoomType:   3,
-						MaxPlayers: 5,
-						MinPlayers: 1,
+						Name:        "Phó Bản Tổ Đội",
+						MapID:       13101,
+						Mode:        1,
+						ModeKey:     "pve",
+						RoomType:    3,
+						MaxPlayers:  5,
+						MinPlayers:  4,
+						GuildTeamID: callerTeamID,
 					}
 					if _, err := s.roomHub.Create(profileID, gen, cfg, nil); err != nil {
 						return cs.Send(protocol.EncodeTip(uint32(f.MsgID), err.Error()))
@@ -883,7 +933,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			ready := op == 2
 			req := rooms.RoomsV1Request{
 				V:         rooms.RoomsV1Version,
-				RequestID: fmt.Sprintf("c602-%d-%d", profileID, s.clk.NowMillis()),
+				RequestID: fmt.Sprintf("c602-%d-%d-%d", profileID, s.clk.NowMillis(), s.c602Seq.Add(1)),
 				Action:    "ready",
 				Ready:     &ready,
 			}
@@ -911,7 +961,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			rev := rd.View.Revision
 			req := rooms.RoomsV1Request{
 				V:         rooms.RoomsV1Version,
-				RequestID: fmt.Sprintf("c602-team-%d-%d", profileID, s.clk.NowMillis()),
+				RequestID: fmt.Sprintf("c602-team-%d-%d-%d", profileID, s.clk.NowMillis(), s.c602Seq.Add(1)),
 				Action:    "team",
 				Camp:      &nextCamp,
 				Revision:  &rev,
@@ -965,7 +1015,7 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			}
 			req := rooms.RoomsV1Request{
 				V:                 rooms.RoomsV1Version,
-				RequestID:         fmt.Sprintf("c602-kick-%d-%d", profileID, s.clk.NowMillis()),
+				RequestID:         fmt.Sprintf("c602-kick-%d-%d-%d", profileID, s.clk.NowMillis(), s.c602Seq.Add(1)),
 				Action:            "kick",
 				Slot:              targetSlot,
 				ExpectedAccountID: &target,
@@ -1146,6 +1196,17 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Yêu cầu đổi bản đồ không hợp lệ."))
 		}
 		reqMapID := int(binary.LittleEndian.Uint32(f.Payload[:4]))
+		if cur, ok := s.roomHub.RoomFor(profileID); ok && cur.View.RoomType == 3 {
+			if reqLvl, isHero := modes.TeamPvEMinLevel(reqMapID); isHero {
+				_, teamLevel, open, tErr := economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, profileID)
+				if tErr != nil {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Không thể kiểm tra trạng thái phụ bản team."))
+				}
+				if !open || teamLevel < reqLvl {
+					return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Cấp đội chưa đủ để chọn phụ bản này."))
+				}
+			}
+		}
 		rd, mErr := s.roomHub.SetMap(profileID, gen, reqMapID)
 		if mErr != nil {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), mErr.Error()))
@@ -1195,55 +1256,11 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		if err != nil {
 			return nil
 		}
-		if listType == 1 || listType == 4 {
+		resolvedType, pkt := s.buildPlayerListFrame(ctx, profileID, listType, site)
+		if resolvedType == 1 {
 			s.setHallWatcher(profileID, true)
 		}
-		peers := s.roomHub.ListIdlePeers(profileID)
-		if listType == 2 && s.pool != nil {
-			if rows, fErr := sqlcdb.New(s.pool).ListFriendProfiles(ctx, profileID); fErr == nil {
-				allowed := make(map[int64]bool, len(rows))
-				for _, r := range rows {
-					allowed[r.ProfileID] = true
-				}
-				peers = filterPeersByID(peers, allowed)
-			}
-		} else if listType == 3 && s.pool != nil {
-			q := sqlcdb.New(s.pool)
-			if gm, gErr := q.GetGuildMemberByProfile(ctx, profileID); gErr == nil {
-				if members, mErr := q.ListGuildMembersByGuild(ctx, gm.GuildID); mErr == nil {
-					allowed := make(map[int64]bool, len(members))
-					for _, m := range members {
-						allowed[m.ProfileID] = true
-					}
-					peers = filterPeersByID(peers, allowed)
-				}
-			} else {
-				peers = nil
-			}
-		}
-		const pageSize = 20
-		totalPages := (len(peers) + pageSize - 1) / pageSize
-		if totalPages < 1 {
-			totalPages = 1
-		}
-		pageIdx := int(site)
-		if pageIdx < 0 {
-			pageIdx = 0
-		}
-		start := pageIdx * pageSize
-		var page []rooms.PeerProfile
-		if start < len(peers) {
-			end := start + pageSize
-			if end > len(peers) {
-				end = len(peers)
-			}
-			page = peers[start:end]
-		}
-		briefs := make([][]byte, len(page))
-		for i, peer := range page {
-			briefs[i] = serializePeerPlayerBrief(peer)
-		}
-		return cs.Send(protocol.EncodeNotifyPlayerList(listType, uint8(totalPages), briefs))
+		return cs.Send(pkt)
 
 	case protocol.MsgCOutHall:
 		s.setHallWatcher(profileID, false)
@@ -1275,6 +1292,12 @@ func (s *Service) handleRoomFrame(ctx context.Context, cs *session.ClientSession
 		}
 		if status != "lobby" {
 			return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Người chơi đang ở trong phòng hoặc trận đấu khác."))
+		}
+		if rd.View.RoomType == 3 {
+			targetTeamID, _, targetOpen, _ := economy.LoadProfileTeamPvEStatus(ctx, s.pool, s.catalog, s.clk, targetPeer.ProfileID)
+			if !targetOpen || targetTeamID <= 0 || targetTeamID != rd.Config.GuildTeamID {
+				return cs.Send(protocol.EncodeTip(uint32(f.MsgID), "Chỉ có thể mời thành viên cùng đội vào phụ bản team."))
+			}
 		}
 		inviterName := s.roomHub.PeerName(profileID)
 		if inviterName == "" {
@@ -1755,7 +1778,9 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 			slog.Int("batch_bytes", len(batch)),
 		)
 		s.sendRawToPeer(pid, batch)
-		s.broadcastFriendPresenceIfChanged(context.Background(), pid)
+		ctxP, cancelP := context.WithTimeout(context.Background(), 3*time.Second)
+		s.broadcastFriendPresenceIfChanged(ctxP, pid)
+		cancelP()
 	}
 }
 
@@ -2081,7 +2106,10 @@ func (s *Service) flushRoomEventsWithOpts(skipDirectJSONFor int64, skipRoomLeftF
 		}
 
 		if presenceChanged {
-			s.broadcastFriendPresenceIfChanged(context.Background(), pid)
+			s.syncHallIdleState(pid)
+			ctxP, cancelP := context.WithTimeout(context.Background(), 3*time.Second)
+			s.broadcastFriendPresenceIfChanged(ctxP, pid)
+			cancelP()
 		}
 
 		if sendV1Snapshot && pid != skipDirectJSONFor && s.isRoomsV1Subscribed(cs) {
@@ -2264,7 +2292,13 @@ func (s *Service) sendStartGameFor(cs *session.ClientSession, profileID int64, r
 			}
 		}
 	}
-	frame := protocol.EncodeStartGame(rd.SceneID, uint32(rd.View.MapID), uint8(rd.View.RoomType), cbs, nil, enterType)
+	startMapID := rd.View.MapID
+	if rd.View.RoomType == 3 {
+		if canonical, _, err := modes.ResolvePvERequest(startMapID); err == nil {
+			startMapID = canonical
+		}
+	}
+	frame := protocol.EncodeStartGame(rd.SceneID, uint32(startMapID), uint8(rd.View.RoomType), cbs, nil, enterType)
 	_ = cs.Send(frame)
 }
 
@@ -2477,6 +2511,170 @@ func (s *Service) setHallWatcher(profileID int64, watching bool) {
 		delete(s.hallWatchers, profileID)
 	}
 	s.connMu.Unlock()
+}
+
+func (s *Service) markHallWatcherIfUnset(profileID int64) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.hallWatchers == nil {
+		s.hallWatchers = make(map[int64]bool)
+	}
+	if s.hallWatchers[profileID] {
+		return false
+	}
+	s.hallWatchers[profileID] = true
+	return true
+}
+
+func (s *Service) isPeerIdleInLobby(profileID int64) bool {
+	if s.roomHub == nil || !s.roomHub.IsIdle(profileID) {
+		return false
+	}
+	if _, inSoloPvE := s.getSoloPvERoom(profileID); inSoloPvE {
+		return false
+	}
+	return true
+}
+
+func (s *Service) syncHallIdleState(profileID int64) {
+	if profileID <= 0 || s.roomHub == nil {
+		return
+	}
+	nowIdle := s.isPeerIdleInLobby(profileID)
+	s.connMu.Lock()
+	if s.peerSessions[profileID] == nil {
+		s.connMu.Unlock()
+		return
+	}
+	if s.lastHallIdle == nil {
+		s.lastHallIdle = make(map[int64]bool)
+	}
+	prevIdle, known := s.lastHallIdle[profileID]
+	if known && prevIdle == nowIdle {
+		s.connMu.Unlock()
+		return
+	}
+	s.lastHallIdle[profileID] = nowIdle
+	hasWatchers := len(s.hallWatchers) > 0
+	s.connMu.Unlock()
+
+	if !hasWatchers {
+		return
+	}
+	if nowIdle {
+		if prof, ok := s.roomHub.GetPeer(profileID); ok {
+			s.broadcastHallDelta(profileID, protocol.EncodeAddPlayerList(serializePeerPlayerBrief(prof)))
+		}
+		return
+	}
+	s.broadcastHallDelta(profileID, protocol.EncodeDelPlayerList(uint32(profileID)))
+}
+
+func (s *Service) maybeSendInitialHallPlayerList(ctx context.Context, cs *session.ClientSession, profileID int64) {
+	if cs == nil || profileID <= 0 {
+		return
+	}
+	if _, err := s.ensureRegistered(ctx, profileID, cs); err != nil {
+		return
+	}
+	if !s.markHallWatcherIfUnset(profileID) {
+		return
+	}
+	_, pkt := s.buildPlayerListFrame(ctx, profileID, 1, 0)
+	_ = cs.Send(pkt)
+}
+
+func (s *Service) listHallIdlePeers(excludeProfileID int64) []rooms.PeerProfile {
+	if s.roomHub == nil {
+		return nil
+	}
+	peers := s.roomHub.ListIdlePeers(excludeProfileID)
+	s.connMu.Lock()
+	hasSolo := len(s.soloPvERooms) > 0
+	var soloMap map[int64]int
+	if hasSolo {
+		soloMap = make(map[int64]int, len(s.soloPvERooms))
+		for k, v := range s.soloPvERooms {
+			soloMap[k] = v
+		}
+	}
+	s.connMu.Unlock()
+	if !hasSolo {
+		return peers
+	}
+	out := peers[:0]
+	for _, p := range peers {
+		if _, inSolo := soloMap[p.ProfileID]; !inSolo {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *Service) buildPlayerListFrame(ctx context.Context, profileID int64, listType uint8, site int32) (uint8, []byte) {
+	// RoomPlayerListProxy sends RequestPlayerList with default m_listType=0 and
+	// GateManager only routes S1703 m_listType=4 (PLT_ROOMINVITE) to NOTIFY_ROOM_INVITE_LIST.
+	if listType == 0 {
+		listType = 4
+	}
+	var peers []rooms.PeerProfile
+	switch listType {
+	case 1, 4:
+		peers = s.listHallIdlePeers(profileID)
+	case 2:
+		if s.pool != nil && s.roomHub != nil {
+			if rows, fErr := sqlcdb.New(s.pool).ListFriendProfiles(ctx, profileID); fErr == nil {
+				allowed := make(map[int64]bool, len(rows))
+				for _, r := range rows {
+					allowed[r.ProfileID] = true
+				}
+				peers = filterPeersByID(s.roomHub.ListConnectedPeers(profileID), allowed)
+			}
+		}
+	case 3:
+		if s.pool != nil && s.roomHub != nil {
+			q := sqlcdb.New(s.pool)
+			if gm, gErr := q.GetGuildMemberByProfile(ctx, profileID); gErr == nil {
+				if members, mErr := q.ListGuildMembersByGuild(ctx, gm.GuildID); mErr == nil {
+					allowed := make(map[int64]bool, len(members))
+					for _, m := range members {
+						allowed[m.ProfileID] = true
+					}
+					// CorpsModel.updateSelf() overwrites arrPlayerList[0] with self,
+					// so keep self at index 0 followed by online guildmates.
+					if selfPeer, ok := s.roomHub.GetPeer(profileID); ok {
+						peers = append(peers, selfPeer)
+					}
+					peers = append(peers, filterPeersByID(s.roomHub.ListConnectedPeers(profileID), allowed)...)
+				}
+			}
+		}
+	default:
+		peers = s.listHallIdlePeers(profileID)
+	}
+
+	const pageSize = 30 // HallPlayerModel.PAGE_PLAYER_NUM
+	totalPages := (len(peers) + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	start := int(site)
+	if start < 0 {
+		start = 0
+	}
+	var page []rooms.PeerProfile
+	if start < len(peers) {
+		end := start + pageSize
+		if end > len(peers) {
+			end = len(peers)
+		}
+		page = peers[start:end]
+	}
+	briefs := make([][]byte, len(page))
+	for i, peer := range page {
+		briefs[i] = serializePeerPlayerBrief(peer)
+	}
+	return listType, protocol.EncodeNotifyPlayerList(listType, uint8(totalPages), briefs)
 }
 
 func (s *Service) broadcastHallDelta(excludeID int64, pkt []byte) {

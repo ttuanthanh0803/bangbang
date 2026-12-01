@@ -20,8 +20,8 @@
     "sql_table": "client_AchievementTemplate_table"
   },
   "ActivityTemplate_table.xml": {
-    "row_count": 23,
-    "sha256": "b7c203edadd0e6e80e7706ac2f3f366c01dec43b61ca931c26a7f02d15b30e8d",
+    "row_count": 22,
+    "sha256": "d6da7938745fe464b5b4164a549f20b85039af3900a3acb8254f033c86c1db56",
     "sql_table": "client_ActivityTemplate_table"
   },
   "BattleExpTemplate_table.xml": {
@@ -196,7 +196,7 @@
   },
   "ItemTemplate_table.xml": {
     "row_count": 4219,
-    "sha256": "384f9769ab060fd43511baf21eef891e3b0cf7376cc6c5f07f1936369e6e66b9",
+    "sha256": "7054c9003310e5d32eddb1e11bf8763aa9f7117c292337a65d7fe753ba56d6e3",
     "sql_table": "client_ItemTemplate_table"
   },
   "LimitAwardTemplate_table.xml": {

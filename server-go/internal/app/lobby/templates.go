@@ -26,6 +26,8 @@ type LobbySnapshot struct {
 	Settings       map[int32]string
 	Stamina        *sqlcdb.PveStamina
 	PvEProgress    *modes.PvEProgress
+	TeamPvEOpen    bool
+	TeamLevel      int
 	GameToken      uint32
 	MilitaryStar   uint32
 	ELO            int
@@ -169,7 +171,7 @@ func buildBatch(catalog *gamedata.Catalog, slice []gamedata.LobbyFrame, snap Lob
 				if snap.PvEProgress != nil {
 					pveProg = *snap.PvEProgress
 				}
-				mid1303, body1303 := modes.CityBodyPacket(pveProg)
+				mid1303, body1303 := modes.CityBodyPacketWithTeamPvE(pveProg, snap.TeamPvEOpen, snap.TeamLevel)
 				out = append(out, protocol.Frame{MsgID: mid1303, Payload: body1303})
 			}
 		default:

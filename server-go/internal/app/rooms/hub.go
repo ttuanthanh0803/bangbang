@@ -690,6 +690,21 @@ func (h *Hub) RoomData(roomID uint32) (RoomData, bool) {
 	return h.roomDataLocked(r), true
 }
 
+// RoomViewByCode returns the public RoomView for a room identified by its 6-digit code.
+func (h *Hub) RoomViewByCode(code string) (RoomView, bool) {
+	if !codeRegexp.MatchString(code) {
+		return RoomView{}, false
+	}
+	rid64, _ := strconv.ParseUint(code, 10, 32)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[uint32(rid64)]
+	if r == nil {
+		return RoomView{}, false
+	}
+	return h.publicRoomLocked(r), true
+}
+
 // RoomFor returns the room containing profileID if any.
 func (h *Hub) RoomFor(profileID int64) (RoomData, bool) {
 	h.mu.Lock()
@@ -1457,14 +1472,16 @@ func (h *Hub) newRoomLocked(cfg RoomConfig, isRanked bool) (*roomRecord, error) 
 		cfg.RoomType = 2
 	}
 	if cfg.MaxPlayers <= 0 {
-		if cfg.PartyRoom {
+		if cfg.PartyRoom || cfg.RoomType == 3 {
 			cfg.MaxPlayers = 5
 		} else {
 			cfg.MaxPlayers = 10
 		}
 	}
 	if cfg.MinPlayers <= 0 {
-		if cfg.PartyRoom {
+		if cfg.RoomType == 3 {
+			cfg.MinPlayers = 4
+		} else if cfg.PartyRoom {
 			cfg.MinPlayers = 1
 		} else {
 			cfg.MinPlayers = 2
@@ -2349,6 +2366,7 @@ func (h *Hub) publicRoomLocked(room *roomRecord) RoomView {
 		MaxPlayers:  maxPlayers,
 		MinPlayers:  minPlayers,
 		HasPassword: room.config.Password != 0,
+		GuildTeamID: room.config.GuildTeamID,
 		BotAICamps:  map[string]string{"1": room.config.BotAICamps[1], "2": room.config.BotAICamps[2]},
 		Seats:       seats,
 		HumanCount:  humans,
@@ -2473,6 +2491,25 @@ func (h *Hub) roomDataLocked(room *roomRecord) RoomData {
 	}
 }
 
+// GetPeer returns a connected peer's profile snapshot if currently connected.
+func (h *Hub) GetPeer(profileID int64) (PeerProfile, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.peers[profileID]
+	if p == nil || !p.connected {
+		return PeerProfile{}, false
+	}
+	return p.profile.Clone(), true
+}
+
+// IsIdle reports whether profileID is connected and currently idle in the lobby.
+func (h *Hub) IsIdle(profileID int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.peers[profileID]
+	return p != nil && p.connected && h.statusLocked(p) == "lobby"
+}
+
 // ListIdlePeers returns connected peers currently in the lobby (not in a room, queue, or battle),
 // excluding excludeProfileID, sorted by ProfileID.
 func (h *Hub) ListIdlePeers(excludeProfileID int64) []PeerProfile {
@@ -2487,6 +2524,25 @@ func (h *Hub) ListIdlePeers(excludeProfileID int64) []PeerProfile {
 		if h.statusLocked(p) == "lobby" {
 			out = append(out, p.profile.Clone())
 		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ProfileID < out[j].ProfileID
+	})
+	return out
+}
+
+// ListConnectedPeers returns all connected peers (including peers in rooms, queues, or battles),
+// excluding excludeProfileID if excludeProfileID > 0, sorted by ProfileID.
+func (h *Hub) ListConnectedPeers(excludeProfileID int64) []PeerProfile {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var out []PeerProfile
+	for pid, p := range h.peers {
+		if !p.connected || (excludeProfileID > 0 && pid == excludeProfileID) {
+			continue
+		}
+		out = append(out, p.profile.Clone())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ProfileID < out[j].ProfileID

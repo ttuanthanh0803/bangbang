@@ -274,11 +274,36 @@ func resolveRewardDesc(c *NormalShopCatalog, gd *gamedata.Catalog, kind string, 
 	return desc
 }
 
-// resolveShopBox resolves a box/egg configuration, preferring the 90/5/5 tank egg
-// specification in ItemTemplate_table.xml when present, then ItemPresentTemplate_table.xml,
-// and falling back to normal_shop_catalog.json.
+// requiredHammerForBox returns the hammer item template ID and name if templateID's
+// ItemTemplate iReuseB points to an nType=34 hammer item.
+func requiredHammerForBox(gd *gamedata.Catalog, templateID int) (int, string, bool) {
+	if gd == nil || templateID <= 0 {
+		return 0, "", false
+	}
+	row, err := gd.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(templateID)})
+	if err != nil {
+		return 0, "", false
+	}
+	hID, err := strconv.Atoi(strings.TrimSpace(row["iReuseB"]))
+	if err != nil || hID <= 0 {
+		return 0, "", false
+	}
+	hRow, err := gd.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(hID)})
+	if err != nil || hRow["nType"] != "34" {
+		return 0, "", false
+	}
+	name := hRow["szName"]
+	if name == "" {
+		name = fmt.Sprintf("Vật phẩm #%d", hID)
+	}
+	return hID, name, true
+}
+
+// resolveShopBox resolves a box/egg configuration, preferring nType=69 tank eggs
+// and ItemPresentTemplate_table.xml, then normal_shop_catalog.json boxes, and
+// falling back to nType=27 tank eggs and special ItemTemplate_table.xml boxes/packs.
 func resolveShopBox(shopCat *NormalShopCatalog, gd *gamedata.Catalog, templateID int) (ShopBox, bool) {
-	if box, ok := resolveTankEggBox(gd, templateID); ok {
+	if box, ok := resolveTankEggBox(gd, templateID, true); ok {
 		return box, true
 	}
 	if box, ok := resolveItemPresentBox(gd, templateID); ok {
@@ -289,6 +314,356 @@ func resolveShopBox(shopCat *NormalShopCatalog, gd *gamedata.Catalog, templateID
 			return box, true
 		}
 	}
+	if box, ok := resolveTankEggBox(gd, templateID, false); ok {
+		return box, true
+	}
+	if box, ok := resolveSpecialItemBox(gd, templateID); ok {
+		return box, true
+	}
+	return ShopBox{}, false
+}
+
+var defaultEggMaterials = []BoxRewardGrant{
+	{Kind: "currency", ID: "golden", Quantity: 10000},
+	{Kind: "item", ID: 3000051, Quantity: 50},
+	{Kind: "item", ID: 3000001, Quantity: 50},
+	{Kind: "item", ID: 3000147, Quantity: 5},
+	{Kind: "item", ID: 3000148, Quantity: 5},
+}
+
+func randomTankBox(templateID int, name string, tankIDs ...int) ShopBox {
+	grants := make([]BoxRewardGrant, 0, len(tankIDs))
+	for _, tid := range tankIDs {
+		grants = append(grants, BoxRewardGrant{Kind: "tank", ID: tid, Quantity: 1})
+	}
+	return ShopBox{
+		ItemID:             templateID,
+		Name:               name,
+		Mode:               "random",
+		MainPercent:        100,
+		AllowSameContainer: true,
+		MainRewards:        grants,
+	}
+}
+
+func randomItemBox(templateID int, name string, allowSame bool, itemIDs ...int) ShopBox {
+	grants := make([]BoxRewardGrant, 0, len(itemIDs))
+	for _, iid := range itemIDs {
+		grants = append(grants, BoxRewardGrant{Kind: "item", ID: iid, Quantity: 1})
+	}
+	return ShopBox{
+		ItemID:             templateID,
+		Name:               name,
+		Mode:               "random",
+		MaterialPercent:    100,
+		AllowSameContainer: allowSame,
+		MaterialRewards:    grants,
+	}
+}
+
+func fixedBox(templateID int, name string, allowSame bool, grants ...BoxRewardGrant) ShopBox {
+	return ShopBox{
+		ItemID:             templateID,
+		Name:               name,
+		Mode:               "fixed",
+		AllowSameContainer: allowSame,
+		FixedRewards:       grants,
+	}
+}
+
+var staticSpecialBoxes = map[int]ShopBox{
+	3000153: { // Đá Bright
+		ItemID:          3000153,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 1}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000147, Quantity: 1}},
+	},
+	3000152: randomItemBox(3000152, "Vật liệu thường lv1", false, 3000001, 3000011, 3000102, 3000111),
+	3000157: { // 月华水晶 (hammer 3000156)
+		ItemID:          3000157,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000147, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000147, Quantity: 1}},
+	},
+	3000158: { // 日耀水晶 (hammer 3000156)
+		ItemID:          3000158,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 1}},
+	},
+	3000160: { // 日耀水晶(VN) (hammer 3000156)
+		ItemID:          3000160,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 1}},
+	},
+	2004155: { // KNB Tài Thần (Roulette)
+		ItemID:          2004155,
+		Mode:            "random",
+		MainPercent:     10,
+		MaterialPercent: 90,
+		MainRewards: []BoxRewardGrant{
+			{Kind: "currency", ID: "golden", Quantity: 888888},
+			{Kind: "currency", ID: "gift", Quantity: 888},
+		},
+		MaterialRewards: []BoxRewardGrant{
+			{Kind: "currency", ID: "golden", Quantity: 88888},
+		},
+	},
+	2001512: randomTankBox(2001512, "Quà Tank Ngẫu Nhiên", 10000065, 10000078, 10000054, 10000042),
+	2001521: randomTankBox(2001521, "Quà Tank Quý", 10000051, 10000082, 10000077, 10000032),
+	2003042: randomTankBox(2003042, "Trứng Tank Ngẫu Nhiên", 10000031, 10000037, 10000033, 10000030, 10000032, 10000034, 10000036, 10000038, 10000040, 10000039, 10000041, 10000042, 10000045),
+	2003108: randomTankBox(2003108, "Gói Tank Ngẫu Nhiên Tháng 4", 10000038, 10000039, 10000040, 10000041, 10000042, 10000045, 10000046, 10000047, 10000048, 10000049, 10000050, 10000053, 10000055),
+	2003152: randomTankBox(2003152, "Rương Siêu Tank", 10000055, 10000059, 10000062, 10000064, 10000065, 10000069, 10000070, 10000071, 10000074),
+	2009417: randomTankBox(2009417, "Thẻ Tank Ngẫu Nhiên - 1", 10000051, 10000056, 10000060, 10000061, 10000091, 10000092, 10000093, 10000094),
+	2009418: randomTankBox(2009418, "Thẻ Tank Ngẫu Nhiên - 2", 10000073, 10000076, 10000078, 10000082, 10000085, 10000095, 10000096, 10000080),
+	2009436: randomTankBox(2009436, "Thẻ tank ngẫu nhiên - 3", 10000061, 10000078, 10000082, 10000087, 10000097, 10000099, 10000102, 10000101),
+	2009437: randomTankBox(2009437, "Thẻ tank ngẫu nhiên - 4", 10000051, 10000056, 10000060, 10000083, 10000098, 10000100, 10000103, 10000104),
+	2009444: randomTankBox(2009444, "Thẻ tank ngẫu nhiên - 5", 10000077, 10000086, 10000090, 10000093, 10000107, 10000106, 10000109, 10000111),
+	2009445: randomTankBox(2009445, "Thẻ tank ngẫu nhiên - 6", 10000088, 10000089, 10000091, 10000095, 10000105, 10000108, 10000110, 10000112),
+	2600075: randomItemBox(2600075, "Box Movie", true, 2003050, 2003040, 2003071, 2003084, 2003097),
+	2600076: randomItemBox(2600076, "Box legend character", true, 2003056, 2003057, 2003063, 2003064, 2003091),
+	2600077: randomItemBox(2600077, "Box Fairy tank", true, 2003063, 2003057, 2003064, 2003061, 2003079),
+	2600078: randomItemBox(2600078, "Box Animal", true, 2003055, 2003056, 2003057, 2003069, 2003086),
+	2600079: randomItemBox(2600079, "Box Sword Man", true, 2003058, 2003070, 2003064, 2003077, 2003081),
+	2600080: randomItemBox(2600080, "Box legend fighter", true, 2003040, 2003071, 2003064, 2003053, 2003067, 2003075),
+	2600081: randomItemBox(2600081, "Box fighter", true, 2003046, 2003040, 2003071, 2003064, 2003082),
+	2600082: randomItemBox(2600082, "Box Manga", true, 2003046, 2003054, 2003076, 2003078, 2003080),
+	2003001: randomItemBox(2003001, "Trứng Cơ Khí Nhỏ", false, 3000001, 3000011, 3000102, 3000111),
+	2003002: randomItemBox(2003002, "Trứng Phục Sinh Nhỏ", false, 3000051, 3000052, 3000053, 3000054, 3000055),
+	2003003: randomItemBox(2003003, "Trứng Manga Nhỏ", false, 3000147, 3000051, 3000001, 3800001),
+	2003004: { // Trứng Manga (Roulette)
+		ItemID:          2003004,
+		Mode:            "random",
+		MainPercent:     25,
+		MaterialPercent: 75,
+		MainRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3000148, Quantity: 2},
+			{Kind: "item", ID: 3800002, Quantity: 1},
+			{Kind: "item", ID: 3900002, Quantity: 1},
+			{Kind: "item", ID: 4400002, Quantity: 1},
+		},
+		MaterialRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3000147, Quantity: 2},
+			{Kind: "item", ID: 3800001, Quantity: 2},
+			{Kind: "item", ID: 3900001, Quantity: 2},
+			{Kind: "item", ID: 4400001, Quantity: 2},
+		},
+	},
+	2003005: {
+		ItemID:          2003005,
+		Mode:            "random",
+		MaterialPercent: 100,
+		MaterialRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3000051, Quantity: 5},
+			{Kind: "item", ID: 3000052, Quantity: 5},
+			{Kind: "item", ID: 3000053, Quantity: 5},
+			{Kind: "item", ID: 3000054, Quantity: 5},
+			{Kind: "item", ID: 3000055, Quantity: 5},
+		},
+	},
+	2003006: {
+		ItemID:          2003006,
+		Mode:            "random",
+		MaterialPercent: 100,
+		MaterialRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3000147, Quantity: 3},
+			{Kind: "item", ID: 3000148, Quantity: 2},
+			{Kind: "item", ID: 3800001, Quantity: 2},
+			{Kind: "item", ID: 3800002, Quantity: 1},
+		},
+	},
+	2003007: {
+		ItemID:          2003007,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 3}, {Kind: "item", ID: 3800002, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000001, Quantity: 30}, {Kind: "item", ID: 3000051, Quantity: 20}, {Kind: "item", ID: 3000147, Quantity: 2}},
+	},
+	2003008: {
+		ItemID:          2003008,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 3}, {Kind: "item", ID: 3800002, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000052, Quantity: 20}, {Kind: "item", ID: 3000102, Quantity: 30}, {Kind: "item", ID: 3000147, Quantity: 2}},
+	},
+	2003009: {
+		ItemID:          2003009,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3000148, Quantity: 3}, {Kind: "item", ID: 3800002, Quantity: 2}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3000053, Quantity: 20}, {Kind: "item", ID: 3000111, Quantity: 30}, {Kind: "item", ID: 3000147, Quantity: 2}},
+	},
+	2003130: { // 西瓜
+		ItemID:             2003130,
+		Mode:               "random",
+		MainPercent:        20,
+		MaterialPercent:    80,
+		AllowSameContainer: true,
+		MainRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3800002, Quantity: 1},
+			{Kind: "item", ID: 2003017, Quantity: 1},
+		},
+		MaterialRewards: []BoxRewardGrant{
+			{Kind: "item", ID: 3000001, Quantity: 30},
+			{Kind: "item", ID: 3000052, Quantity: 20},
+			{Kind: "item", ID: 3000148, Quantity: 1},
+			{Kind: "item", ID: 2600004, Quantity: 2},
+		},
+	},
+	2004010: { // 喜糖
+		ItemID:          2004010,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "currency", ID: "gift", Quantity: 88}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "currency", ID: "golden", Quantity: 10000}, {Kind: "item", ID: 3000051, Quantity: 10}, {Kind: "item", ID: 3000147, Quantity: 1}},
+	},
+	2004185: { // 神秘宝箱
+		ItemID:             2004185,
+		Mode:               "random",
+		MainPercent:        10,
+		MaterialPercent:    90,
+		AllowSameContainer: true,
+		MainRewards:        []BoxRewardGrant{{Kind: "currency", ID: "gift", Quantity: 8888}, {Kind: "item", ID: 2003056, Quantity: 1}},
+		MaterialRewards:    []BoxRewardGrant{{Kind: "item", ID: 3000051, Quantity: 20}, {Kind: "item", ID: 3000001, Quantity: 20}, {Kind: "item", ID: 3000148, Quantity: 2}},
+	},
+	2004186: { // 助手礼包
+		ItemID:          2004186,
+		Mode:            "random",
+		MainPercent:     20,
+		MaterialPercent: 80,
+		MainRewards:     []BoxRewardGrant{{Kind: "item", ID: 3800002, Quantity: 1}, {Kind: "item", ID: 3900002, Quantity: 1}, {Kind: "item", ID: 4400002, Quantity: 1}},
+		MaterialRewards: []BoxRewardGrant{{Kind: "item", ID: 3800001, Quantity: 1}, {Kind: "item", ID: 3900001, Quantity: 1}, {Kind: "item", ID: 4400001, Quantity: 1}},
+	},
+	2009435: { // 坦克蛋宝箱
+		ItemID:             2009435,
+		Mode:               "random",
+		MainPercent:        20,
+		MaterialPercent:    80,
+		AllowSameContainer: true,
+		MainRewards:        []BoxRewardGrant{{Kind: "currency", ID: "gift", Quantity: 100}, {Kind: "item", ID: 2009021, Quantity: 1}},
+		MaterialRewards:    []BoxRewardGrant{{Kind: "item", ID: 3000001, Quantity: 20}, {Kind: "item", ID: 3000052, Quantity: 20}, {Kind: "item", ID: 3000148, Quantity: 2}},
+	},
+	2600037: { // 欢乐时光礼盒
+		ItemID:             2600037,
+		Mode:               "random",
+		MainPercent:        10,
+		MaterialPercent:    90,
+		AllowSameContainer: true,
+		MainRewards:        []BoxRewardGrant{{Kind: "tank", ID: 10000056, Quantity: 1}, {Kind: "currency", ID: "gift", Quantity: 888}},
+		MaterialRewards:    []BoxRewardGrant{{Kind: "item", ID: 3000111, Quantity: 20}, {Kind: "item", ID: 3000102, Quantity: 20}, {Kind: "item", ID: 2003017, Quantity: 1}},
+	},
+	2000001: fixedBox(2000001, "晶石卡", false, BoxRewardGrant{Kind: "currency", ID: "crystal", Quantity: 1000}),
+	2002169: fixedBox(2002169, "4399点券", false, BoxRewardGrant{Kind: "currency", ID: "cash", Quantity: 4399}),
+	2009044: fixedBox(2009044, "300点券", false, BoxRewardGrant{Kind: "currency", ID: "cash", Quantity: 300}),
+	2004274: fixedBox(2004274, "圣诞每日礼包", true,
+		BoxRewardGrant{Kind: "currency", ID: "cash", Quantity: 50},
+		BoxRewardGrant{Kind: "item", ID: 2003017, Quantity: 2},
+		BoxRewardGrant{Kind: "item", ID: 3000111, Quantity: 50},
+		BoxRewardGrant{Kind: "item", ID: 3000102, Quantity: 50},
+	),
+}
+
+func resolveSpecialItemBox(gd *gamedata.Catalog, templateID int) (ShopBox, bool) {
+	if gd == nil || templateID <= 0 {
+		return ShopBox{}, false
+	}
+	row, err := gd.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(templateID)})
+	if err != nil {
+		return ShopBox{}, false
+	}
+	name := row["szName"]
+	if box, ok := staticSpecialBoxes[templateID]; ok {
+		if name != "" {
+			box.Name = name
+		}
+		return box, true
+	}
+
+	// Random shard pack (2003113): Minion, Baymax, Hades, Optimus Prime, Tiên Cá.
+	if templateID == 2003113 {
+		shardTanks := []int{10000060, 10000073, 10000092, 10000062, 10000065}
+		var grants []BoxRewardGrant
+		for _, tid := range shardTanks {
+			if sid, _, ok := gd.FindTankShardItem(tid); ok {
+				grants = append(grants, BoxRewardGrant{Kind: "item", ID: sid, Quantity: 1})
+			}
+		}
+		if len(grants) > 0 {
+			return ShopBox{ItemID: templateID, Name: name, Mode: "random", MaterialPercent: 100, MaterialRewards: grants}, true
+		}
+	}
+
+	// Level-up gift packs (2000201..2000208) & recharge packs (2001206, 2001208, 2001209).
+	if row["nType"] == "20" {
+		if templateID >= 2000201 && templateID <= 2000208 {
+			tier := templateID - 2000200
+			return fixedBox(templateID, name, false,
+				BoxRewardGrant{Kind: "currency", ID: "golden", Quantity: 5000 * tier},
+				BoxRewardGrant{Kind: "item", ID: 3000001, Quantity: 10 * tier},
+				BoxRewardGrant{Kind: "item", ID: 3000051, Quantity: 10 * tier},
+			), true
+		}
+		if templateID == 2001206 || templateID == 2001208 || templateID == 2001209 {
+			return fixedBox(templateID, name, false,
+				BoxRewardGrant{Kind: "currency", ID: "golden", Quantity: 50000},
+				BoxRewardGrant{Kind: "item", ID: 3000148, Quantity: 5},
+				BoxRewardGrant{Kind: "item", ID: 3000147, Quantity: 10},
+			), true
+		}
+	}
+
+	if row["nType"] != "27" {
+		return ShopBox{}, false
+	}
+
+	// Level-6 tank exclusive materials smashable with Búa Vạn Năng (iReuseB == 3000156).
+	if row["iReuseB"] == "3000156" && (row["iReuseA"] == "10000" || row["iReuseA"] == "10001") {
+		return ShopBox{
+			ItemID:          templateID,
+			Name:            name,
+			Mode:            "random",
+			MainPercent:     20,
+			MaterialPercent: 80,
+			MainRewards: []BoxRewardGrant{
+				{Kind: "item", ID: 3000148, Quantity: 1},
+				{Kind: "item", ID: 3000147, Quantity: 1},
+			},
+			MaterialRewards: []BoxRewardGrant{
+				{Kind: "item", ID: 3000003, Quantity: 10},
+				{Kind: "item", ID: 3000002, Quantity: 15},
+				{Kind: "item", ID: 3000001, Quantity: 20},
+			},
+		}, true
+	}
+
+	// Tank upgrade super packs (nType == 27 with iReuseD tankID and 大礼包/盒子 in name).
+	if tid, tErr := strconv.Atoi(row["iReuseD"]); tErr == nil && tid > 0 &&
+		(strings.Contains(name, "大礼包") || strings.Contains(name, "盒子")) {
+		rewards := []BoxRewardGrant{
+			{Kind: "item", ID: 3000147, Quantity: 2},
+			{Kind: "item", ID: 3000148, Quantity: 2},
+			{Kind: "item", ID: 3000051, Quantity: 10},
+			{Kind: "item", ID: 3000001, Quantity: 10},
+		}
+		if sid, _, hasShard := gd.FindTankShardItem(tid); hasShard {
+			rewards = append(rewards, BoxRewardGrant{Kind: "item", ID: sid, Quantity: 5})
+		}
+		return fixedBox(templateID, name, false, rewards...), true
+	}
+
 	return ShopBox{}, false
 }
 
@@ -343,58 +718,64 @@ func resolveItemPresentBox(gd *gamedata.Catalog, templateID int) (ShopBox, bool)
 	}, true
 }
 
-// resolveTankEggBox builds a 90/5/5 ShopBox from ItemTemplate_table.xml for tank eggs
-// whose description specifies: 90% 1-5 shards, 5% tank LV1, 5% common materials/silver.
-func resolveTankEggBox(gd *gamedata.Catalog, templateID int) (ShopBox, bool) {
+// resolveTankEggBox builds a ShopBox from ItemTemplate_table.xml for tank eggs
+// (either nType=69 or nType=27 egg items with an iReuseD target tank).
+func resolveTankEggBox(gd *gamedata.Catalog, templateID int, onlyType69 bool) (ShopBox, bool) {
 	if gd == nil || templateID <= 0 {
 		return ShopBox{}, false
 	}
 	row, err := gd.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(templateID)})
-	if err != nil || row["nType"] != "69" {
+	if err != nil {
 		return ShopBox{}, false
 	}
-	desc := row["szDesc"]
-	if !strings.Contains(desc, "Mở trứng: 90% nhận ngẫu nhiên") {
-		return ShopBox{}, false
+	nt := row["nType"]
+	if onlyType69 {
+		if nt != "69" {
+			return ShopBox{}, false
+		}
+	} else {
+		name := row["szName"]
+		if nt != "27" || row["iReuseA"] == "10000" || row["iReuseA"] == "10001" ||
+			(!strings.Contains(name, "蛋") && !strings.Contains(name, "Trứng")) {
+			return ShopBox{}, false
+		}
 	}
 	tankID, err := strconv.Atoi(row["iReuseD"])
 	if err != nil || tankID <= 0 {
 		return ShopBox{}, false
 	}
-	shardID, _, hasShard := gd.FindTankShardItem(tankID)
-	if !hasShard {
+	if _, err := gd.TableRow("TankBaseTemplate_table.xml", map[string]string{"nTankId": strconv.Itoa(tankID)}); err != nil {
 		return ShopBox{}, false
 	}
 
-	shardRewards := make([]BoxRewardGrant, 0, 5)
-	for qty := 1; qty <= 5; qty++ {
-		shardRewards = append(shardRewards, BoxRewardGrant{
-			Kind:     "item",
-			ID:       shardID,
-			Quantity: qty,
-		})
-	}
-
-	return ShopBox{
+	box := ShopBox{
 		ItemID:          templateID,
 		Name:            row["szName"],
 		Mode:            "random",
-		ShardPercent:    90,
-		MainPercent:     5,
-		MaterialPercent: 5,
 		DuplicatePolicy: "reject_owned_unique_main",
-		ShardRewards:    shardRewards,
 		MainRewards: []BoxRewardGrant{
 			{Kind: "tank", ID: tankID, Quantity: 1},
 		},
-		MaterialRewards: []BoxRewardGrant{
-			{Kind: "currency", ID: "golden", Quantity: 10000},
-			{Kind: "item", ID: 3000051, Quantity: 50},
-			{Kind: "item", ID: 3000001, Quantity: 50},
-			{Kind: "item", ID: 3000147, Quantity: 5},
-			{Kind: "item", ID: 3000148, Quantity: 5},
-		},
-	}, true
+		MaterialRewards: defaultEggMaterials,
+	}
+	if shardID, _, hasShard := gd.FindTankShardItem(tankID); hasShard {
+		shardRewards := make([]BoxRewardGrant, 0, 5)
+		for qty := 1; qty <= 5; qty++ {
+			shardRewards = append(shardRewards, BoxRewardGrant{
+				Kind:     "item",
+				ID:       shardID,
+				Quantity: qty,
+			})
+		}
+		box.ShardPercent = 90
+		box.MainPercent = 5
+		box.MaterialPercent = 5
+		box.ShardRewards = shardRewards
+	} else {
+		box.MainPercent = 10
+		box.MaterialPercent = 90
+	}
+	return box, true
 }
 
 func rewardKey(kind string, id any) string {

@@ -177,6 +177,8 @@ func TranslateSkinPacketsWithTable(packets []Packet, table SkinEffectTable, figh
 			owner := actor.OwnerID
 			if hasF && f.NPCTemplate != 0 {
 				tmpl = uint32(f.NPCTemplate)
+			} else if actor.NPCTemplateID != 0 {
+				tmpl = uint32(actor.NPCTemplateID)
 			} else if actor.OwnerID != 0 {
 				tmpl = uint32(actor.TankID)
 			}

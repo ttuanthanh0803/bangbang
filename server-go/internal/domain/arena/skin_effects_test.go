@@ -286,3 +286,39 @@ func TestTranslateSkinPacketsSpider10142Override(t *testing.T) {
 			sc.Fires[0].SkillTemplate, sc.Fires[1].SkillTemplate, sc.Fires[2].SkillTemplate)
 	}
 }
+
+func TestTranslateSkinPacketsDynamicSummonNPCTemplateID(t *testing.T) {
+	cat := loadTestCatalog(t)
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "skin-dynamic-npc",
+		SceneID: 44,
+		Map:     loadMap101(t, cat),
+		Catalog: cat,
+		Clock:   clock.NewFake(time.UnixMilli(1000)),
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	stats, _ := cat.TankStats(10000060, 1, 0)
+	owner := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, TankID: 10000060, Camp: 1, Human: true, Stats: stats,
+	})
+	summon := arena.NewTankActor(arena.TankActorConfig{
+		ID: 5001, TankID: 10000060, Camp: 1, IsNPC: true, IsSummon: true, OwnerID: 1, NPCTemplateID: 20007, Stats: stats,
+	})
+	ar.AddActor(owner, 1000)
+	ar.AddActor(summon, 1000)
+
+	// Only owner is in fighters map; summon was spawned dynamically with NPCTemplateID=20007.
+	fighters := map[int]arena.SkinFighter{
+		1: {TankID: 10000060, TankExt: 10508},
+	}
+	in := []arena.Packet{
+		arena.EncodeBuffAdd(2, 335103, 78, 1, 5001, 2000),
+	}
+	out := arena.TranslateSkinPackets(in, fighters, ar, owner)
+	want := mustDecodeHex(t, "02000000df4506004e0000000189130000d0070000")
+	if len(out) != 1 || !bytes.Equal(out[0].Payload, want) {
+		t.Fatalf("dynamic summon NPC buff translation = %x, want %x", out[0].Payload, want)
+	}
+}

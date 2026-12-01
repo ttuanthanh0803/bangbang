@@ -70,7 +70,11 @@ const (
 	MsgCBoosterTransfer    uint16 = 159
 	MsgCSplitItem          uint16 = 162
 	MsgCBoosterEquip       uint16 = 166
-	MsgCTankUpgrade        uint16 = 203
+	MsgCRequestRoulette          uint16 = 161
+	MsgCOpenFuncNotifyUI         uint16 = 354
+	MsgCCloseFuncNotifyUI        uint16 = 355
+	MsgCRequestRouletteAwardList uint16 = 554
+	MsgCTankUpgrade              uint16 = 203
 	MsgCTankStrengthen     uint16 = 204
 	MsgCTankSkin           uint16 = 207
 	MsgCTankHalo           uint16 = 210
@@ -111,9 +115,10 @@ const (
 	MsgCGuildQuerySnapshot    uint16 = 666
 	MsgCGuildView             uint16 = 667
 	MsgCGuildMoveMember       uint16 = 668
-	MsgCGuildInviteTeam       uint16 = 669
-	MsgCGuildAcceptTeamInvite uint16 = 670
-	MsgCGuildResearchSkill    uint16 = 672
+	MsgCGuildInviteTeam          uint16 = 669
+	MsgCGuildAcceptTeamInvite    uint16 = 670
+	MsgCGuildChangeTeamPvEFlag   uint16 = 671
+	MsgCGuildResearchSkill       uint16 = 672
 	MsgCGuildInvite           uint16 = 778
 	MsgCRelationAdd           uint16 = 701
 	MsgCRelationDelete        uint16 = 702
@@ -170,6 +175,10 @@ const (
 	MsgSInventoryDelete       uint16 = 1103
 	MsgSSettleAward           uint16 = 1104
 	MsgSBoosterResult         uint16 = 1106
+	MsgSNotifyRouletteCount         uint16 = 1030
+	MsgSNotifyRouletteRet           uint16 = 1107
+	MsgSNotifyRouletteAwardList     uint16 = 1515
+	MsgSNotifyGlobalRouletteGiftNum uint16 = 4223
 	MsgSGarageList            uint16 = 1150
 	MsgSTankUpdate            uint16 = 1151
 	MsgSTankUpgradeFail       uint16 = 1153
@@ -201,6 +210,7 @@ const (
 	MsgSCrystalSellResult     uint16 = 1459
 	MsgSTip                   uint16 = 1501
 	MsgSGuildBuddyList        uint16 = 1508
+	MsgSUpdateBuddyBrief      uint16 = 1509
 	MsgSSetBattleMode         uint16 = 1521
 	MsgSDrawGoldenPoolResult  uint16 = 1522
 	MsgSCrystalExtraLimit     uint16 = 1524
@@ -286,8 +296,8 @@ var m8Messages = map[uint16]struct{}{
 	60000: {}, 60002: {}, 60004: {}, 60006: {}, 60008: {}, 60010: {},
 	350: {}, 556: {}, 557: {}, 559: {},
 	68: {}, 69: {}, 70: {}, 71: {}, 74: {}, 75: {}, 76: {}, 77: {}, 78: {}, 79: {}, 80: {}, 88: {}, 89: {}, 90: {},
-	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 164: {}, 166: {}, 167: {},
-	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 212: {}, 213: {}, 250: {}, 280: {}, 304: {}, 362: {}, 558: {},
+	153: {}, 155: {}, 156: {}, 157: {}, 158: {}, 159: {}, 161: {}, 164: {}, 166: {}, 167: {},
+	200: {}, 203: {}, 204: {}, 207: {}, 210: {}, 212: {}, 213: {}, 250: {}, 280: {}, 304: {}, 354: {}, 355: {}, 362: {}, 554: {}, 558: {},
 	320: {}, 321: {}, 322: {},
 	423: {}, 424: {}, 425: {}, 426: {}, 427: {}, 430: {}, 560: {},
 	651: {}, 652: {}, 653: {}, 654: {}, 655: {}, 656: {}, 657: {}, 658: {}, 659: {},

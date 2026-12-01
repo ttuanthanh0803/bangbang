@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/bangbang/server-go/internal/clock"
@@ -405,6 +407,306 @@ func useTankCard(
 	}, nil
 }
 
+func validateConsumableItem(target *sqlcdb.InventoryItem, reqCount int32) (int, error) {
+	flags := uint32(target.ExtFlag)
+	if flags&2 != 0 {
+		return 0, errors.New("Vật phẩm/trợ thủ đang khóa bảo vệ; không sử dụng.")
+	}
+	if flags&^uint32(17) != 0 {
+		return 0, errors.New("Vật phẩm đang có cờ bảo vệ/trạng thái chưa hỗ trợ; chưa sử dụng.")
+	}
+	if target.LifeTime != 0 {
+		return 0, errors.New("Chưa hỗ trợ sử dụng vật phẩm có thời hạn.")
+	}
+	batchLimit := 1
+	if reqCount <= 0 {
+		batchLimit = int(target.Count)
+	} else {
+		batchLimit = int(reqCount)
+		if batchLimit > int(target.Count) {
+			batchLimit = int(target.Count)
+		}
+	}
+	if batchLimit <= 0 {
+		return 0, errors.New("Số lượng sử dụng không hợp lệ.")
+	}
+	return batchLimit, nil
+}
+
+func consumeInventoryItemTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	profileID int64,
+	items *[]sqlcdb.InventoryItem,
+	targetUUID string,
+	container int32,
+	consumeQty int32,
+) ([][]byte, error) {
+	for i := range *items {
+		it := &(*items)[i]
+		if it.Container != container || it.Uuid != targetUUID {
+			continue
+		}
+		if it.Count < consumeQty {
+			return nil, errors.New("Số lượng vật phẩm không đủ.")
+		}
+		if it.Count <= consumeQty {
+			slot := it.SlotNo
+			uid := it.Uuid
+			if err := q.DeleteInventoryItem(ctx, sqlcdb.DeleteInventoryItemParams{
+				ProfileID: profileID,
+				Container: it.Container,
+				Uuid:      it.Uuid,
+			}); err != nil {
+				return nil, err
+			}
+			*items = append((*items)[:i], (*items)[i+1:]...)
+			return [][]byte{protocol.EncodeInventoryDelete(uint32(container), []int16{slot}, []string{uid})}, nil
+		}
+		it.Count -= consumeQty
+		if err := q.UpdateInventoryItemCountAndFlags(ctx, sqlcdb.UpdateInventoryItemCountAndFlagsParams{
+			ProfileID: profileID,
+			Container: it.Container,
+			Uuid:      it.Uuid,
+			Count:     it.Count,
+			ExtFlag:   it.ExtFlag,
+		}); err != nil {
+			return nil, err
+		}
+		return [][]byte{protocol.EncodeFrame(
+			protocol.MsgSInventoryList,
+			protocol.EncodeInventoryList(uint32(container), []protocol.InventoryItem{dbItemToWire(*it)}, 2),
+		)}, nil
+	}
+	return nil, errors.New("Không tìm thấy vật phẩm trong ô đã chọn.")
+}
+
+func useGuildContribCard(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	clk clock.Clock,
+	profileID int64,
+	profile sqlcdb.Profile,
+	items *[]sqlcdb.InventoryItem,
+	target *sqlcdb.InventoryItem,
+	reqCount int32,
+	itemRow gamedata.Row,
+) (CosmeticResult, error) {
+	usedCount, err := validateConsumableItem(target, reqCount)
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+	mine, err := q.GetGuildMemberByProfile(ctx, profileID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CosmeticResult{}, errors.New("Bạn chưa tham gia Guild.")
+		}
+		return CosmeticResult{}, err
+	}
+	g, err := q.GetGuildByIDForUpdate(ctx, mine.GuildID)
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+	var t sqlcdb.GuildTeam
+	hasTeam := mine.TeamID > 0
+	if hasTeam {
+		t, err = q.GetGuildTeamByID(ctx, mine.TeamID)
+		if err != nil {
+			return CosmeticResult{}, err
+		}
+	}
+
+	guildCoinPer := int64(atoiDef(itemRow["iReuseA"]))
+	meritPer := int64(atoiDef(itemRow["iReuseB"]))
+	if meritPer <= 0 {
+		meritPer = guildCoinPer
+	}
+	if guildCoinPer <= 0 && meritPer <= 0 {
+		return CosmeticResult{}, errors.New("Thẻ cống hiến Guild chưa có cấu hình hợp lệ.")
+	}
+	guildCoinAdd := guildCoinPer * int64(usedCount)
+	meritAdd := meritPer * int64(usedCount)
+
+	if g.Coin < 0 || g.Coin > math.MaxInt32-guildCoinAdd ||
+		mine.Merit < 0 || mine.Merit > math.MaxInt32-meritAdd ||
+		mine.AllMerit < 0 || mine.AllMerit > math.MaxInt32-meritAdd ||
+		(hasTeam && (t.Merit < 0 || t.Merit > math.MaxInt32-meritAdd)) {
+		return CosmeticResult{}, errors.New("Quỹ hoặc cống hiến Guild sẽ vượt giới hạn tối đa.")
+	}
+
+	frames, err := consumeInventoryItemTx(ctx, q, profileID, items, target.Uuid, target.Container, int32(usedCount))
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+
+	g.Coin += guildCoinAdd
+	mine.Merit += meritAdd
+	mine.AllMerit += meritAdd
+
+	if err := saveGuildTx(ctx, q, g); err != nil {
+		return CosmeticResult{}, err
+	}
+	if hasTeam {
+		t.Merit += meritAdd
+		if err := saveGuildTeamTx(ctx, q, t); err != nil {
+			return CosmeticResult{}, err
+		}
+	}
+	if err := q.UpdateGuildMember(ctx, sqlcdb.UpdateGuildMemberParams{
+		ProfileID:        mine.ProfileID,
+		TeamID:           mine.TeamID,
+		TransferredAtSec: mine.TransferredAtSec,
+		Merit:            mine.Merit,
+		AllMerit:         mine.AllMerit,
+	}); err != nil {
+		return CosmeticResult{}, err
+	}
+
+	day := clk.Now().UTC().Format("2006-01-02")
+	if guildFrames, gErr := BuildGuildSnapshot(ctx, q, profileID, day, nil); gErr == nil {
+		frames = append(frames, guildFrames...)
+	}
+	frames = append(frames, protocol.EncodeTip(
+		uint32(protocol.MsgCUseItem),
+		fmt.Sprintf("Đóng góp thành công +%d quỹ Guild, +%d cống hiến!", guildCoinAdd, meritAdd),
+	))
+	return CosmeticResult{
+		Avatar:     profile.Avatar,
+		DecorateID: profile.DecorateID,
+		Frames:     frames,
+	}, nil
+}
+
+func useExpCard(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	cat *gamedata.Catalog,
+	profileID int64,
+	profile sqlcdb.Profile,
+	items *[]sqlcdb.InventoryItem,
+	target *sqlcdb.InventoryItem,
+	reqCount int32,
+	itemRow gamedata.Row,
+) (CosmeticResult, error) {
+	usedCount, err := validateConsumableItem(target, reqCount)
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+	expPer := atoiDef(itemRow["iReuseA"])
+	if expPer <= 0 {
+		return CosmeticResult{}, errors.New("Thẻ kinh nghiệm chưa có cấu hình hợp lệ.")
+	}
+	totalExp64 := int64(expPer) * int64(usedCount)
+	if totalExp64 <= 0 || totalExp64 > math.MaxInt32 {
+		return CosmeticResult{}, errors.New("Số lượng kinh nghiệm vượt giới hạn.")
+	}
+	totalExp := int(totalExp64)
+	frames, err := consumeInventoryItemTx(ctx, q, profileID, items, target.Uuid, target.Container, int32(usedCount))
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+
+	oldLevel := max(1, int(profile.Level))
+	newLevel := oldLevel
+	newExp64 := int64(profile.Exp) + totalExp64
+	if cat != nil {
+		for {
+			row, rErr := cat.TableRow("CharLevelTemplate_table.xml", map[string]string{"nLevel": strconv.Itoa(newLevel)})
+			if rErr != nil {
+				break
+			}
+			need := int64(atoiDef(strings.TrimSpace(row["iNeedExp"])))
+			if need <= 0 || newExp64 < need {
+				break
+			}
+			newExp64 -= need
+			newLevel++
+		}
+	}
+	if newExp64 > math.MaxInt32 {
+		newExp64 = math.MaxInt32
+	}
+	newExp := int(newExp64)
+	if _, err := q.UpdateProfileLevelAndExp(ctx, sqlcdb.UpdateProfileLevelAndExpParams{
+		ProfileID: profileID,
+		Level:     int16(newLevel),
+		Exp:       int32(newExp),
+	}); err != nil {
+		return CosmeticResult{}, err
+	}
+
+	frames = append(frames, protocol.EncodeNotifyCharExp(uint32(newExp), int32(totalExp), 1))
+	if newLevel > oldLevel {
+		frames = append(frames, protocol.EncodeNotifyAddLevel(uint32(profileID), uint32(newLevel), 1))
+	}
+	frames = append(frames,
+		protocol.EncodeSettleAwardFull(protocol.SettleAwardInfo{
+			OpType: 3,
+			Exp:    int32(totalExp),
+			IsShow: 1,
+		}),
+		protocol.EncodeTip(uint32(protocol.MsgCUseItem), fmt.Sprintf("Sử dụng thành công: +%d EXP!", totalExp)),
+	)
+	return CosmeticResult{
+		Avatar:     profile.Avatar,
+		DecorateID: profile.DecorateID,
+		Frames:     frames,
+	}, nil
+}
+
+func useVoucherCard(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	profileID int64,
+	profile sqlcdb.Profile,
+	items *[]sqlcdb.InventoryItem,
+	target *sqlcdb.InventoryItem,
+	reqCount int32,
+	itemRow gamedata.Row,
+) (CosmeticResult, error) {
+	usedCount, err := validateConsumableItem(target, reqCount)
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+	amountPer := int64(atoiDef(itemRow["iReuseB"]))
+	if itemRow["nType"] == "50" {
+		// Global gift pool prize card (5000001): iReuseA=100, iReuseB=10 -> 1000 voucher.
+		if amountPer <= 10 {
+			amountPer = 1000
+		}
+	}
+	if amountPer <= 0 {
+		return CosmeticResult{}, errors.New("Thẻ xu khóa chưa có cấu hình hợp lệ.")
+	}
+	totalVoucher := amountPer * int64(usedCount)
+	if totalVoucher <= 0 || totalVoucher > math.MaxInt32 {
+		return CosmeticResult{}, errors.New("Số lượng Xu Khóa vượt giới hạn.")
+	}
+	frames, err := consumeInventoryItemTx(ctx, q, profileID, items, target.Uuid, target.Container, int32(usedCount))
+	if err != nil {
+		return CosmeticResult{}, err
+	}
+	opID := fmt.Sprintf("use-voucher-%d-%d", profileID, time.Now().UnixNano())
+	if err := ApplyCurrencyDeltaTx(ctx, q, &profile, CurrencyVoucher, totalVoucher, "use_voucher_card", opID); err != nil {
+		return CosmeticResult{}, err
+	}
+
+	outFrames := append([][]byte{protocol.EncodeCurrencyUpdate(CurrenciesOf(profile))}, frames...)
+	outFrames = append(outFrames,
+		protocol.EncodeSettleAwardFull(protocol.SettleAwardInfo{
+			OpType: 3,
+			Gift:   int32(totalVoucher),
+			IsShow: 1,
+		}),
+		protocol.EncodeTip(uint32(protocol.MsgCUseItem), fmt.Sprintf("Nhận thành công %d Xu Khóa!", totalVoucher)),
+	)
+	return CosmeticResult{
+		Avatar:     profile.Avatar,
+		DecorateID: profile.DecorateID,
+		Frames:     outFrames,
+	}, nil
+}
+
 func applyBoxOpen(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -451,6 +753,9 @@ func applyBoxOpen(
 		if target == nil && req.Slot < 0 {
 			for i := range items {
 				if items[i].Container == int32(req.Container) && items[i].Count > 0 {
+					if _, _, needsHammer := requiredHammerForBox(cat, int(items[i].TemplateID)); needsHammer {
+						continue
+					}
 					if _, exists := resolveShopBox(shopCat, cat, int(items[i].TemplateID)); exists {
 						target = &items[i]
 						break
@@ -462,7 +767,7 @@ func applyBoxOpen(
 			return errors.New("Không tìm thấy vật phẩm trong ô đã chọn.")
 		}
 
-		// Check if target is a Thẻ Tank (nType == 46) or VIP Card (nType == 22, 54) in ItemTemplate_table.xml
+		// Check direct-use ItemTemplate nType handlers before box resolution.
 		if cat != nil {
 			if itemRow, err := cat.TableRow("ItemTemplate_table.xml", map[string]string{"nItemId": strconv.Itoa(int(target.TemplateID))}); err == nil {
 				switch itemRow["nType"] {
@@ -487,6 +792,27 @@ func applyBoxOpen(
 					}
 					res = cardRes
 					return nil
+				case "44":
+					cardRes, cErr := useGuildContribCard(ctx, q, clock.NewReal(), profileID, profile, &items, target, req.Count, itemRow)
+					if cErr != nil {
+						return cErr
+					}
+					res = cardRes
+					return nil
+				case "25":
+					cardRes, cErr := useExpCard(ctx, q, cat, profileID, profile, &items, target, req.Count, itemRow)
+					if cErr != nil {
+						return cErr
+					}
+					res = cardRes
+					return nil
+				case "50", "51":
+					cardRes, cErr := useVoucherCard(ctx, q, profileID, profile, &items, target, req.Count, itemRow)
+					if cErr != nil {
+						return cErr
+					}
+					res = cardRes
+					return nil
 				}
 			}
 		}
@@ -504,28 +830,27 @@ func applyBoxOpen(
 			return errors.New("Vật phẩm này chưa có cơ chế sử dụng được hỗ trợ.")
 		}
 
-		flags := uint32(target.ExtFlag)
-		if flags&2 != 0 {
-			return errors.New("Vật phẩm/trợ thủ đang khóa bảo vệ; không mở hộp.")
-		}
-		if flags&^uint32(17) != 0 {
-			return errors.New("Vật phẩm đang có cờ bảo vệ/trạng thái chưa hỗ trợ; chưa mở hộp.")
-		}
-		if target.LifeTime != 0 {
-			return errors.New("Chưa hỗ trợ mở vật phẩm có thời hạn.")
+		batchLimit, err := validateConsumableItem(target, req.Count)
+		if err != nil {
+			return err
 		}
 
-		batchLimit := 1
-		if req.Count <= 0 {
-			batchLimit = int(target.Count)
-		} else {
-			batchLimit = int(req.Count)
-			if batchLimit > int(target.Count) {
-				batchLimit = int(target.Count)
+		// Some boxes (e.g. iReuseB pointing to an nType=34 hammer) require 1 hammer per open.
+		var requiredHammerID int
+		if hID, hName, needsHammer := requiredHammerForBox(cat, int(target.TemplateID)); needsHammer {
+			requiredHammerID = hID
+			hammerAvail := 0
+			for _, it := range items {
+				if it.Container == 2 && int(it.TemplateID) == requiredHammerID && it.Count > 0 && (uint32(it.ExtFlag)&2) == 0 && it.LifeTime == 0 {
+					hammerAvail += int(it.Count)
+				}
 			}
-		}
-		if batchLimit <= 0 {
-			return errors.New("Số lượng mở không hợp lệ.")
+			if hammerAvail <= 0 {
+				return fmt.Errorf("Cần có %s để mở vật phẩm này.", hName)
+			}
+			if batchLimit > hammerAvail {
+				batchLimit = hammerAvail
+			}
 		}
 
 		ref := shopItemRef{
@@ -752,6 +1077,30 @@ func applyBoxOpen(
 			return err
 		}
 
+		if requiredHammerID > 0 {
+			rem := int32(actualOpened)
+			for rem > 0 {
+				var hammerUUID string
+				var take int32
+				for _, it := range items {
+					if it.Container == 2 && int(it.TemplateID) == requiredHammerID && it.Count > 0 && (uint32(it.ExtFlag)&2) == 0 && it.LifeTime == 0 {
+						hammerUUID = it.Uuid
+						take = min(rem, it.Count)
+						break
+					}
+				}
+				if hammerUUID == "" || take <= 0 {
+					return errors.New("Không đủ búa để mở vật phẩm.")
+				}
+				hFrames, hErr := consumeInventoryItemTx(ctx, q, profileID, &items, hammerUUID, 2, take)
+				if hErr != nil {
+					return hErr
+				}
+				nativeFrames = append(nativeFrames, hFrames...)
+				rem -= take
+			}
+		}
+
 		receipt := map[string]any{
 			"operation_id":  opID,
 			"profile_id":    profileID,
@@ -772,29 +1121,39 @@ func applyBoxOpen(
 
 		var settleItems []protocol.AwardEntry
 		var settleTanks []uint32
-		var settleGold int32
+		var settleCash, settleGift, settleGold int32
 
 		for _, g := range commitBranch.grants {
 			qty := int32(g.Quantity)
 			if qty <= 0 {
 				qty = 1
 			}
-			if g.Kind == "tank" {
+			switch g.Kind {
+			case "tank":
 				tid, _ := grantIDInt(g.ID)
 				settleTanks = append(settleTanks, uint32(tid))
-			} else if g.Kind == "item" {
+			case "item":
 				iid, _ := grantIDInt(g.ID)
 				settleItems = append(settleItems, protocol.AwardEntry{
 					TemplateID: uint32(iid),
 					Count:      qty,
 				})
-			} else if g.Kind == "currency" {
-				settleGold += qty
+			case "currency":
+				switch fmt.Sprint(g.ID) {
+				case "cash", CurrencyGold:
+					settleCash += qty
+				case "gift", CurrencyVoucher:
+					settleGift += qty
+				default:
+					settleGold += qty
+				}
 			}
 		}
 
 		settleFrame := protocol.EncodeSettleAwardFull(protocol.SettleAwardInfo{
 			OpType:  3, // SETTLE_TYPE.ST_USE_ITEM
+			Cash:    settleCash,
+			Gift:    settleGift,
 			Golden:  settleGold,
 			Entries: settleItems,
 			TankIDs: settleTanks,
@@ -858,13 +1217,21 @@ func tryNormalShopBuy(
 	}
 	shopCat, err := LoadNormalShopCatalog(cat)
 	if err != nil {
-		return CosmeticResult{}, false
+		shopCat = &NormalShopCatalog{}
 	}
 	var offer *ShopOffer
 	for i := range shopCat.Offers {
 		if shopCat.Offers[i].Available && shopCat.Offers[i].GoodsID == int(pkt.Goods) {
 			offer = &shopCat.Offers[i]
 			break
+		}
+	}
+	if offer == nil {
+		if ticketOffer, ok := RouletteTicketOfferByGoodsID(int(pkt.Goods)); ok {
+			shopCopy := *shopCat
+			shopCopy.Offers = append(append([]ShopOffer(nil), shopCat.Offers...), ticketOffer)
+			shopCat = &shopCopy
+			offer = &shopCat.Offers[len(shopCat.Offers)-1]
 		}
 	}
 	if offer == nil {
@@ -1480,6 +1847,11 @@ func BuildQuickShopXML(catalog *gamedata.Catalog, qs url.Values, nowSec int64) [
 		}
 		if vo, ok := VIPPayOfferByItemID(tid); ok {
 			writeNormalShopOfferRow(&rowsBuf, vo.ToShopOffer(), amount, 4, 1)
+			amount++
+			continue
+		}
+		if ro, ok := RouletteTicketOfferByItemID(tid); ok {
+			writeNormalShopOfferRow(&rowsBuf, ro, amount, 4, 1)
 			amount++
 			continue
 		}

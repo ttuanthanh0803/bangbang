@@ -171,8 +171,9 @@ type RoomConfig struct {
 	ModeKey        string
 	RoomType       int // 1=ROOM_FREELY (Đấu Tự Do), 2=ROOM_PVP (Đấu Ngẫu Nhiên / legacy rooms-v1), 9=ROOM_LADDER_PVP (Đấu Rank)
 	MaxPlayers     int // 10 for ROOM_FREELY / battle, 5 for ROOM_PVP 1-team party waiting room
-	MinPlayers     int // 2 for ROOM_FREELY, 1 for ROOM_PVP party waiting room
+	MinPlayers     int // 2 for ROOM_FREELY, 1 for ROOM_PVP party waiting room, 4 for ROOM_TEAM_PVE
 	Password       uint32
+	GuildTeamID    int64 // non-zero for ROOM_TEAM_PVE rooms bound to a specific guild team
 	RandomMap      bool // true when MapID==0 ("Bản đồ ngẫu nhiên") in waiting room
 	PartyRoom      bool // true for 5-player ROOM_PVP party waiting rooms
 	EphemeralMatch bool // true for solo-queued ROOM_PVP matches that detach after C613
@@ -215,6 +216,7 @@ type RoomView struct {
 	MaxPlayers  int               `json:"max_players"`
 	MinPlayers  int               `json:"min_players"`
 	HasPassword bool              `json:"has_password"`
+	GuildTeamID int64             `json:"guild_team_id,omitempty"`
 	BotAICamps  map[string]string `json:"bot_ai_camps"`
 	Seats      []SeatView        `json:"seats"`
 	HumanCount int               `json:"human_count"`

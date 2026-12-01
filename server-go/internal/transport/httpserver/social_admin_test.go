@@ -508,3 +508,65 @@ func TestCookieAdminSessionRateLimitAndEndpoints(t *testing.T) {
 		t.Fatalf("POST /api/admin/mail/send = (%d, %s)", rMailSend.Code, rMailSend.Body.String())
 	}
 }
+
+func TestTeamLeaderboardPlaceSorting(t *testing.T) {
+	pool, _ := pgtest.OpenTestDB(t)
+	cat := loadCatalogForHTTP(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx := context.Background()
+	q := sqlcdb.New(pool)
+
+	if _, err := q.CreateUser(ctx, sqlcdb.CreateUserParams{Username: "team_u1", PasswordHash: "h"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	pid, _ := q.NextProfileID(ctx)
+	if _, err := q.CreateProfile(ctx, sqlcdb.CreateProfileParams{
+		ProfileID: pid, Username: "team_u1", CharUuid: "char-team-1", Name: "TeamLead",
+		Level: 10, Sex: 1, Avatar: 2801001, InventorySlots: 90, SelectedTankUuid: "t1", TankID: 10000001, TankLevel: 1,
+	}); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	g, err := q.CreateGuild(ctx, sqlcdb.CreateGuildParams{
+		Name: "G_PLACE", Level: 3, LeaderProfileID: pid, CreatedAtSec: 1700000000, ResearchJson: []byte("{}"),
+	})
+	if err != nil {
+		t.Fatalf("CreateGuild: %v", err)
+	}
+	if _, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+		GuildID: g.ID, Name: "HighLevelLowGlory", LeaderProfileID: pid, CreatedAtSec: 1700000000,
+		Level: 5, Glory: 10, Merit: 100,
+	}); err != nil {
+		t.Fatalf("CreateGuildTeam 1: %v", err)
+	}
+	if _, err := q.CreateGuildTeam(ctx, sqlcdb.CreateGuildTeamParams{
+		GuildID: g.ID, Name: "LowLevelHighGlory", LeaderProfileID: pid, CreatedAtSec: 1700000000,
+		Level: 2, Glory: 500, Merit: 200,
+	}); err != nil {
+		t.Fatalf("CreateGuildTeam 2: %v", err)
+	}
+
+	mux := httpserver.NewMux(httpserver.Options{Pool: pool, Catalog: cat, Clock: clk})
+
+	req := httptest.NewRequest(http.MethodGet, "/capi/cTeamServerList.php?h=299001&p=1&li=10&s=place", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Amount int              `json:"amount"`
+		Datas  []map[string]any `json:"datas"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Amount != 2 || len(out.Datas) != 2 {
+		t.Fatalf("unexpected team list: %+v", out)
+	}
+	if out.Datas[0]["team_name"] != "LowLevelHighGlory" || int(out.Datas[0]["rank"].(float64)) != 1 {
+		t.Fatalf("rank 1 mismatch: %+v", out.Datas[0])
+	}
+	if out.Datas[1]["team_name"] != "HighLevelLowGlory" || int(out.Datas[1]["rank"].(float64)) != 2 {
+		t.Fatalf("rank 2 mismatch: %+v", out.Datas[1])
+	}
+}
