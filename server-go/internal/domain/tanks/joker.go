@@ -2,6 +2,8 @@ package tanks
 
 import (
 	"math"
+	"strconv"
+	"strings"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -32,6 +34,7 @@ type JokerBehavior struct {
 	eNextCharge    arena.Deadline
 	passiveReadyAt arena.Deadline
 	untargetable   bool
+	borrowed       bool
 	marks          map[int]*jokerMark
 }
 
@@ -46,8 +49,22 @@ func (j *JokerBehavior) HandlesSlot0Cast() bool {
 	return true
 }
 
+// SetBorrowedMode suppresses Joker's passive _proc and host slot overwrites when piloted by Kakashi's borrowed E.
+func (j *JokerBehavior) SetBorrowedMode(borrowed bool) {
+	j.borrowed = borrowed
+}
+
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (j *JokerBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if j.eNextCharge.Active {
+		j.eNextCharge.Set(max64(nowMS, j.eNextCharge.AtMS-deltaMS))
+	}
+	j.syncECharge(self)
+	return true
+}
+
 func (j *JokerBehavior) syncECharge(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if j.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(1)
@@ -68,10 +85,11 @@ func (j *JokerBehavior) syncECharge(self *arena.TankActor) {
 }
 
 func (j *JokerBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if j.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range jokerSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := jokerSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -83,6 +101,9 @@ func (j *JokerBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (j *JokerBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if j.borrowed {
+		return
+	}
 	cnt := int8(-1)
 	var nextCharge int64
 	if slot == 1 {
@@ -149,7 +170,7 @@ func (j *JokerBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int6
 }
 
 func (j *JokerBehavior) proc(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
-	if !self.Alive || gen != self.Generation || (j.passiveReadyAt.Active && nowMS < j.passiveReadyAt.AtMS) {
+	if j.borrowed || !self.Alive || gen != self.Generation || (j.passiveReadyAt.Active && nowMS < j.passiveReadyAt.AtMS) {
 		return
 	}
 	j.passiveReadyAt.Set(nowMS + 250)
@@ -333,11 +354,24 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			Behavior: cloneBeh,
 		}, nowMS)
 		if err == nil && clone != nil {
-			clone.MaxHP = self.MaxHP
-			clone.HP = self.MaxHP
+			clone.NPCTemplateID = 451401
+			clone.MaxHP = cloneDec(self.MaxHP)
+			clone.HP = cloneDec(self.MaxHP)
+			if clone.Stats == nil {
+				clone.Stats = make(gamedata.Row, len(self.Stats)+7)
+			}
+			for k, v := range self.Stats {
+				clone.Stats[k] = v
+			}
 			clone.Stats["iHp"] = self.MaxHP.String()
 			for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
 				clone.Stats[k] = self.CombatStat(a, k, nowMS).String()
+			}
+			if sp, convErr := strconv.ParseInt(strings.TrimSpace(clone.Stats["iSpeed"]), 10, 64); convErr == nil {
+				clone.LastSpeed = sp
+			}
+			if iv, convErr := strconv.ParseInt(strings.TrimSpace(clone.Stats["iFireInterv"]), 10, 64); convErr == nil {
+				clone.LastInterval = iv
 			}
 			hpCeil, _ := a.DecCtx.CeilInt64(clone.HP)
 			maxHPCeil, _ := a.DecCtx.CeilInt64(clone.MaxHP)
@@ -358,7 +392,14 @@ func (j *JokerBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		blinkDest := self.BlinkDestination(a, start, geometry.PointAt(start, dest, frac), nowMS)
 		self.Position = blinkDest
 		self.Motion = nil
-		emitMoveScene(a, self, blinkDest, 0, 5)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(self.ID),
+			X:         int16(blinkDest.X),
+			Y:         int16(blinkDest.Y),
+			Speed:     0,
+			Direction: 8,
+			Kind:      5,
+		})
 		applyBuffIDs(a, self, self, nowMS, 451403)
 		j.updateVis(a, self, nowMS)
 	}
@@ -406,8 +447,8 @@ func (c *jokerCloneBehavior) OnDamage(a *arena.Arena, self *arena.TankActor, _ *
 	}
 }
 
-func (c *jokerCloneBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, beforeHP, nextHP *apd.Decimal, _ *arena.TankActor, nowMS int64) {
-	if beforeHP.Sign() > 0 && nextHP.Sign() <= 0 && !c.exploded {
+func (c *jokerCloneBehavior) OnDeath(a *arena.Arena, self *arena.TankActor, _ *arena.TankActor, nowMS int64) {
+	if !c.exploded {
 		c.exploded = true
 		if owner, ok := a.Actor(c.ownerID); ok {
 			pos := self.PositionAt(nowMS)

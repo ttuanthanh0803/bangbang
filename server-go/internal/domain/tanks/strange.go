@@ -50,16 +50,23 @@ type strangeShadowBehavior struct {
 }
 
 func (s *strangeShadowBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	self.NPCTemplateID = 357201
 	if s.stats != nil {
 		self.Stats = s.stats
 	}
 	if s.maxHP != nil {
-		self.MaxHP = s.maxHP
+		var cp apd.Decimal
+		cp.Set(s.maxHP)
+		self.MaxHP = &cp
 	}
 	if s.hp != nil {
-		self.HP = s.hp
+		var cp apd.Decimal
+		cp.Set(s.hp)
+		self.HP = &cp
 		if self.MaxHP != nil && self.HP.Cmp(self.MaxHP) > 0 {
-			self.HP = self.MaxHP
+			var mcp apd.Decimal
+			mcp.Set(self.MaxHP)
+			self.HP = &mcp
 		}
 	}
 	self.LastSpeed = 0
@@ -99,6 +106,7 @@ type StrangeBehavior struct {
 	reveal      *strangeReveal
 	shieldPower *apd.Decimal
 	rMarks      map[arena.ActorGenKey]*strangeMark
+	borrowed    bool
 }
 
 // NewStrangeBehavior constructs a Doctor Strange tank behavior.
@@ -107,6 +115,11 @@ func NewStrangeBehavior() arena.TankBehavior {
 		shieldPower: pycompat.DecimalFromInt(0),
 		rMarks:      make(map[arena.ActorGenKey]*strangeMark),
 	}
+}
+
+// SetBorrowedMode suppresses Strange's independent passives and direct slot CD emission when piloted by Kakashi's borrowed E.
+func (t *StrangeBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
 }
 
 func (t *StrangeBehavior) HandlesSlot0Cast() bool { return true }
@@ -138,6 +151,12 @@ func (t *StrangeBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 }
 
 func (t *StrangeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if t.borrowed {
+		return
+	}
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot && a.DamageContextID != 0 {
+		return
+	}
 	endMS := self.CooldownEnd(slot)
 	if slot == 1 && t.shadow != nil {
 		endMS = t.shadow.begin.AtMS + 1000
@@ -146,6 +165,9 @@ func (t *StrangeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 }
 
 func (t *StrangeBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	t.ready, t.shadow, t.reveal = nil, nil, nil
 	t.shieldPower = pycompat.DecimalFromInt(0)
 	t.rMarks = make(map[arena.ActorGenKey]*strangeMark)
@@ -181,7 +203,7 @@ func (t *StrangeBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 	}
 	if !self.Alive && t.shadow != nil {
 		if clone, ok := a.Actor(t.shadow.id); ok && clone.Alive {
-			clone.CommitHP(a, zeroDecimal(), self, false, nowMS)
+			clone.CommitHP(a, zeroDecimal(), clone, false, nowMS)
 		}
 		t.shadow = nil
 	}
@@ -198,7 +220,7 @@ func (t *StrangeBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.Tank
 }
 
 func (t *StrangeBehavior) grantShield(a *arena.Arena, self *arena.TankActor, gen int, power *apd.Decimal, nowMS int64) {
-	if !self.Alive || self.Generation != gen || a.Finished() {
+	if t.borrowed || !self.Alive || self.Generation != gen || a.Finished() {
 		return
 	}
 	self.RemoveBuffByTemplate(a, 357111, nowMS)
@@ -210,7 +232,7 @@ func (t *StrangeBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff
 	if buff == nil {
 		return
 	}
-	if buff.TemplateID == 357111 && self.Alive && !a.Finished() {
+	if !t.borrowed && buff.TemplateID == 357111 && self.Alive && !a.Finished() {
 		power := t.shieldPower
 		t.shieldPower = pycompat.DecimalFromInt(0)
 		pos := self.PositionAt(nowMS)
@@ -237,7 +259,7 @@ func (t *StrangeBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff
 }
 
 func (t *StrangeBehavior) revealPulse(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if !self.Alive || a.Finished() {
+	if t.borrowed || !self.Alive || a.Finished() {
 		return
 	}
 	applyBuffIDs(a, self, self, nowMS, 357121)
@@ -272,11 +294,11 @@ func (t *StrangeBehavior) stepReveal(a *arena.Arena, ownerID int, rev *strangeRe
 	})
 }
 
-func (t *StrangeBehavior) skillHit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, gen int, power *apd.Decimal, nowMS int64) {
+func (t *StrangeBehavior) skillHit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, gen int, power *apd.Decimal, skillID int, nowMS int64) {
 	if !target.Alive || target.HasBuff(357402, nowMS) {
 		return
 	}
-	dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, 357201, nowMS)
+	dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, skillID, nowMS)
 	t.grantShield(a, self, gen, power, nowMS)
 }
 
@@ -288,7 +310,7 @@ func (t *StrangeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if proj.SkillTemplate == 357401 {
 			gen := proj.SourceGeneration
 			power := proj.Power
-			t.skillHit(a, self, tgt, proj.Raw, gen, power, nowMS)
+			t.skillHit(a, self, tgt, proj.Raw, gen, power, 357401, nowMS)
 			if !tgt.Alive {
 				return
 			}
@@ -367,7 +389,7 @@ func (t *StrangeBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos 
 			cPos := cur.PositionAt(dueMS)
 			applyBuffIDs(ar, cur, cur, dueMS, 357311)
 			for _, tgt := range areaEnemyTargets(ar, cur, cPos, 144, dueMS) {
-				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.67"), gen, power, dueMS)
+				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.67"), gen, power, 357301, dueMS)
 				if ar.Finished() {
 					return
 				}
@@ -450,7 +472,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				return
 			}
 			for _, tgt := range areaEnemyTargets(ar, cur, pos, 144, dueMS) {
-				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.03"), gen, power, dueMS)
+				t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.03"), gen, power, 357301, dueMS)
 				if ar.Finished() {
 					return
 				}
@@ -510,7 +532,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			cur.Position = bDest
 			cur.Motion = nil
 			emitMoveScene(ar, cur, bDest, 0, 5)
-			clone.CommitHP(ar, zeroDecimal(), cur, false, dueMS)
+			clone.CommitHP(ar, zeroDecimal(), clone, false, dueMS)
 			removeBuffIDs(ar, cur, dueMS, 357205)
 			t.revealPulse(ar, cur, dueMS)
 			return
@@ -530,6 +552,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			Camp:       cur.Camp,
 			Position:   intPoint(cStart),
 			DurationMS: 0,
+			Name:       cur.Name,
 			IsNPC:      true,
 			Behavior: &strangeShadowBehavior{
 				stats:   shadowStats,
@@ -545,7 +568,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			sh.end.Set(cast.begin.AtMS + 5000)
 			ar.RegisterDeadline(&sh.begin, &sh.end)
 			t.shadow = sh
-			applyBuffDur(ar, cur, clone, 357221, sh.end.AtMS-dueMS, dueMS)
+			applyBuffDur(ar, clone, clone, 357221, sh.end.AtMS-dueMS, dueMS)
 			cID := clone.ID
 			ar.Queue(sh.end.AtMS, func(a2 *arena.Arena, eMS int64) {
 				if cl, ok2 := a2.Actor(cID); ok2 && cl.Alive {
@@ -558,7 +581,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		emitMoveScene(ar, cur, bDest, 0, 5)
 		emitSkillScene(ar, cur, 357201, cStart, ptFromInt(bDest), 0)
 		for _, tgt := range areaEnemyTargets(ar, cur, ptFromInt(bDest), 144, dueMS) {
-			t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.63"), cast.generation, cast.power, dueMS)
+			t.skillHit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.63"), cast.generation, cast.power, 357201, dueMS)
 			if ar.Finished() {
 				return
 			}
@@ -592,7 +615,7 @@ func (t *StrangeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 					if tgt.HasBuff(357312, pMS) && tgt.BuffSource(357312) == c2.ID {
 						raw = decMulStr(a2.DecCtx, raw, "2")
 					}
-					t.skillHit(a2, c2, tgt, raw, cast.generation, cast.power, pMS)
+					t.skillHit(a2, c2, tgt, raw, cast.generation, cast.power, 357221, pMS)
 					if a2.Finished() {
 						return
 					}

@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -30,11 +31,13 @@ type NoelBehavior struct {
 	arena.BaseBehavior
 	cat *gamedata.Catalog
 
-	ready       *noelReadyState
-	eCount      int
-	rCount      int
-	eNextCharge arena.Deadline
-	rNextCharge arena.Deadline
+	borrowed            bool
+	deadlinesRegistered bool
+	ready               *noelReadyState
+	eCount              int
+	rCount              int
+	eNextCharge         arena.Deadline
+	rNextCharge         arena.Deadline
 }
 
 func newNoelBehavior(cat *gamedata.Catalog) *NoelBehavior {
@@ -42,6 +45,18 @@ func newNoelBehavior(cat *gamedata.Catalog) *NoelBehavior {
 		cat:    cat,
 		eCount: 3,
 		rCount: 3,
+	}
+}
+
+// SetBorrowedMode isolates Kakashi's borrowed E execution from Noel's passive _gift and host charge slots.
+func (n *NoelBehavior) SetBorrowedMode(borrowed bool) {
+	n.borrowed = borrowed
+}
+
+func (n *NoelBehavior) ensureDeadlines(a *arena.Arena) {
+	if !n.deadlinesRegistered && a != nil {
+		a.RegisterDeadline(&n.eNextCharge, &n.rNextCharge)
+		n.deadlinesRegistered = true
 	}
 }
 
@@ -54,7 +69,7 @@ func (n *NoelBehavior) IsReady() bool {
 }
 
 func (n *NoelBehavior) syncCharges(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if n.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
 	for _, spec := range []struct {
@@ -83,6 +98,9 @@ func (n *NoelBehavior) syncCharges(self *arena.TankActor) {
 }
 
 func (n *NoelBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if n.borrowed {
+		return nil
+	}
 	sid, ok := noelSlots[slot]
 	if !ok {
 		return nil
@@ -106,7 +124,7 @@ func (n *NoelBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slo
 }
 
 func (n *NoelBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
+	if n.borrowed || (a.ActiveCaster == self && a.CurrentSlot == slot) {
 		return
 	}
 	count := int8(-1)
@@ -127,10 +145,11 @@ func (n *NoelBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, c
 }
 
 func (n *NoelBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	a.RegisterDeadline(&n.eNextCharge, &n.rNextCharge)
+	n.ensureDeadlines(a)
 	n.ready = nil
 	if self.Cooldowns != nil {
-		for s, sk := range noelSlots {
+		for _, s := range []int{0, 1, 2, 10} {
+			sk := noelSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -209,6 +228,9 @@ func (n *NoelBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 }
 
 func (n *NoelBehavior) dropGift(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if n.borrowed {
+		return
+	}
 	start := self.PositionAt(nowMS)
 	var cands []geometry.Point
 	for _, r := range []float64{72, 120, 168} {
@@ -281,7 +303,7 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 		return false
 	case 329301:
 		piercingStep(a, self, proj, nowMS, false, 72.0, func(target *arena.TankActor) {
-			if target.IsNPC || target.IsSummon || target.CCImmune(a, false, nowMS) {
+			if target.IsNPC || target.IsSummon || target.NPCTemplateID != 0 || target.IsMapObject || target.CCImmune(a, false, nowMS) {
 				return
 			}
 			target.ApplyBuff(a, arena.BuffSpec{TemplateID: 329301, SourceID: self.ID}, nowMS)
@@ -310,50 +332,60 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
+		stepMS := nowMS
+		waterBlocked := false
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wh, ok := geometry.RectContact(start, end, water, 0); ok {
+				waterBlocked = true
+				stepMS = max64(proj.Previous.AtMS, min64(proj.Finish.AtMS-1, proj.Previous.AtMS+int64(math.Floor(float64(nowMS-proj.Previous.AtMS)*wh))))
+				end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-proj.Begin.AtMS)/denom))
+			}
+		}
 		type hitCand struct {
 			frac float64
 			tgt  *arena.TankActor
 		}
 		var contacts []hitCand
 		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.IsUntargetable(a, nowMS) || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
+			if !tgt.Alive || tgt.IsUntargetable(a, stepMS) || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
 				continue
 			}
-			if _, isNoelBox := tgt.Behavior.(*NoelBoxBehavior); isNoelBox || tgt.TankID == 20017 || tgt.TankID == 20006 || tgt.TankID == 329303 {
+			if _, isNoelBox := tgt.Behavior.(*NoelBoxBehavior); isNoelBox ||
+				tgt.NPCTemplateID == 20017 || tgt.NPCTemplateID == 20006 || tgt.NPCTemplateID == 329303 ||
+				tgt.TankID == 20017 || tgt.TankID == 20006 || tgt.TankID == 329303 {
 				continue
 			}
-			if h, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, 84.0); ok {
+			if h, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, stepMS, 84.0); ok {
 				contacts = append(contacts, hitCand{frac: h, tgt: tgt})
 			}
 		}
-		for i := 0; i < len(contacts); i++ {
-			for j := i + 1; j < len(contacts); j++ {
-				if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].tgt.ID < contacts[i].tgt.ID) {
-					contacts[i], contacts[j] = contacts[j], contacts[i]
-				}
+		sort.SliceStable(contacts, func(i, j int) bool {
+			if contacts[i].frac != contacts[j].frac {
+				return contacts[i].frac < contacts[j].frac
 			}
-		}
+			return contacts[i].tgt.ID < contacts[j].tgt.ID
+		})
 		for _, c := range contacts {
-			if c.tgt.Camp != self.Camp && self.ProjectileBlockedInArena(a, c.tgt, proj.Basic, nowMS) {
+			if c.tgt.Camp != self.Camp && self.ProjectileBlockedInArena(a, c.tgt, proj.Basic, stepMS) {
 				a.UnregisterProjectile(proj.ID)
 				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 				return true
 			}
 			proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.tgt.ID, Generation: c.tgt.Generation})
 			if c.tgt.Camp == self.Camp {
-				_, _ = c.tgt.RestoreHP(a, proj.Raw, self, nowMS)
+				_, _ = c.tgt.RestoreHP(a, proj.Raw, self, stepMS)
 			} else {
-				_, _ = self.Damage(a, c.tgt, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
+				_, _ = self.Damage(a, c.tgt, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, stepMS)
 			}
 		}
-		if nowMS >= proj.Finish.AtMS {
+		if waterBlocked || stepMS >= proj.Finish.AtMS {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
-		proj.Previous.Set(nowMS)
+		proj.Previous.Set(stepMS)
 		ownerID := self.ID
-		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+		a.Queue(min64(stepMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
 			if cur, ok := ar.Actor(ownerID); ok {
 				cur.FlightStep(ar, proj, dueMS)
 			}
@@ -361,18 +393,27 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 		return true
 	default:
 		// 329401 R or gift pickup (329103/329104/329105)
-		if proj.SkillTemplate == 329401 {
-			denom := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
-			start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/denom)
-			end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
-			if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
-				a.UnregisterProjectile(proj.ID)
-				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
-				return true
+		denom := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
+		start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/denom)
+		end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
+		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		stepMS := nowMS
+		waterBlocked := false
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wh, ok := geometry.RectContact(start, end, water, 0); ok {
+				waterBlocked = true
+				stepMS = max64(proj.Previous.AtMS, min64(proj.Finish.AtMS-1, proj.Previous.AtMS+int64(math.Floor(float64(nowMS-proj.Previous.AtMS)*wh))))
+				end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-proj.Begin.AtMS)/denom))
 			}
+		}
+		if proj.SkillTemplate == 329401 {
 			for _, tgt := range a.ActorsInOrder() {
-				if tgt.Alive && tgt.Camp != self.Camp && !tgt.IsUntargetable(a, nowMS) {
-					if _, hit := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); hit && self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
+				if tgt.Alive && tgt.Camp != self.Camp && !tgt.IsUntargetable(a, stepMS) {
+					if _, hit := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, stepMS, geometry.TankContactRadius); hit && self.ProjectileBlockedInArena(a, tgt, proj.Basic, stepMS) {
 						a.UnregisterProjectile(proj.ID)
 						a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 						return true
@@ -380,21 +421,26 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 				}
 			}
 		}
-		if nowMS >= proj.Finish.AtMS {
+		if waterBlocked {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
+		if stepMS >= proj.Finish.AtMS {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			if proj.SkillTemplate == 329401 {
 				for _, tgt := range a.ActorsInOrder() {
-					if !tgt.Alive || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(proj.End, tgt.PositionAt(nowMS)) > 120.0 {
+					if !tgt.Alive || !tgt.IsAreaTargetable(a, stepMS) || geometry.Dist(proj.End, tgt.PositionAt(stepMS)) > 120.0 {
 						continue
 					}
 					if tgt.Camp == self.Camp {
 						if tgt.ID != self.ID || proj.SourceGeneration == self.Generation {
-							_, _ = tgt.RestoreHP(a, proj.Raw, self, nowMS)
+							_, _ = tgt.RestoreHP(a, proj.Raw, self, stepMS)
 						}
 					} else {
-						_, _ = self.Damage(a, tgt, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, nowMS)
-						tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 329402, SourceID: self.ID}, nowMS)
+						_, _ = self.Damage(a, tgt, proj.Raw, arena.DamageOptions{School: combatmath.SchoolEnergy}, stepMS)
+						tgt.ApplyBuff(a, arena.BuffSpec{TemplateID: 329402, SourceID: self.ID}, stepMS)
 					}
 				}
 				return true
@@ -402,8 +448,8 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			// Gift landing
 			giftID := a.AddObject(proj.SkillTemplate, self.Camp, self.ID, intPoint(proj.End))
 			var giftPrev, giftEnd arena.Deadline
-			giftPrev.Set(nowMS)
-			giftEnd.Set(nowMS + 5000)
+			giftPrev.Set(stepMS)
+			giftEnd.Set(stepMS + 5000)
 			a.RegisterDeadline(&giftPrev, &giftEnd)
 			ownerID := self.ID
 			var pollGift func(ar *arena.Arena, dueMS int64)
@@ -411,7 +457,7 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 				var best *arena.TankActor
 				bestFrac := 2.0
 				for _, tgt := range ar.ActorsInOrder() {
-					if !tgt.Alive || tgt.Camp != self.Camp || tgt.IsNPC || tgt.IsSummon || tgt.IsUntargetable(ar, dueMS) {
+					if !tgt.Alive || tgt.Camp != self.Camp || tgt.IsNPC || tgt.IsSummon || tgt.NPCTemplateID != 0 || tgt.IsUntargetable(ar, dueMS) {
 						continue
 					}
 					if h, ok := geometry.CircleContact(tgt.PositionAt(giftPrev.AtMS), tgt.PositionAt(dueMS), proj.End, proj.End, 72.0); ok {
@@ -433,12 +479,12 @@ func (n *NoelBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 				giftPrev.Set(dueMS)
 				ar.Queue(min64(dueMS+50, giftEnd.AtMS), pollGift)
 			}
-			a.Queue(nowMS+50, pollGift)
+			a.Queue(stepMS+50, pollGift)
 			return true
 		}
-		proj.Previous.Set(nowMS)
+		proj.Previous.Set(stepMS)
 		ownerID := self.ID
-		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+		a.Queue(min64(stepMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
 			if cur, ok := ar.Actor(ownerID); ok {
 				cur.FlightStep(ar, proj, dueMS)
 			}
@@ -458,18 +504,21 @@ func (n *NoelBehavior) spawnBox(a *arena.Arena, owner, target *arena.TankActor, 
 	boxBeh := &NoelBoxBehavior{
 		targetID:  target.ID,
 		targetGen: target.Generation,
+		spawn:     target.Position,
 	}
 	box, err := a.SpawnSummon(owner, arena.SummonConfig{
 		TankID:   owner.TankID,
 		Level:    owner.TankLevel,
 		Camp:     owner.Camp,
 		Position: target.Position,
+		IsNPC:    true,
 		Behavior: boxBeh,
 		Name:     "Hộp Quà Noel",
 	}, nowMS)
 	if err != nil {
 		return
 	}
+	box.NPCTemplateID = 329303
 	box.NoelBoxID = 0
 	box.Stats["iHp"] = "6000"
 	box.Stats["iArmor"] = "0"
@@ -477,9 +526,20 @@ func (n *NoelBehavior) spawnBox(a *arena.Arena, owner, target *arena.TankActor, 
 	box.Stats["iSpeed"] = "0"
 	box.MaxHP = pycompat.DecimalFromInt(6000)
 	box.HP = pycompat.DecimalFromInt(6000)
+	box.LastSpeed = 0
+	box.LastInterval = box.FireIntervalMS(a, nowMS)
+	for _, k := range box.Cooldowns.Keys() {
+		box.Cooldowns.Delete(k)
+	}
 	boxBeh.lastHold.Set(nowMS)
 	a.RegisterDeadline(&boxBeh.lastHold)
 
+	boxID := box.ID
+	a.Queue(nowMS+8000, func(ar *arena.Arena, dueMS int64) {
+		if cur, ok := ar.Actor(boxID); ok && cur.Alive {
+			cur.CommitHP(ar, pycompat.DecimalFromInt(0), cur, false, dueMS)
+		}
+	})
 	a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(box.ID), 329303, int16(target.Position.X), int16(target.Position.Y), 6000, uint8(box.Camp), 6000, uint32(owner.ID)))
 	box.ApplyBuff(a, arena.BuffSpec{TemplateID: 329303, SourceID: box.ID}, nowMS)
 	for _, tmpl := range []int{329305, 329306, 329304} {
@@ -490,12 +550,6 @@ func (n *NoelBehavior) spawnBox(a *arena.Arena, owner, target *arena.TankActor, 
 		Owner: uint32(target.ID), X: int16(target.Position.X), Y: int16(target.Position.Y), Speed: 0, Direction: 8, Kind: 5,
 	})
 	target.SyncSpeed(a, nowMS)
-	boxID := box.ID
-	a.Queue(nowMS+8000, func(ar *arena.Arena, dueMS int64) {
-		if cur, ok := ar.Actor(boxID); ok && cur.Alive {
-			cur.CommitHP(ar, pycompat.DecimalFromInt(0), cur, false, dueMS)
-		}
-	})
 }
 
 func (n *NoelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
@@ -557,11 +611,13 @@ func (n *NoelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 
 	if req.Slot == 1 {
 		n.eCount--
+		n.ensureDeadlines(a)
 		if !n.eNextCharge.Active {
 			n.eNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
 	} else {
 		n.rCount--
+		n.ensureDeadlines(a)
 		if !n.rNextCharge.Active {
 			n.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
@@ -626,7 +682,12 @@ type NoelBoxBehavior struct {
 	arena.BaseBehavior
 	targetID  int
 	targetGen int
+	spawn     geometry.IntPoint
 	lastHold  arena.Deadline
+}
+
+func (b *NoelBoxBehavior) PositionOverride(int64) (geometry.Point, bool) {
+	return ptFromInt(b.spawn), true
 }
 
 func (b *NoelBoxBehavior) HoldTarget(_ *arena.Arena, target *arena.TankActor, nowMS int64) {
@@ -644,8 +705,16 @@ func (b *NoelBoxBehavior) CCImmune(_ *arena.Arena, _ *arena.TankActor, _ bool, _
 }
 
 func (b *NoelBoxBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, _ int64) bool {
-	if src, ok := a.Actor(spec.SourceID); ok && src.Camp != self.Camp {
+	if spec.TemplateID == 50353 || spec.TemplateID == 359201 {
 		return true
+	}
+	if a != nil {
+		if row := buffRow(a.Catalog, spec.TemplateID); rowInt(row, "nEffectType", 0) == 28 {
+			return true
+		}
+		if src, ok := a.Actor(spec.SourceID); ok && src.Camp != self.Camp {
+			return true
+		}
 	}
 	return false
 }

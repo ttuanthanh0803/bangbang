@@ -34,8 +34,10 @@ type luffyPush struct {
 // LuffyBehavior implements tank 10000046 (Luffy).
 type LuffyBehavior struct {
 	arena.BaseBehavior
-	channel        *luffyChannel
-	passiveReadyAt arena.Deadline
+	channel         *luffyChannel
+	passiveReadyAt  arena.Deadline
+	pendingPassive  bool
+	cdEmittedInCast int
 }
 
 // NewLuffyBehavior constructs a Luffy tank behavior.
@@ -52,6 +54,10 @@ func (t *LuffyBehavior) IsReady() bool {
 }
 
 func (t *LuffyBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if t.cdEmittedInCast == slot+1 {
+		t.cdEmittedInCast = 0
+		return nil
+	}
 	sid, ok := luffySlots[slot]
 	if !ok {
 		return nil
@@ -86,15 +92,23 @@ func (t *LuffyBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int
 }
 
 func (t *LuffyBehavior) OnBeforeCommitHP(a *arena.Arena, self *arena.TankActor, hp *apd.Decimal, nowMS int64) (*apd.Decimal, bool) {
-	if self.HP.Sign() > 0 && hp.Cmp(self.HP) < 0 && hp.Cmp(decMulStr(a.DecCtx, self.MaxHP, "0.4")) < 0 && nowMS >= t.passiveReadyAt.AtMS {
+	if self.HP.Sign() > 0 && hp.Cmp(self.HP) < 0 && hp.Cmp(decMulStr(a.DecCtx, self.MaxHP, "0.4")) < 0 && (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) {
 		t.passiveReadyAt.Set(nowMS + 30000)
-		applyBuffIDs(a, self, self, nowMS, 320101)
+		t.pendingPassive = true
 		one := pycompat.DecimalFromInt(1)
 		if hp.Cmp(one) < 0 {
 			return one, true
 		}
 	}
 	return hp, false
+}
+
+func (t *LuffyBehavior) CommitHP(a *arena.Arena, self *arena.TankActor, _, _ *apd.Decimal, _ *arena.TankActor, nowMS int64) {
+	if !t.pendingPassive {
+		return
+	}
+	t.pendingPassive = false
+	applyBuffIDs(a, self, self, nowMS, 320101)
 }
 
 func (t *LuffyBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
@@ -128,21 +142,22 @@ func (t *LuffyBehavior) pushTarget(a *arena.Arena, self, target *arena.TankActor
 		return
 	}
 	cur := target.PositionAt(nowMS)
-	start := ptFromInt(target.StopPosition(a, nowMS, false))
+	start := ptFromInt(target.PeekStopPosition(a, nowMS))
 	finish := aimedPoint(start, geometry.Point{X: start.X + vec.X, Y: start.Y + vec.Y}, 240, true)
 	wallFrac, hasWall := a.Map.WallContact(start, finish, 36, nil, false)
 	if hasWall {
 		finish = geometry.PointAt(start, finish, math.Max(0, wallFrac-0.00001))
 	}
 	requested := finish
-	if start != cur {
+	stopped := intPoint(start) != intPoint(cur)
+	if stopped {
 		target.Position = intPoint(start)
 		target.Motion = nil
 	}
 	if target.Behavior != nil {
 		target.Behavior.Interrupt(a, target, "push", nowMS)
 	}
-	if start != cur {
+	if stopped {
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(start.X), int16(start.Y)))
 	}
 	dur := target.SetMotion(a, start, finish, 480, 8, 1, nowMS)
@@ -165,20 +180,34 @@ func (t *LuffyBehavior) pushTarget(a *arena.Arena, self, target *arena.TankActor
 	t.stepPush(a, self.ID, cast, nowMS+min64(20, dur))
 	applyBuffDur(a, self, target, 320311, dur, nowMS)
 	applyBuffDur(a, self, target, 320321, dur, nowMS)
-	emitMoveScene(a, target, intPoint(finalDest), 480, 1)
+	destInt := intPoint(finalDest)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(target.ID),
+		X:         int16(destInt.X),
+		Y:         int16(destInt.Y),
+		Speed:     480,
+		Direction: 8,
+		Kind:      1,
+	})
 }
 
 func (t *LuffyBehavior) stepPush(a *arena.Arena, ownerID int, cast *luffyPush, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
 		if !ok {
+			cast.previous.Clear()
+			cast.end.Clear()
 			return
 		}
 		tgt, okT := ar.Actor(cast.targetID)
 		if !okT || !tgt.Alive || tgt.Generation != cast.targetGeneration {
+			cast.previous.Clear()
+			cast.end.Clear()
 			return
 		}
 		if tgt.Motion != cast.motion {
+			cast.previous.Clear()
+			cast.end.Clear()
 			removeBuffIDs(ar, tgt, dueMS, 320311, 320321)
 			return
 		}
@@ -209,6 +238,8 @@ func (t *LuffyBehavior) stepPush(a *arena.Arena, ownerID int, cast *luffyPush, a
 			}
 		}
 		if best != nil || dueMS >= cast.end.AtMS {
+			cast.previous.Clear()
+			cast.end.Clear()
 			if best != nil {
 				cast.pairs[bestPair] = true
 				tgt.Position = tgt.MoveDestination(ar, start, geometry.PointAt(start, end, bestF), dueMS)
@@ -218,7 +249,14 @@ func (t *LuffyBehavior) stepPush(a *arena.Arena, ownerID int, cast *luffyPush, a
 			tgt.Motion = nil
 			tgt.ForcedUntil.Set(dueMS)
 			removeBuffIDs(ar, tgt, dueMS, 320311, 320321)
-			emitMoveScene(ar, tgt, tgt.Position, 0, 5)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(tgt.ID),
+				X:         int16(tgt.Position.X),
+				Y:         int16(tgt.Position.Y),
+				Speed:     0,
+				Direction: 8,
+				Kind:      5,
+			})
 			if best != nil || cast.wall {
 				amt := decMulStr(ar.DecCtx, tgt.MaxHP, "0.05")
 				victims := []*arena.TankActor{tgt}
@@ -253,6 +291,9 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if a.ActiveCaster != self {
 		t.emitCD(a, self, slot)
+	} else if self.Behavior == t {
+		t.emitCD(a, self, slot)
+		t.cdEmittedInCast = slot + 1
 	}
 	if slot == 0 {
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -268,10 +309,8 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		emitSkillScene(a, self, 320301, start, dest, 0)
 		pairs := make(map[[2]arena.ActorGenKey]bool)
 		vec := geometry.Point{X: dest.X - start.X, Y: dest.Y - start.Y}
-		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
-				continue
-			}
+		enemies := areaEnemyTargets(a, self, start, -1, nowMS)
+		for _, tgt := range enemies {
 			if !geometry.InStrip(tgt.PositionAt(nowMS), start, dest, 360, 72) {
 				continue
 			}
@@ -292,22 +331,28 @@ func (t *LuffyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	self.Motion = nil
 	ch := &luffyChannel{start: start, dest: dest, power: power, generation: self.Generation}
 	t.channel = ch
-	for _, tgt := range coneEnemyTargets(a, self, start, dest, 360, 60, nowMS) {
-		applyBuffDur(a, self, tgt, 320211, 1000, nowMS)
+	enemies := areaEnemyTargets(a, self, start, -1, nowMS)
+	for _, tgt := range enemies {
+		if inCone(tgt.PositionAt(nowMS), start, dest, 360, 60) {
+			applyBuffDur(a, self, tgt, 320211, 1000, nowMS)
+		}
 	}
 	ownerID := self.ID
 	for idx := 1; idx <= 5; idx++ {
 		punchIdx := idx
 		a.Queue(nowMS+int64(idx)*200, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
-			if !ok || t.channel != ch || !cur.Alive {
+			if !ok || t.channel != ch || !cur.Alive || cur.Generation != ch.generation {
 				return
 			}
 			emitSkillScene(ar, cur, 320201, ch.start, ch.dest, 0)
-			for _, tgt := range coneEnemyTargets(ar, cur, ch.start, ch.dest, 360, 60, dueMS) {
-				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, ch.power, "0.91"), combatmath.SchoolPhysical, 320201, dueMS)
-				if punchIdx < 5 {
-					applyBuffDur(ar, cur, tgt, 320211, 200, dueMS)
+			punchEnemies := areaEnemyTargets(ar, cur, ch.start, -1, dueMS)
+			for _, tgt := range punchEnemies {
+				if inCone(tgt.PositionAt(dueMS), ch.start, ch.dest, 360, 60) {
+					dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, ch.power, "0.91"), combatmath.SchoolPhysical, 320201, dueMS)
+					if punchIdx < 5 {
+						applyBuffDur(ar, cur, tgt, 320211, 200, dueMS)
+					}
 				}
 			}
 			if punchIdx == 5 {

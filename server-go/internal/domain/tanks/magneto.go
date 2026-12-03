@@ -122,9 +122,13 @@ func (m *MagnetoBehavior) areaTargets(a *arena.Arena, self *arena.TankActor, pos
 	return out
 }
 
-func (m *MagnetoBehavior) spawnObj(a *arena.Arena, self *arena.TankActor, tmpl int, pos geometry.Point, dur int64, destroyed bool) {
+func isMagnetoNPC(ac *arena.TankActor) bool {
+	return ac.IsNPC || ac.IsSummon || ac.IsMapObject || ac.NPCTemplateID != 0 || ac.IsBase || ac.IsRobo
+}
+
+func (m *MagnetoBehavior) spawnObj(a *arena.Arena, self *arena.TankActor, tmpl int, pos geometry.Point, dueMS int64, destroyed bool) {
 	id := a.AddObject(tmpl, self.Camp, self.ID, intPoint(pos))
-	a.Queue(dur, func(ar *arena.Arena, _ int64) {
+	a.Queue(dueMS, func(ar *arena.Arena, _ int64) {
 		ar.RemoveObject(id, destroyed)
 	})
 }
@@ -149,7 +153,7 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	var cd int64
 	if slot == 0 {
-		cd = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
+		cd = self.FireIntervalMS(a, nowMS)
 	} else {
 		cd = self.SkillCooldown(a, map[int]int64{1: 8000, 2: 30000, 10: 6000}[slot], slot)
 	}
@@ -281,7 +285,7 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 					applyBuffIDs(ar2, cur2, tgt, landMS, 372206)
 					m.spawnObj(ar2, cur2, 372209, pos, landMS+400, false)
 					for _, other := range m.areaTargets(ar2, cur2, pos, 108, landMS) {
-						if !other.IsNPC && !seen[other.ID] {
+						if !isMagnetoNPC(other) && !seen[other.ID] {
 							seen[other.ID] = true
 							victims = append(victims, other)
 						}
@@ -311,11 +315,11 @@ func (m *MagnetoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				var targets, closeTgts []*arena.TankActor
 				myPos := cur.PositionAt(dueMS)
 				for _, ac := range ar.ActorsInOrder() {
-					if !ac.Alive || ac.Camp == cur.Camp || ac.IsNPC || ac.InStasis(dueMS) {
+					if !ac.Alive || ac.Camp == cur.Camp || isMagnetoNPC(ac) || ac.InStasis(dueMS) {
 						continue
 					}
-					_, hasReveal := ac.BuffTypes(ar, dueMS)[26]
-					if ac.UntargetableFlag && !hasReveal {
+					_, hasInvis26 := ac.BuffTypes(ar, dueMS)[26]
+					if ac.IsUntargetable(ar, dueMS) && !hasInvis26 {
 						continue
 					}
 					targets = append(targets, ac)

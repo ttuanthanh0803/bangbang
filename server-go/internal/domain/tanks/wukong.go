@@ -249,10 +249,11 @@ func (t *WukongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 					ls = pycompat.MustDecimal("0.25")
 				}
 				_, _ = cur.Damage(ar, tgt, decMulStr(ar.DecCtx, cast.power, mult), arena.DamageOptions{
-					School:    combatmath.SchoolPhysical,
-					SkillID:   cast.skill,
-					Basic:     cast.slot == 0,
-					Lifesteal: ls,
+					School:          combatmath.SchoolPhysical,
+					SkillID:         cast.skill,
+					Basic:           cast.slot == 0,
+					CriticalHandled: cast.slot == 0,
+					Lifesteal:       ls,
 				}, dueMS)
 				if ar.Finished() {
 					break

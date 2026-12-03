@@ -26,6 +26,7 @@ type ThorBehavior struct {
 	eCount      int
 	eNextCharge arena.Deadline
 	ready       *thorReady
+	borrowed    bool
 }
 
 func newThorBehavior(_ *gamedata.Catalog) *ThorBehavior {
@@ -36,14 +37,70 @@ func (t *ThorBehavior) HandlesSlot0Cast() bool { return true }
 
 func (t *ThorBehavior) IsReady() bool { return t.ready != nil }
 
-func (t *ThorBehavior) syncECharge(self *arena.TankActor) {
-	if cs, ok := self.Cooldowns.Get(1); ok && cs != nil {
-		cs.Charges = &combatmath.Charges{Maximum: 2, Available: t.eCount}
-		cs.NextCharge = t.eNextCharge
+// SetBorrowedMode isolates borrowed E execution from Thor's passive and host charge slots.
+func (t *ThorBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts active deadlines for Kakashi borrowed-E donors (which skip OnSpawn registration).
+func (t *ThorBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.borrowed && deltaMS != 0 {
+		t.eNextCharge.Shift(deltaMS)
 	}
 }
 
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (t *ThorBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if t.eNextCharge.Active {
+		t.eNextCharge.Set(max64(nowMS, t.eNextCharge.AtMS-deltaMS))
+	}
+	t.syncECharge(self)
+	return true
+}
+
+func (t *ThorBehavior) syncECharge(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	cs, ok := self.Cooldowns.Get(1)
+	if !ok || cs == nil {
+		cs = &arena.CooldownSlot{Slot: 1, SkillID: thorSlots[1]}
+		self.Cooldowns.Set(1, cs)
+	} else if cs.SkillID == 0 {
+		cs.SkillID = thorSlots[1]
+	}
+	if cs.Charges == nil {
+		cs.Charges = &combatmath.Charges{Maximum: 2}
+	}
+	cs.Charges.Maximum = 2
+	cs.Charges.Available = t.eCount
+	if t.eNextCharge.Active {
+		cs.NextCharge.Set(t.eNextCharge.AtMS)
+	} else {
+		cs.NextCharge.Clear()
+	}
+}
+
+func (t *ThorBehavior) syncCooldownSlots(self *arena.TankActor) {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
+		return
+	}
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := thorSlots[slot]
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok || cs == nil {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = skillID
+		}
+	}
+	t.syncECharge(self)
+}
+
 func (t *ThorBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if t.borrowed {
+		return
+	}
 	if pkt := t.CooldownPacket(a, self, slot, 0); pkt != nil {
 		a.EmitPacket(*pkt)
 	}
@@ -67,8 +124,11 @@ func (t *ThorBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slo
 }
 
 func (t *ThorBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	a.RegisterDeadline(&t.eNextCharge)
-	t.syncECharge(self)
+	t.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 313101, SourceID: self.ID}, nowMS)
 }
 
@@ -107,7 +167,7 @@ func (t *ThorBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor, 
 		School:   combatmath.SchoolEnergy,
 		Periodic: periodic,
 	}, nowMS)
-	if !out.Applied || out.Result.HPLoss == nil || out.Result.HPLoss.Sign() <= 0 || !target.Alive || target.Generation != gen {
+	if t.borrowed || !out.Applied || out.Result.HPLoss == nil || out.Result.HPLoss.Sign() <= 0 || !target.Alive || target.Generation != gen {
 		return
 	}
 	_, _ = self.Damage(a, target, decMulStr(a.DecCtx, target.MaxHP, "0.03"), arena.DamageOptions{
@@ -123,7 +183,11 @@ func (t *ThorBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor, 
 	} else if target.HasBuff(313131, nowMS) {
 		stage = 1
 	}
-	removeBuffIDs(a, target, nowMS, 313131, 313132)
+	for _, tmpl := range []int{313131, 313132} {
+		if target.HasBuff(tmpl, nowMS) {
+			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 	if stage == 2 {
 		applyBuffIDs(a, self, target, nowMS, 313121, 313133)
 	} else {
@@ -140,10 +204,7 @@ func (t *ThorBehavior) spawnField(a *arena.Arena, self *arena.TankActor, pos geo
 			if !ok {
 				return
 			}
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 192 {
-					continue
-				}
+			for _, tgt := range areaEnemyTargets(ar, cur, pos, 192, dueMS) {
 				t.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.85"), true, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 313312)
 			}
@@ -185,7 +246,7 @@ func (t *ThorBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 		start = geometry.PointAt(proj.Start, proj.End, float64(prevMS-proj.Begin.AtMS)/denom)
 		end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
 		for _, ac := range a.ActorsInOrder() {
-			if ac.Alive && ac.Camp != self.Camp {
+			if ac.Alive && ac.Camp != self.Camp && !ac.IsUntargetable(a, nowMS) {
 				candidates = append(candidates, ac)
 			}
 		}
@@ -353,10 +414,7 @@ func (t *ThorBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			if !ok || !cur.Alive || cur.Generation != gen {
 				return
 			}
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(dest, tgt.PositionAt(dueMS)) > 120 {
-					continue
-				}
+			for _, tgt := range areaEnemyTargets(ar, cur, dest, 120, dueMS) {
 				t.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.29"), false, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 313412)
 			}

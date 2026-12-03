@@ -133,7 +133,7 @@ func TestAngelSpawnHolyBasicAndSlot0StealthReject(t *testing.T) {
 		body []byte
 	}{
 		{"C510 start==dest", protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{SceneID: ar.SceneID, SX: 444, SY: 612, DX: 444, DY: 612})},
-		{"C510 out of bounds", protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{SceneID: ar.SceneID, SX: 444, SY: 612, DX: -500, DY: -500})},
+		{"C510 start out of bounds", protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{SceneID: ar.SceneID, SX: -500, SY: -500, DX: 564, DY: 612})},
 		{"C503 slot0 start==dest", protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{SceneID: ar.SceneID, Slot: 0, DX: 444, DY: 612})},
 	}
 	for _, tc := range rejCases {
@@ -717,5 +717,76 @@ func TestAngelInterruptDeathRespawnAndShiftAll(t *testing.T) {
 	angelAdvanceTo(ar, fc, t5+1100)
 	if p1.HasBuff(336314, t5+1100) {
 		t.Fatal("dead Angel should not trigger Sanctuary detonation")
+	}
+}
+
+func TestAngelOutOfBoundsDestSameTickAndPostDeathOrb(t *testing.T) {
+	// 1) Out-of-bounds dest (DX, DY) must succeed for C510 basic and C503 skills, matching AngelActions.cast.
+	ar, fc, p1, _, p3 := setupAngelArena(t, 10000061, 1061)
+	p3.Position = geometry.IntPoint{X: 1400, Y: 612}
+	ar.FlushPackets()
+	now := fc.Now().UnixMilli()
+
+	// C510 with valid start (444, 612) and out-of-bounds dest (-500, -500) fires 336100.
+	pkts0 := ar.HandleInput(p1.ID, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+		SceneID: ar.SceneID, SX: 444, SY: 612, DX: -500, DY: -500,
+	}), now)
+	if len(pkts0) == 0 || p1.CooldownEnd(0) != now+900 {
+		t.Fatalf("C510 with out-of-bounds dest should succeed: pkts=%d cd0=%d", len(pkts0), p1.CooldownEnd(0))
+	}
+
+	// C503 slot 2 (Holy Sanctuary) with out-of-bounds dest (-500, -500) succeeds; at exact T+1000 same-tick:
+	// angel_sanctuary detonates AND 336301/336302 expire, leaving 336311/336314 active and attack unblocked.
+	pkts2 := ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: -500, DY: -500,
+	}), now)
+	if len(pkts2) == 0 || p1.CooldownEnd(2) != now+25000 {
+		t.Fatalf("C503 slot 2 with out-of-bounds dest should succeed: pkts=%d cd2=%d", len(pkts2), p1.CooldownEnd(2))
+	}
+	angelAdvanceTo(ar, fc, now+1000)
+	tDet := fc.Now().UnixMilli()
+	if p1.HasBuff(336301, tDet) || p1.HasBuff(336302, tDet) {
+		t.Fatalf("expected 336301 and 336302 expired at exact T+1000: 336301=%v 336302=%v",
+			p1.HasBuff(336301, tDet), p1.HasBuff(336302, tDet))
+	}
+	if !p1.HasBuff(336311, tDet) || !p1.HasBuff(336314, tDet) || p1.Blocked(ar, "attack", tDet) {
+		t.Fatalf("expected 336311/336314 active and attack unblocked at T+1000: 336311=%v 336314=%v blk=%v",
+			p1.HasBuff(336311, tDet), p1.HasBuff(336314, tDet), p1.Blocked(ar, "attack", tDet))
+	}
+
+	// 2) Holy E (336211) orb already in flight continues to hit enemy after Angel dies mid-flight (p2.HP 2816 -> 2444.522).
+	ar2, fc2, a1, e1, ally1 := setupAngelArena(t, 10000061, 1061)
+	ally1.Position = geometry.IntPoint{X: 1400, Y: 612}
+	e1.Position = geometry.IntPoint{X: 620, Y: 612}
+	ar2.FlushPackets()
+	tE := fc2.Now().UnixMilli()
+	ar2.HandleInput(a1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar2.SceneID, Slot: 1, DX: 620, DY: 612,
+	}), tE)
+	angelAdvanceTo(ar2, fc2, tE+40)
+	_, _ = e1.Damage(ar2, a1, pycompat.DecimalFromInt(99999), arena.DamageOptions{School: combatmath.SchoolTrue}, fc2.Now().UnixMilli())
+	if a1.Alive {
+		t.Fatal("expected Angel dead mid-flight")
+	}
+	angelAdvanceTo(ar2, fc2, tE+640)
+	if e1.HP.String() != "2444.522" {
+		t.Fatalf("post-death Holy E 336211 orb e1.HP = %s, want 2444.522", e1.HP.String())
+	}
+
+	// 3) Fallen E (336601) aiming outside map bounds (DX=2500, DY=612) still fires cone pull.
+	ar3, fc3, b1, b2, _ := setupAngelArena(t, 10000061, 1061)
+	tR := fc3.Now().UnixMilli()
+	ar3.HandleInput(b1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar3.SceneID, Slot: 10, DX: 564, DY: 612,
+	}), tR)
+	angelAdvanceTo(ar3, fc3, tR+600)
+	b2.Position = geometry.IntPoint{X: 950, Y: 612}
+	tPull := fc3.Now().UnixMilli()
+	ar3.HandleInput(b1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar3.SceneID, Slot: 1, DX: 2500, DY: 612,
+	}), tPull)
+	angelAdvanceTo(ar3, fc3, tPull+500)
+	if b2.Position != (geometry.IntPoint{X: 876, Y: 612}) {
+		t.Fatalf("Fallen E with out-of-bounds dest failed to pull b2: pos=%+v", b2.Position)
 	}
 }

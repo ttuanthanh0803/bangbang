@@ -13,6 +13,68 @@ import (
 
 var sasukeSlots = map[int]int{0: 368100, 1: 368201, 2: 368301, 10: 368401}
 
+type sasukeBlockKind uint8
+
+const (
+	sasukeBlockVolley sasukeBlockKind = iota + 1
+	sasukeBlockBullet
+	sasukeBlockContext
+)
+
+type sasukeBlockKey struct {
+	kind     sasukeBlockKind
+	ownerID  int
+	gen      int
+	template int
+	beginMS  int64 `arena:"non_deadline"`
+	id       uint32
+}
+
+func shiftSasukeTS(ts, deltaMS int64) int64 {
+	if ts == math.MaxInt64 || deltaMS == 0 {
+		return ts
+	}
+	if deltaMS > 0 && ts > math.MaxInt64-deltaMS {
+		return math.MaxInt64
+	}
+	if deltaMS < 0 && ts < math.MinInt64-deltaMS {
+		return math.MinInt64
+	}
+	return ts + deltaMS
+}
+
+func sasukeHitKey(a *arena.Arena, source *arena.TankActor, opts arena.DamageOptions) (sasukeBlockKey, bool) {
+	if !opts.Reflected && a != nil && a.CurrentFlight != nil && source != nil && a.CurrentFlight.OwnerID == source.ID {
+		f := a.CurrentFlight
+		if !f.Proc && !f.Reflected && (opts.BulletID == 0 || opts.BulletID == f.ID) {
+			return sasukeBlockKey{
+				kind:     sasukeBlockVolley,
+				ownerID:  f.OwnerID,
+				gen:      f.SourceGeneration,
+				template: f.SkillTemplate,
+				beginMS:  f.Begin.AtMS,
+			}, true
+		}
+		bid := f.ID
+		if opts.BulletID != 0 {
+			bid = opts.BulletID
+		}
+		return sasukeBlockKey{kind: sasukeBlockBullet, ownerID: f.OwnerID, id: bid}, true
+	}
+	if !opts.Reflected && opts.BulletID != 0 && source != nil {
+		return sasukeBlockKey{kind: sasukeBlockBullet, ownerID: source.ID, id: opts.BulletID}, true
+	}
+	if !opts.Reflected && a != nil && a.DamageContextID != 0 && source != nil && a.ActiveCaster == source {
+		return sasukeBlockKey{kind: sasukeBlockContext, ownerID: source.ID, id: a.DamageContextID}, true
+	}
+	return sasukeBlockKey{}, false
+}
+
+type sasukeChain struct {
+	end     arena.Deadline
+	visited map[arena.ActorGenKey]bool
+}
+
 type sasukeDot struct {
 	targetID         int
 	targetGeneration int
@@ -20,8 +82,7 @@ type sasukeDot struct {
 	generation       int
 	template         int
 	version          int
-	chainEnd         int64
-	visited          map[arena.ActorGenKey]bool
+	chain            *sasukeChain
 	end              arena.Deadline
 	form             bool
 }
@@ -49,6 +110,10 @@ type sasukeCounter struct {
 
 type sasukeShadowBehavior struct {
 	arena.BaseBehavior
+	stats   map[string]string
+	hp      *apd.Decimal
+	maxHP   *apd.Decimal
+	ownerID int
 }
 
 func (s *sasukeShadowBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
@@ -56,6 +121,37 @@ func (s *sasukeShadowBehavior) SpeedOverride(a *arena.Arena, self *arena.TankAct
 }
 
 func (s *sasukeShadowBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	self.NPCTemplateID = 368402
+	if s.stats != nil {
+		self.Stats = s.stats
+	}
+	if s.maxHP != nil {
+		v := *s.maxHP
+		self.MaxHP = &v
+	}
+	if s.hp != nil {
+		v := *s.hp
+		self.HP = &v
+	}
+	self.LastSpeed = 0
+	self.RespawnDelayMS = 0
+	for _, slot := range []int{0, 1, 2, 10} {
+		self.Cooldowns.Delete(slot)
+	}
+	pos := self.PositionAt(nowMS)
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		368402,
+		int16(pycompat.Round(pos.X)),
+		int16(pycompat.Round(pos.Y)),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(s.ownerID),
+	))
 	id := self.ID
 	gen := self.Generation
 	a.Queue(nowMS+3000, func(ar *arena.Arena, dueMS int64) {
@@ -74,16 +170,39 @@ func (s *sasukeShadowBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor,
 // SasukeBehavior implements tank 10000093 (Sasuke).
 type SasukeBehavior struct {
 	arena.BaseBehavior
-	ready     *sasukeCast
-	dash      *sasukeCast
-	counter   *sasukeCounter
-	dots      map[arena.ActorGenKey]*sasukeDot
-	wardCount int
+	ready          *sasukeCast
+	dash           *sasukeCast
+	counter        *sasukeCounter
+	dots           map[arena.ActorGenKey]*sasukeDot
+	wardCount      int
+	blockedAttacks map[sasukeBlockKey]struct{}
 }
 
 // NewSasukeBehavior constructs a Sasuke tank behavior.
 func NewSasukeBehavior() arena.TankBehavior {
-	return &SasukeBehavior{dots: make(map[arena.ActorGenKey]*sasukeDot)}
+	return &SasukeBehavior{
+		dots:           make(map[arena.ActorGenKey]*sasukeDot),
+		blockedAttacks: make(map[sasukeBlockKey]struct{}),
+	}
+}
+
+// ShiftDeadlines shifts unregistered volley timestamps in blockedAttacks on Arena.ShiftAll.
+func (t *SasukeBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 || len(t.blockedAttacks) == 0 {
+		return
+	}
+	var shifted []sasukeBlockKey
+	for k := range t.blockedAttacks {
+		if k.kind == sasukeBlockVolley {
+			shifted = append(shifted, k)
+		}
+	}
+	for _, oldKey := range shifted {
+		delete(t.blockedAttacks, oldKey)
+		newKey := oldKey
+		newKey.beginMS = shiftSasukeTS(oldKey.beginMS, deltaMS)
+		t.blockedAttacks[newKey] = struct{}{}
+	}
 }
 
 func (t *SasukeBehavior) HandlesSlot0Cast() bool {
@@ -121,7 +240,7 @@ func (t *SasukeBehavior) skill(self *arena.TankActor, slot int, nowMS int64) int
 }
 
 func (t *SasukeBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && a.CurrentSlot == slot && a.DamageContextID != 0 {
 		return
 	}
 	sk := t.skill(self, slot, nowMS)
@@ -152,7 +271,10 @@ func (t *SasukeBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	self.MP = 100
 	t.ready, t.dash, t.counter = nil, nil, nil
 	t.wardCount = 0
-	t.dots = make(map[arena.ActorGenKey]*sasukeDot)
+	if t.dots == nil {
+		t.dots = make(map[arena.ActorGenKey]*sasukeDot)
+	}
+	t.blockedAttacks = make(map[sasukeBlockKey]struct{})
 	if self.Cooldowns != nil {
 		for s, sk := range sasukeSlots {
 			cs, ok := self.Cooldowns.Get(s)
@@ -211,11 +333,28 @@ func (t *SasukeBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor,
 	if amount == nil || amount.Sign() <= 0 {
 		return false
 	}
+	key, keyed := sasukeHitKey(a, source, opts)
+	if keyed {
+		if _, seen := t.blockedAttacks[key]; seen {
+			return true
+		}
+	}
 	if opts.Basic && self.HasBuff(368401, nowMS) && source != nil {
+		if keyed {
+			if t.blockedAttacks == nil {
+				t.blockedAttacks = make(map[sasukeBlockKey]struct{})
+			}
+			t.blockedAttacks[key] = struct{}{}
+		}
 		removeBuffIDs(a, self, nowMS, 368401, 368406)
 		pos := self.PositionAt(nowMS)
-		sPos := source.PositionAt(nowMS)
-		vx, vy := pos.X-sPos.X, pos.Y-sPos.Y
+		origin := source.PositionAt(nowMS)
+		endpoint := pos
+		if a.CurrentFlight != nil {
+			origin = a.CurrentFlight.Start
+			endpoint = a.CurrentFlight.End
+		}
+		vx, vy := endpoint.X-origin.X, endpoint.Y-origin.Y
 		if vx == 0 && vy == 0 {
 			vx = 1
 		}
@@ -227,35 +366,49 @@ func (t *SasukeBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor,
 		applyBuffIDs(a, self, source, nowMS, 368405)
 		rem := max64(0, self.CooldownEnd(1)-nowMS)
 		self.SetCooldown(1, 368201, nowMS+int64(pycompat.Round(float64(rem)*0.25)))
-		if cl, err := a.SpawnSummon(self, arena.SummonConfig{
+		hpDec := decMulStr(a.DecCtx, self.MaxHP, "0.00001")
+		if q, errQ := a.Calc.Quantize(hpDec); errQ == nil {
+			hpDec = q
+		}
+		minHP := apd.New(1, -3)
+		if hpDec.Cmp(minHP) < 0 {
+			hpDec = minHP
+		}
+		shadowStats := make(map[string]string, len(self.Stats)+8)
+		for k, v := range self.Stats {
+			shadowStats[k] = v
+		}
+		shadowStats["iHp"] = hpDec.String()
+		for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+			shadowStats[k] = self.CombatStat(a, k, nowMS).String()
+		}
+		_, _ = a.SpawnSummon(self, arena.SummonConfig{
 			TankID:     self.TankID,
 			Level:      self.TankLevel,
 			Camp:       self.Camp,
 			Position:   intPoint(pos),
-			DurationMS: 3000,
+			DurationMS: 0,
 			IsNPC:      true,
 			Name:       self.Name,
-			Behavior:   &sasukeShadowBehavior{},
-		}, nowMS); err == nil && cl != nil {
-			hpDec := decMulStr(a.DecCtx, self.MaxHP, "0.00001")
-			if q, errQ := a.Calc.Quantize(hpDec); errQ == nil {
-				hpDec = q
-			}
-			minHP := apd.New(1, -3)
-			if hpDec.Cmp(minHP) < 0 {
-				hpDec = minHP
-			}
-			cl.MaxHP = hpDec
-			cl.HP = cl.MaxHP
-			cl.LastSpeed = 0
-			cl.RespawnDelayMS = 0
-		}
+			Behavior: &sasukeShadowBehavior{
+				stats:   shadowStats,
+				hp:      hpDec,
+				maxHP:   hpDec,
+				ownerID: self.ID,
+			},
+		}, nowMS)
 		t.emitCD(a, self, 1, false, nowMS)
 		t.emitCD(a, self, 10, true, nowMS)
 		return true
 	}
 	if !opts.Periodic && t.wardCount > 0 && self.HasBuff(368414, nowMS) {
 		t.wardCount--
+		if keyed {
+			if t.blockedAttacks == nil {
+				t.blockedAttacks = make(map[sasukeBlockKey]struct{})
+			}
+			t.blockedAttacks[key] = struct{}{}
+		}
 		if t.wardCount == 0 {
 			self.RemoveBuffByTemplate(a, 368414, nowMS)
 		}
@@ -300,7 +453,10 @@ func (t *SasukeBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor
 	if (t.ready == nil && t.dash == nil) || buff == nil {
 		return
 	}
-	et := rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+	et := buff.EffectType
+	if et == 0 && a.Catalog != nil {
+		et = rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+	}
 	if et == 30 || et == 35 || et == 66 {
 		t.Interrupt(a, self, "control", nowMS)
 	}
@@ -312,30 +468,51 @@ func (t *SasukeBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 			delete(t.dots, k)
 		}
 	}
+	if len(t.blockedAttacks) > 0 {
+		live := make(map[sasukeBlockKey]struct{})
+		for _, p := range a.ActiveProjectiles() {
+			if !p.Proc && !p.Reflected {
+				live[sasukeBlockKey{
+					kind:     sasukeBlockVolley,
+					ownerID:  p.OwnerID,
+					gen:      p.SourceGeneration,
+					template: p.SkillTemplate,
+					beginMS:  p.Begin.AtMS,
+				}] = struct{}{}
+			}
+			live[sasukeBlockKey{kind: sasukeBlockBullet, ownerID: p.OwnerID, id: p.ID}] = struct{}{}
+		}
+		for k := range t.blockedAttacks {
+			if _, ok := live[k]; !ok {
+				delete(t.blockedAttacks, k)
+			}
+		}
+	}
 	if t.ready != nil && self.SkillSealed(a, t.ready.slot, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
 }
 
-func (t *SasukeBehavior) ignite(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, chainEnd int64, visited map[arena.ActorGenKey]bool, form bool, nowMS int64) {
+func (t *SasukeBehavior) ignite(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, chain *sasukeChain, form bool, nowMS int64) {
 	if !target.Alive {
 		return
 	}
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
-	if visited == nil {
-		chainEnd = nowMS + 12000
-		visited = make(map[arena.ActorGenKey]bool)
+	if chain == nil {
+		chain = &sasukeChain{visited: make(map[arena.ActorGenKey]bool)}
+		chain.end.Set(nowMS + 12000)
+		a.RegisterDeadline(&chain.end)
 	}
-	if nowMS >= chainEnd || visited[key] {
+	if nowMS >= chain.end.AtMS || chain.visited[key] {
 		return
 	}
-	visited[key] = true
+	chain.visited[key] = true
 	tmpl, spread := 368102, 368103
 	if form {
 		tmpl, spread = 368311, 368312
 	}
 	removeBuffIDs(a, target, nowMS, 368102, 368103, 368311, 368312)
-	dur := min64(4000, chainEnd-nowMS)
+	dur := min64(4000, chain.end.AtMS-nowMS)
 	applyBuffDur(a, self, target, tmpl, dur, nowMS)
 	applyBuffDur(a, self, target, spread, dur, nowMS)
 	if !target.HasBuff(tmpl, nowMS) {
@@ -348,12 +525,14 @@ func (t *SasukeBehavior) ignite(a *arena.Arena, self, target *arena.TankActor, p
 		generation:       gen,
 		template:         tmpl,
 		version:          target.BuffVersion(tmpl),
-		chainEnd:         chainEnd,
-		visited:          visited,
+		chain:            chain,
 		form:             form,
 	}
 	dot.end.Set(nowMS + dur)
 	a.RegisterDeadline(&dot.end)
+	if t.dots == nil {
+		t.dots = make(map[arena.ActorGenKey]*sasukeDot)
+	}
 	t.dots[key] = dot
 	t.dotHit(a, self, dot, nowMS)
 	t.stepDot(a, self.ID, dot, 1, nowMS+1000)
@@ -374,6 +553,9 @@ func (t *SasukeBehavior) dotHit(a *arena.Arena, self *arena.TankActor, dot *sasu
 	if tgt == nil {
 		return
 	}
+	prevCtx := a.DamageContextID
+	a.DamageContextID = a.NewObjectID(arena.ObjectTypeBullet)
+	defer func() { a.DamageContextID = prevCtx }()
 	_, _ = self.Damage(a, tgt, decMulStr(a.DecCtx, dot.power, "0.75"), arena.DamageOptions{
 		School:   combatmath.SchoolEnergy,
 		Periodic: true,
@@ -405,13 +587,13 @@ func (t *SasukeBehavior) stepSpread(a *arena.Arena, ownerID int, dot *sasukeDot,
 		}
 		pos := tgt.PositionAt(dueMS)
 		for _, en := range ar.ActorsInOrder() {
-			if !en.Alive || en.Camp == cur.Camp || en.IsUntargetable(ar, dueMS) || geometry.Dist(pos, en.PositionAt(dueMS)) > 144 {
+			if !en.Alive || en.Camp == cur.Camp || !en.IsAreaTargetable(ar, dueMS) || geometry.Dist(pos, en.PositionAt(dueMS)) > 144 {
 				continue
 			}
-			if en.IsNPC && !dot.form {
+			if (en.IsNPC || en.NPCTemplateID != 0) && !dot.form {
 				continue
 			}
-			t.ignite(ar, cur, en, dot.power, dot.generation, dot.chainEnd, dot.visited, dot.form, dueMS)
+			t.ignite(ar, cur, en, dot.power, dot.generation, dot.chain, dot.form, dueMS)
 		}
 		if dueMS+900 < dot.end.AtMS {
 			t.stepSpread(ar, ownerID, dot, dueMS+900)
@@ -421,12 +603,12 @@ func (t *SasukeBehavior) stepSpread(a *arena.Arena, ownerID int, dot *sasukeDot,
 
 func (t *SasukeBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw, power *apd.Decimal, gen, skillID int, nowMS int64) {
 	dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, skillID, nowMS)
-	t.ignite(a, self, target, power, gen, 0, nil, false, nowMS)
+	t.ignite(a, self, target, power, gen, nil, false, nowMS)
 }
 
 func (t *SasukeBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
 	if proj.SkillTemplate == 368310 {
-		t.ignite(a, self, target, proj.Power, proj.SourceGeneration, 0, nil, true, nowMS)
+		t.ignite(a, self, target, proj.Power, proj.SourceGeneration, nil, true, nowMS)
 	}
 }
 
@@ -487,7 +669,7 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	if skill == 368410 {
 		cnt := t.counter
-		if cnt == nil || cnt.end.AtMS <= nowMS {
+		if cnt == nil || !cnt.end.Active || cnt.end.AtMS <= nowMS {
 			return false
 		}
 		tgt, okT := a.Actor(cnt.targetID)
@@ -522,6 +704,7 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		self.Position = self.PrepareDisplacement(a, nowMS, false, false)
 		self.Motion = nil
 		cast := &sasukeCast{slot: slot, skill: skill, dest: dest, power: power, generation: self.Generation}
+		cast.end.Set(nowMS + dur)
 		a.RegisterDeadline(&cast.end, &cast.previous)
 		switch skill {
 		case 368410:
@@ -560,12 +743,12 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			case 368320:
 				id1 := ar.AddObject(368320, cur.Camp, cur.ID, intPoint(cast.dest))
 				id2 := ar.AddObject(368323, cur.Camp, cur.ID, intPoint(cast.dest))
-				ar.Queue(dueMS+500, func(a2 *arena.Arena, _ int64) {
+				ar.Queue(dueMS+500, func(a2 *arena.Arena, artMS int64) {
 					a2.RemoveObject(id1, false)
 					a3 := a2.AddObject(368321, cur.Camp, cur.ID, intPoint(cast.dest))
 					a4 := a2.AddObject(368322, cur.Camp, cur.ID, intPoint(cast.dest))
-					a2.Queue(dueMS+1500, func(ax *arena.Arena, _ int64) { ax.RemoveObject(a3, false) })
-					a2.Queue(dueMS+800, func(ax *arena.Arena, _ int64) { ax.RemoveObject(a4, false) })
+					a2.Queue(artMS+1000, func(ax *arena.Arena, _ int64) { ax.RemoveObject(a3, false) })
+					a2.Queue(artMS+300, func(ax *arena.Arena, _ int64) { ax.RemoveObject(a4, false) })
 				})
 				ar.Queue(dueMS+800, func(a2 *arena.Arena, hMS int64) {
 					a2.RemoveObject(id2, false)
@@ -574,7 +757,7 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 						return
 					}
 					for _, tgt := range a2.ActorsInOrder() {
-						if !tgt.Alive || tgt.Camp == c2.Camp || tgt.IsUntargetable(a2, hMS) || geometry.Dist(cast.dest, tgt.PositionAt(hMS)) > 192 {
+						if !tgt.Alive || tgt.Camp == c2.Camp || !tgt.IsAreaTargetable(a2, hMS) || geometry.Dist(cast.dest, tgt.PositionAt(hMS)) > 192 {
 							continue
 						}
 						t.hit(a2, c2, tgt, decMulStr(a2.DecCtx, cast.power, "3.87"), cast.power, cast.generation, 368320, hMS)
@@ -613,7 +796,7 @@ func (t *SasukeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		t.resource(a, self, -100, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 368301, 368302, 368304)
 		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
 				continue
 			}
 			t.hit(a, self, tgt, decMulStr(a.DecCtx, power, "2.46"), power, self.Generation, 368301, nowMS)

@@ -3,6 +3,8 @@ package tanks
 import (
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
@@ -25,7 +27,18 @@ func newTeddyBehavior(_ *gamedata.Catalog) *TeddyBehavior {
 func (t *TeddyBehavior) HandlesSlot0Cast() bool { return true }
 
 func (t *TeddyBehavior) OnSpawn(_ *arena.Arena, self *arena.TankActor, _ int64) {
+	if self.Cooldowns == nil {
+		return
+	}
 	self.Cooldowns.Delete(10)
+	for slot, sid := range teddySlots {
+		cs, ok := self.Cooldowns.Get(slot)
+		if !ok {
+			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: sid})
+		} else if cs.SkillID == 0 {
+			cs.SkillID = sid
+		}
+	}
 }
 
 func (t *TeddyBehavior) CooldownPacket(a *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
@@ -52,10 +65,20 @@ func (t *TeddyBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
 	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
+	}
+	for _, target := range a.ActorsInOrder() {
+		if target.Alive && target.Camp != self.Camp && self.ProjectileBlockedInArena(a, target, proj.Basic, nowMS) {
+			if _, hit := arena.ActorContact(start, end, target, prevMS, nowMS, geometry.TankContactRadius); hit {
+				a.UnregisterProjectile(proj.ID)
+				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+				return true
+			}
+		}
 	}
 	if nowMS < finishMS {
 		proj.Previous.Set(nowMS)
@@ -104,8 +127,20 @@ func (t *TeddyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	if slot == 2 && geometry.Dist(start, dest) > 528 {
 		return false
 	}
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	var baseCD int64
+	switch slot {
+	case 0:
+		baseCD = self.FireIntervalMS(a, nowMS)
+	case 1:
+		baseCD = 8000
+	case 2:
+		baseCD = 25000
+	}
+	endMS := nowMS + self.SkillCooldown(a, baseCD, slot)
+	self.SetCooldown(slot, skillID, endMS)
+	if a.ActiveCaster != self || a.CurrentSlot != slot {
+		emitCooldownSlot(a, self, skillID, slot, -1, endMS, 0, false)
+	}
 	switch slot {
 	case 0:
 		self.Shoot(a, dest, arena.ShootOptions{
@@ -124,7 +159,7 @@ func (t *TeddyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		var allies []allyDist
 		for _, cand := range a.ActorsInOrder() {
-			if cand.ID != self.ID && cand.Camp == self.Camp && cand.Alive && !cand.IsNPC {
+			if cand.ID != self.ID && cand.Camp == self.Camp && cand.Alive && !cand.IsMapObject {
 				allies = append(allies, allyDist{dist: geometry.Dist(start, cand.PositionAt(nowMS)), id: cand.ID, act: cand})
 			}
 		}
@@ -141,7 +176,15 @@ func (t *TeddyBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		for _, al := range allies {
 			_, _ = al.act.RestoreHP(a, decMulStr(a.DecCtx, al.act.MaxHP, "0.2"), self, nowMS)
 		}
-		self.Cleanse(a, nowMS)
+		if a.Catalog != nil {
+			for _, b := range self.Buffs.Values() {
+				if row, err := a.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil {
+					if strings.TrimSpace(row["iAspect"]) == "-1" {
+						self.RemoveBuff(a, b.InstID, nowMS)
+					}
+				}
+			}
+		}
 	case 2:
 		ident := a.NewObjectID(2)
 		factor := 1.0

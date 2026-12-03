@@ -12,6 +12,10 @@ import (
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
+func isNonTankActor(t *arena.TankActor) bool {
+	return t.NPCTemplateID != 0 || t.IsNPC || t.IsSummon || t.IsMapObject
+}
+
 func loadSlotsSkills(cat *gamedata.Catalog, slots map[int]int) map[int]gamedata.Row {
 	m := make(map[int]gamedata.Row, len(slots))
 	for _, sid := range slots {
@@ -51,11 +55,12 @@ func emitSkillReadyScene(a *arena.Arena, self *arena.TankActor, skillID int, sta
 
 func emitMoveScene(a *arena.Arena, self *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
 	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
-		Owner: uint32(self.ID),
-		X:     int16(dest.X),
-		Y:     int16(dest.Y),
-		Speed: speed,
-		Kind:  kind,
+		Owner:     uint32(self.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
 	})
 }
 

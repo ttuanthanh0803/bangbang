@@ -1,8 +1,6 @@
 package tanks
 
 import (
-	"math"
-
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -29,7 +27,7 @@ type hadesCast struct {
 type HadesBehavior struct {
 	arena.BaseBehavior
 	melee   bool
-	eBanks  [2]int64
+	eBanks  [2]arena.Deadline
 	ready   *hadesCast
 	vanish  *hadesCast
 	domains map[uint32]*hadesCast
@@ -87,11 +85,12 @@ func (t *HadesBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range hadesSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := hadesSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
-		} else if cs.SkillID == 0 {
+		} else {
 			cs.SkillID = skillID
 		}
 	}
@@ -109,10 +108,15 @@ func (t *HadesBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr in
 }
 
 func (t *HadesBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	a.RegisterDeadline(&t.eBanks[0], &t.eBanks[1])
 	t.melee = false
 	t.ready, t.vanish = nil, nil
 	t.syncCooldownSlots(self)
-	self.SetCooldown(1, 367201, t.eBanks[0])
+	bank0 := int64(0)
+	if t.eBanks[0].Active {
+		bank0 = t.eBanks[0].AtMS
+	}
+	self.SetCooldown(1, 367201, bank0)
 	for _, s := range []int{0, 1, 2, 10} {
 		t.emitCD(a, self, s, true, nowMS)
 	}
@@ -164,13 +168,21 @@ func (t *HadesBehavior) switchForm(a *arena.Arena, self *arena.TankActor, nowMS 
 	if t.melee {
 		bIdx = 1
 	}
-	t.eBanks[bIdx] = self.CooldownEnd(1)
+	if end := self.CooldownEnd(1); end > 0 {
+		t.eBanks[bIdx].Set(end)
+	} else {
+		t.eBanks[bIdx].Clear()
+	}
 	t.melee = !t.melee
 	nIdx := 0
 	if t.melee {
 		nIdx = 1
 	}
-	self.SetCooldown(1, t.skill(1, self, nowMS), t.eBanks[nIdx])
+	nextEnd := int64(0)
+	if t.eBanks[nIdx].Active {
+		nextEnd = t.eBanks[nIdx].AtMS
+	}
+	self.SetCooldown(1, t.skill(1, self, nowMS), nextEnd)
 	removeBuffIDs(a, self, nowMS, 367401, 367402, 367403, 367404, 367504, 367113, 367124)
 	if t.melee {
 		applyBuffIDs(a, self, self, nowMS, 367401, 367402, 367403, 367404)
@@ -241,10 +253,18 @@ func (t *HadesBehavior) stepDomain(a *arena.Arena, ownerID int, cast *hadesCast,
 				dir = geometry.Point{X: origin.X + 1, Y: origin.Y}
 			}
 			end := aimedPoint(cast.pos, dir, d+spd*float64(min64(250, rem))/1000.0, true)
-			el := tgt.SetMotion(a, origin, end, spd, 0, 1, nowMS)
+			el := tgt.SetMotion(a, origin, end, spd, 8, 1, nowMS)
 			tgt.ForcedUntil.Set(nowMS + el)
 			if tgt.Motion != nil {
-				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
+				destInt := intPoint(tgt.Motion.Dest)
+				a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(tgt.ID),
+					X:         int16(destInt.X),
+					Y:         int16(destInt.Y),
+					Speed:     int16(spd),
+					Direction: 8,
+					Kind:      1,
+				})
 			}
 		}
 	}
@@ -339,9 +359,19 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				c2.Position = pos
 				c2.Motion = nil
 				c2.ForcedUntil.Set(aMS)
-				emitMoveScene(a2, c2, pos, 0, 5)
+				a2.QueueSceneUpdate().Moves = append(a2.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(c2.ID),
+					X:         int16(pos.X),
+					Y:         int16(pos.Y),
+					Speed:     0,
+					Direction: 8,
+					Kind:      5,
+				})
 				applyBuffIDs(a2, c2, tgt, aMS, 367311)
-				for _, en := range areaEnemyTargets(a2, c2, ptFromInt(pos), 264, aMS) {
+				for _, en := range areaEnemyTargets(a2, c2, ptFromInt(pos), -1, aMS) {
+					if geometry.Dist(ptFromInt(pos), en.PositionAt(aMS)) > 264 {
+						continue
+					}
 					dealSchoolDamage(a2, c2, en, decMulStr(a2.DecCtx, cast.power, "2.23"), combatmath.SchoolEnergy, 367301, aMS)
 					if a2.Finished() {
 						return
@@ -429,7 +459,11 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		if t.melee {
 			idx = 1
 		}
-		t.eBanks[idx] = self.CooldownEnd(1)
+		if end := self.CooldownEnd(1); end > 0 {
+			t.eBanks[idx].Set(end)
+		} else {
+			t.eBanks[idx].Clear()
+		}
 		if t.melee && lostAny {
 			applyBuffIDs(a, self, self, nowMS, 367602, 367603)
 			t.emitCD(a, self, 0, true, nowMS)
@@ -440,5 +474,3 @@ func (t *HadesBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	return true
 }
-
-var _ = math.Abs

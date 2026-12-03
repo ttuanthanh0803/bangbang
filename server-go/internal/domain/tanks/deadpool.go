@@ -90,7 +90,7 @@ func (t *DeadpoolBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot in
 		sk = 344202
 		end = 0
 	}
-	emitCooldownSlot(a, self, sk, slot, -1, end, 0, changed)
+	emitCooldownSlot(a, self, sk, slot, -1, max64(0, end), 0, changed)
 }
 
 func (t *DeadpoolBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -102,14 +102,10 @@ func (t *DeadpoolBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS 
 }
 
 func (t *DeadpoolBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
-	if attr == 4 && self.HasBuff(344112, nowMS) {
-		stacks := 0
-		for _, b := range self.Buffs.Values() {
-			if b.TemplateID == 344112 {
-				stacks = b.Stacks
-			}
+	if attr == 4 {
+		if b, ok := self.BuffByTemplate(344112, nowMS); ok {
+			return decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(b.Stacks)), "0.05")
 		}
-		return decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.05")
 	}
 	return pycompat.DecimalFromInt(0)
 }
@@ -199,7 +195,10 @@ func (t *DeadpoolBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 
 func (t *DeadpoolBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
 	if t.ready != nil && buff != nil {
-		et := rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+		et := buff.EffectType
+		if et == 0 {
+			et = rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+		}
 		if et == 30 || et == 35 || et == 66 {
 			t.Interrupt(a, self, "control", nowMS)
 		}
@@ -226,7 +225,10 @@ func (t *DeadpoolBehavior) markedTarget(a *arena.Arena, nowMS int64) *arena.Tank
 
 func (t *DeadpoolBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	if t.mark != nil && t.markedTarget(a, nowMS) == nil {
-		removeBuffIDs(a, self, nowMS, 344212)
+		if !self.RemoveBuffByTemplate(a, 344212, nowMS) {
+			t.mark = nil
+			t.emitCD(a, self, 1, true, nowMS)
+		}
 	}
 	if t.ready != nil && self.SkillSealed(a, 1, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
@@ -254,7 +256,7 @@ func (t *DeadpoolBehavior) pushTarget(a *arena.Arena, self, target *arena.TankAc
 		return
 	}
 	cur := target.PositionAt(nowMS)
-	pos := ptFromInt(target.StopPosition(a, nowMS, false))
+	pos := ptFromInt(target.PeekStopPosition(a, nowMS))
 	dir := geometry.Point{X: pos.X - start.X, Y: pos.Y - start.Y}
 	if dir.X == 0 && dir.Y == 0 {
 		dir.X = 1
@@ -275,7 +277,7 @@ func (t *DeadpoolBehavior) pushTarget(a *arena.Arena, self, target *arena.TankAc
 	if pos != cur {
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(pos.X), int16(pos.Y)))
 	}
-	dur := target.SetMotion(a, pos, dest, 720, 0, 1, nowMS)
+	dur := target.SetMotion(a, pos, dest, 720, 8, 1, nowMS)
 	target.ForcedUntil.Set(nowMS + dur)
 	cast := &deadpoolPush{
 		targetID:         target.ID,

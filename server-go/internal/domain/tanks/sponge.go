@@ -70,7 +70,6 @@ func (s *SpongeBehavior) lob(a *arena.Arena, self *arena.TankActor, tmpl int, st
 	proj.Begin.Set(nowMS)
 	proj.Previous.Set(nowMS)
 	proj.Finish.Set(nowMS + pycompat.Round(1000.0/factor))
-	a.RegisterDeadline(&proj.Begin, &proj.Previous, &proj.Finish)
 	a.RegisterProjectile(proj)
 	ownerID := self.ID
 	a.Queue(nowMS+20, func(ar *arena.Arena, dueMS int64) {
@@ -84,7 +83,7 @@ func (s *SpongeBehavior) lob(a *arena.Arena, self *arena.TankActor, tmpl int, st
 }
 
 func (s *SpongeBehavior) passive(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
-	if !self.Alive || self.Generation != gen {
+	if (self.TankID != 0 && self.TankID != 10000045) || !self.Alive || self.Generation != gen {
 		return
 	}
 	start := self.PositionAt(nowMS)
@@ -133,18 +132,31 @@ func (s *SpongeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	if proj.SkillTemplate == 319100 {
 		return false
 	}
-	if proj.SkillTemplate == 319201 {
-		denom := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
-		start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/denom)
-		end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
-			a.UnregisterProjectile(proj.ID)
-			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
-			return true
+	prevMS := proj.Previous.AtMS
+	beginMS := proj.Begin.AtMS
+	finishMS := proj.Finish.AtMS
+	denom := float64(max64(1, finishMS-beginMS))
+	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterBlocked = true
+			stepMS = max64(prevMS, min64(finishMS-1, prevMS+int64(math.Floor(float64(nowMS-prevMS)*wf))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-beginMS)/denom))
 		}
+	}
+	proj.Pos = end
+	if proj.SkillTemplate == 319201 {
 		for _, target := range a.ActorsInOrder() {
-			if target.Alive && target.Camp != self.Camp && self.ProjectileBlockedInArena(a, target, proj.Basic, nowMS) {
-				if _, hit := arena.ActorContact(start, end, target, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); hit {
+			if target.Alive && target.Camp != self.Camp && self.ProjectileBlockedInArena(a, target, proj.Basic, stepMS) {
+				if _, hit := arena.ActorContact(start, end, target, prevMS, stepMS, geometry.TankContactRadius); hit {
 					a.UnregisterProjectile(proj.ID)
 					a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 					return true
@@ -152,10 +164,15 @@ func (s *SpongeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 			}
 		}
 	}
-	if nowMS < proj.Finish.AtMS {
+	if waterBlocked {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	if nowMS < finishMS {
 		proj.Previous.Set(nowMS)
 		ownerID := self.ID
-		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+		a.Queue(min64(nowMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
 			if owner, ok := ar.Actor(ownerID); ok {
 				owner.FlightStep(ar, proj, dueMS)
 			} else {
@@ -235,7 +252,7 @@ func (s *SpongeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		dest = clampDistDest(start, dest, 360)
 	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 20000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	switch slot {
 	case 0:

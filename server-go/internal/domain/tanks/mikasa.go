@@ -41,7 +41,7 @@ type MikasaBehavior struct {
 	ready           *mikasaReady
 	hook            *mikasaHook
 	dash            *mikasaDash
-	reload          *arena.Deadline
+	reload          bool
 }
 
 // NewMikasaBehavior constructs a Mikasa tank behavior.
@@ -130,24 +130,30 @@ func (t *MikasaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, s
 }
 
 func (t *MikasaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	cnt := int8(-1)
-	var next int64
-	switch slot {
-	case 1:
-		cnt = int8(t.eCount)
-		next = t.eNextCharge.AtMS
-	case 2:
-		cnt = int8(t.spaceCount)
-		next = t.spaceNextCharge.AtMS
+	if pkt := t.CooldownPacket(a, self, slot, 0); pkt != nil {
+		a.EmitPacket(*pkt)
 	}
-	emitCooldownSlot(a, self, mikasaSlots[slot], slot, cnt, self.CooldownEnd(slot), next, false)
 }
 
-func (t *MikasaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (t *MikasaBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if t.eNextCharge.Active {
+		t.eNextCharge.Set(max64(nowMS, t.eNextCharge.AtMS-deltaMS))
+	}
+	t.syncChargeSlot(self, 1)
+	return true
+}
+
+// AddResource implements arena.ResourceProvider.
+func (t *MikasaBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
+}
+
+func (t *MikasaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
+	if self.NoelBoxID != 0 {
 		return
 	}
-	maxMP := rowInt(self.Stats, "iMp", 100)
+	maxMP := rowInt(self.Stats, "iMp", 150)
 	old := self.MP
 	next := old + delta
 	if next < 0 {
@@ -163,11 +169,11 @@ func (t *MikasaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 
 func (t *MikasaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.eNextCharge, &t.spaceNextCharge)
-	self.MP = rowInt(self.Stats, "iMp", 100)
+	self.MP = rowInt(self.Stats, "iMp", 150)
 	t.hook = nil
 	t.dash = nil
 	t.ready = nil
-	t.reload = nil
+	t.reload = false
 	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 352101)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
@@ -201,10 +207,10 @@ func (t *MikasaBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow bo
 }
 
 func (t *MikasaBehavior) endReload(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.reload == nil {
+	if !t.reload {
 		return
 	}
-	t.reload = nil
+	t.reload = false
 	self.SetCooldown(10, 352401, nowMS+self.SkillCooldown(a, 7000, 10))
 	removeBuffIDs(a, self, nowMS, 352404, 352405, 352407)
 	t.emitCD(a, self, 10)
@@ -325,7 +331,7 @@ func (t *MikasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		if hf, okH := a.Map.WallContact(origin, latch, 36, nil, false); okH {
 			dest = geometry.PointAt(origin, latch, math.Max(0, hf-0.0001))
 		}
-		dur := self.SetMotion(a, origin, dest, 720, 0, 3, nowMS)
+		dur := self.SetMotion(a, origin, dest, 720, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		dash := &mikasaDash{
 			generation: self.Generation,
@@ -343,7 +349,15 @@ func (t *MikasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		if self.Motion != nil {
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
+			destPt := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(destPt.X),
+				Y:         int16(destPt.Y),
+				Speed:     720,
+				Direction: 8,
+				Kind:      3,
+			})
 		}
 		return true
 	}
@@ -373,7 +387,7 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if !ok || !self.Alive || self.SkillSealed(a, slot, nowMS) || nowMS < self.CooldownEnd(slot) {
 		return false
 	}
-	if (slot != 10 && self.Blocked(a, "attack", nowMS)) || (slot == 10 && (t.reload != nil || t.ready != nil)) {
+	if (slot != 10 && self.Blocked(a, "attack", nowMS)) || (slot == 10 && (t.reload || t.ready != nil)) {
 		return false
 	}
 	start := ptFromInt(req.Start)
@@ -426,12 +440,8 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		for _, tgt := range areaEnemyTargets(a, self, start, 144, nowMS) {
 			stacks := 0
-			if tgt.HasBuff(352302, nowMS) && tgt.BuffSource(352302) == self.ID {
-				for _, b := range tgt.Buffs.Values() {
-					if b.TemplateID == 352302 {
-						stacks = b.Stacks
-					}
-				}
+			if b, ok := tgt.BuffByTemplate(352302, nowMS); ok && b.SourceID == self.ID {
+				stacks = b.Stacks
 			}
 			factor := decAdd(a.DecCtx, pycompat.DecimalFromInt(1), decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.25"))
 			_, _ = self.Damage(a, tgt, decMul(a.DecCtx, power, factor), arena.DamageOptions{
@@ -473,18 +483,23 @@ func (t *MikasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			t.ready = nil
 			cStart := cur.PositionAt(dueMS)
 			cDest := aimedPoint(cStart, ready.dest, 336, true)
-			dur := cur.SetMotion(ar, cStart, cDest, 960, 0, 3, dueMS)
+			dur := cur.SetMotion(ar, cStart, cDest, 960, 8, 3, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
-			rel := &arena.Deadline{}
-			rel.Set(dueMS + 4000)
-			ar.RegisterDeadline(rel)
-			t.reload = rel
+			t.reload = true
 			t.cleanseAll(ar, cur, dueMS)
 			t.resource(ar, cur, 75, dueMS)
 			applyBuffIDs(ar, cur, cur, dueMS, 352404, 352405, 352407)
 			cur.AddBuffShield(ar, 352406, decMulStr(ar.DecCtx, cur.MaxHP, "0.25"), cur, 0, false, dueMS)
 			if cur.Motion != nil {
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
+				destPt := intPoint(cur.Motion.Dest)
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(cur.ID),
+					X:         int16(destPt.X),
+					Y:         int16(destPt.Y),
+					Speed:     960,
+					Direction: 8,
+					Kind:      3,
+				})
 			}
 			cur.SyncSpeed(ar, dueMS)
 		})

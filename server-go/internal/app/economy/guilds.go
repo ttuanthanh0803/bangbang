@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -558,21 +559,58 @@ func BuildGuildSnapshotWithCatalog(
 }
 
 // GetActiveGuildBuild loads the active guild skill group, level, and equipped passive buff IDs for profileID.
-func GetActiveGuildBuild(ctx context.Context, q *sqlcdb.Queries, profileID int64) (int, int, []uint32, error) {
+func GetActiveGuildBuild(ctx context.Context, q *sqlcdb.Queries, cat *gamedata.Catalog, profileID int64) (int, int, []uint32, error) {
+	mine, err := q.GetGuildMemberByProfile(ctx, profileID)
+	if err != nil {
+		return 0, 0, nil, nil
+	}
+	gRow, err := q.GetGuildByID(ctx, mine.GuildID)
+	if err != nil {
+		return 0, 0, nil, nil
+	}
+	research := make(map[string]int32)
+	_ = json.Unmarshal(gRow.ResearchJson, &research)
 	st, err := loadGuildAccount(ctx, q, profileID, "")
 	if err != nil {
 		return 0, 0, nil, err
 	}
 	group, level := 0, 0
-	if s1, ok := st.Slots["1"]; ok {
-		group = int(s1[0])
-		level = int(s1[1])
-	}
 	var buffs []uint32
-	for k, v := range st.Slots {
-		if k != "1" && v[0] > 0 {
-			buffID := uint32(500000 + int(v[0])*100 + int(v[1]))
-			buffs = append(buffs, buffID)
+	keys := make([]string, 0, len(st.Slots))
+	for k := range st.Slots {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		slot, sErr := strconv.Atoi(k)
+		if sErr != nil || !isValidSkillSlot(slot) || (st.Flags&(1<<uint(slot))) == 0 {
+			continue
+		}
+		v := st.Slots[k]
+		g := int(v[0])
+		selected := int(v[1])
+		if g <= 0 || selected <= 0 {
+			continue
+		}
+		gKey := strconv.Itoa(g)
+		lvl := min(selected, int(st.Learned[gKey]), int(research[gKey]))
+		if lvl <= 0 {
+			continue
+		}
+		if k == "1" {
+			group = g
+			level = lvl
+			continue
+		}
+		if cat != nil {
+			if row, rErr := cat.TableRowRef("GuildSkillTemplate_table.xml", map[string]string{
+				"nGuildSkillId": gKey,
+				"nLevel":        strconv.Itoa(lvl),
+			}); rErr == nil {
+				if buffID, bErr := strconv.Atoi(row["nSkillTpltPvpId"]); bErr == nil && buffID > 0 {
+					buffs = append(buffs, uint32(buffID))
+				}
+			}
 		}
 	}
 	return group, level, buffs, nil

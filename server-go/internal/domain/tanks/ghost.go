@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"strings"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -26,12 +27,26 @@ type ghostChannel struct {
 	end              arena.Deadline
 }
 
+type ghostDeathFlame struct {
+	pos   geometry.Point
+	power *apd.Decimal
+	gen   int
+}
+
 // GhostBehavior implements tank 10000038 (Ghost Rider).
 type GhostBehavior struct {
 	arena.BaseBehavior
-	soul           *ghostSoul
-	channel        *ghostChannel
-	passiveReadyAt arena.Deadline
+	soul              *ghostSoul
+	channel           *ghostChannel
+	passiveReadyAt    arena.Deadline
+	pendingDeathFlame *ghostDeathFlame
+}
+
+// ShiftDeadlines shifts active channel deadlines during Arena.ShiftAll (passiveReadyAt is registered in a.Deadlines).
+func (t *GhostBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.channel != nil {
+		t.channel.end.Shift(deltaMS)
+	}
 }
 
 // NewGhostBehavior constructs a GhostRider tank behavior.
@@ -49,7 +64,8 @@ func (t *GhostBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range ghostSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := ghostSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -70,7 +86,7 @@ func (t *GhostBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, sl
 }
 
 func (t *GhostBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	emitCooldownSlot(a, self, ghostSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
+	emitCooldownSlot(a, self, ghostSlots[slot], slot, -1, max64(0, self.CooldownEnd(slot)), 0, false)
 }
 
 func (t *GhostBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -133,62 +149,77 @@ func (t *GhostBehavior) clearForm(a *arena.Arena, self *arena.TankActor, nowMS i
 	a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
 }
 
-func (t *GhostBehavior) PreventLethalHit(a *arena.Arena, self *arena.TankActor, _ combatmath.HitResult, _ *arena.TankActor, _ arena.DamageOptions, nowMS int64) (*apd.Decimal, bool) {
-	if t.soul == nil && (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) {
-		self.PrepareDisplacement(a, nowMS, false, false)
-		t.Interrupt(a, self, "lethal", nowMS)
-		self.Position = intPoint(self.PositionAt(nowMS))
-		self.Motion = nil
-		self.ForcedUntil.Clear()
-		t.passiveReadyAt.Set(nowMS + 10000)
-		soul := &ghostSoul{
-			generation: self.Generation,
-			power:      self.CombatStat(a, "iEgAtk", nowMS),
-		}
-		t.soul = soul
-		self.MaxHP = decMulStr(a.DecCtx, rowDec(self.Stats, "iHp", "1000"), "1.5")
-		self.HP = self.MaxHP
-		for _, b := range self.Buffs.Values() {
-			row := buffRow(a.Catalog, b.TemplateID)
-			et := rowInt(row, "nEffectType", 0)
-			cc := et == 30 || et == 35 || et == 36 || et == 66 || (et == 201 && row["nTypeParam"] == "11" && rowDec(row, "fEffectValA", "0").Sign() < 0)
-			if row["iAspect"] == "-1" && cc {
-				self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
+func (t *GhostBehavior) OnBeforeCommitHP(a *arena.Arena, self *arena.TankActor, hp *apd.Decimal, nowMS int64) (*apd.Decimal, bool) {
+	if self.HP.Sign() > 0 && hp.Sign() == 0 {
+		if t.soul == nil && (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) {
+			self.PrepareDisplacement(a, nowMS, false, false)
+			t.Interrupt(a, self, "lethal", nowMS)
+			self.Position = intPoint(self.PositionAt(nowMS))
+			self.Motion = nil
+			self.ForcedUntil.Clear()
+			t.passiveReadyAt.Set(nowMS + 10000)
+			soul := &ghostSoul{
+				generation: self.Generation,
+				power:      self.CombatStat(a, "iEgAtk", nowMS),
 			}
-		}
-		ceilHP, _ := a.DecCtx.CeilInt64(self.MaxHP)
-		a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
-		applyBuffIDs(a, self, self, nowMS, ghostFormBuffs...)
-		t.stepHellfire(a, self.ID, soul, nowMS+300)
-		return self.MaxHP, true
-	}
-	if t.soul != nil {
-		pos := self.PositionAt(nowMS)
-		power := self.CombatStat(a, "iEgAtk", nowMS)
-		gen := self.Generation
-		t.clearForm(a, self, nowMS)
-		id := a.AddObject(312411, self.Camp, self.ID, intPoint(pos))
-		ownerID := self.ID
-		a.Queue(nowMS+410, func(ar *arena.Arena, dueMS int64) {
-			ar.RemoveObject(id, true)
-			cur, ok := ar.Actor(ownerID)
-			if ok && cur.Generation == gen {
-				t.flame(ar, cur, pos, power, true, dueMS)
+			t.soul = soul
+			self.MaxHP = decMulStr(a.DecCtx, rowDec(self.Stats, "iHp", "1000"), "1.5")
+			self.HP = new(apd.Decimal)
+			self.HP.Set(self.MaxHP)
+			for _, b := range self.Buffs.Values() {
+				row := buffRow(a.Catalog, b.TemplateID)
+				et := rowInt(row, "nEffectType", 0)
+				cc := et == 30 || et == 35 || et == 36 || et == 66 || (et == 201 && strings.TrimSpace(row["nTypeParam"]) == "11" && rowDec(row, "fEffectValA", "0").Sign() < 0)
+				if strings.TrimSpace(row["iAspect"]) == "-1" && cc {
+					self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
+				}
 			}
-		})
+			ceilHP, _ := a.DecCtx.CeilInt64(self.MaxHP)
+			a.EmitPacket(arena.EncodeAttrSync(uint32(self.AcctID), 3, int32(ceilHP)))
+			applyBuffIDs(a, self, self, nowMS, ghostFormBuffs...)
+			t.stepHellfire(a, self.ID, soul, nowMS+300)
+			ret := new(apd.Decimal)
+			ret.Set(self.MaxHP)
+			return ret, true
+		}
+		if t.soul != nil {
+			pos := self.PositionAt(nowMS)
+			power := self.CombatStat(a, "iEgAtk", nowMS)
+			gen := self.Generation
+			t.clearForm(a, self, nowMS)
+			t.pendingDeathFlame = &ghostDeathFlame{pos: pos, power: power, gen: gen}
+			return hp, false
+		}
 	}
-	return nil, false
+	return hp, false
+}
+
+func (t *GhostBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, nowMS int64) {
+	t.soul = nil
+	df := t.pendingDeathFlame
+	t.pendingDeathFlame = nil
+	if df == nil {
+		return
+	}
+	id := a.AddObject(312411, self.Camp, self.ID, intPoint(df.pos))
+	ownerID := self.ID
+	a.Queue(nowMS+410, func(ar *arena.Arena, dueMS int64) {
+		ar.RemoveObject(id, true)
+		cur, ok := ar.Actor(ownerID)
+		if ok && cur.Generation == df.gen {
+			t.flame(ar, cur, df.pos, df.power, true, dueMS)
+		}
+	})
 }
 
 func (t *GhostBehavior) stepHellfire(a *arena.Arena, ownerID int, soul *ghostSoul, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.soul != soul || !cur.Alive {
+		if !ok || t.soul != soul || !cur.Alive || cur.Generation != soul.generation {
 			return
 		}
-		pos := cur.PositionAt(dueMS)
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 168 {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(cur.PositionAt(dueMS), tgt.PositionAt(dueMS)) > 168 {
 				continue
 			}
 			out, _ := cur.Damage(ar, tgt, decMulStr(ar.DecCtx, soul.power, "0.75"), arena.DamageOptions{
@@ -238,25 +269,25 @@ func (t *GhostBehavior) ember(a *arena.Arena, self *arena.TankActor, nowMS int64
 
 func (t *GhostBehavior) flame(a *arena.Arena, self *arena.TankActor, pos geometry.Point, power *apd.Decimal, death bool, nowMS int64) {
 	lostAny := false
+	skillID := 312401
+	if death {
+		skillID = 312411
+	}
 	for _, tgt := range a.ActorsInOrder() {
 		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 192 {
 			continue
 		}
 		missing := decSub(a.DecCtx, tgt.MaxHP, tgt.HP)
 		factor := pycompat.DecimalFromInt(1)
-		if death && tgt.HasBuff(312124, nowMS) {
-			stacks := 0
-			for _, b := range tgt.Buffs.Values() {
-				if b.TemplateID == 312124 {
-					stacks = b.Stacks
-				}
+		if death {
+			if inst, ok := tgt.BuffByTemplate(312124, nowMS); ok {
+				factor = decAdd(a.DecCtx, factor, decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(inst.Stacks)), "0.1"))
 			}
-			factor = decAdd(a.DecCtx, factor, decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(stacks)), "0.1"))
 		}
 		raw1 := decMul(a.DecCtx, decMulStr(a.DecCtx, power, "2.21"), factor)
-		out1 := dealSchoolDamage(a, self, tgt, raw1, combatmath.SchoolEnergy, 312401, nowMS)
+		out1 := dealSchoolDamage(a, self, tgt, raw1, combatmath.SchoolEnergy, skillID, nowMS)
 		raw2 := decMul(a.DecCtx, decMulStr(a.DecCtx, missing, "0.15"), factor)
-		out2 := dealSchoolDamage(a, self, tgt, raw2, combatmath.SchoolTrue, 312401, nowMS)
+		out2 := dealSchoolDamage(a, self, tgt, raw2, combatmath.SchoolTrue, skillID, nowMS)
 		if (out1.Applied && out1.Result.HPLoss != nil && out1.Result.HPLoss.Sign() > 0) || (out2.Applied && out2.Result.HPLoss != nil && out2.Result.HPLoss.Sign() > 0) {
 			lostAny = true
 		}
@@ -278,16 +309,30 @@ func (t *GhostBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	if proj.SkillTemplate != 312201 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	effNowMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if waterFrac, hasWater := geometry.RectContact(start, end, water, 0); hasWater {
+			waterBlocked = true
+			effNowMS = max64(proj.Previous.AtMS, min64(proj.Finish.AtMS-1, proj.Previous.AtMS+int64(math.Floor(float64(nowMS-proj.Previous.AtMS)*waterFrac))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(effNowMS-proj.Begin.AtMS)/total))
+		}
+	}
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp {
+		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, effNowMS) || tgt.InStasis(effNowMS) {
 			continue
 		}
-		if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, 54.0); ok {
+		if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, effNowMS, 54.0); ok {
 			if best == nil || f < bestF || (f == bestF && tgt.ID < best.ID) {
 				bestF = f
 				best = tgt
@@ -295,34 +340,43 @@ func (t *GhostBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, best, proj.Basic, effNowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
-		center := self.PositionAt(nowMS)
-		origin := best.PositionAt(nowMS)
+		center := self.PositionAt(effNowMS)
+		origin := best.PositionAt(effNowMS)
 		dist := geometry.Dist(center, origin)
-		if self.Alive && self.Generation == proj.SourceGeneration && dist > 72 && !best.CCImmune(a, false, nowMS) {
-			body := ptFromInt(best.PrepareDisplacement(a, nowMS, false, false))
-			best.Position = best.MoveDestination(a, body, geometry.PointAt(center, origin, 72.0/dist), nowMS)
+		if self.Alive && self.Generation == proj.SourceGeneration && dist > 72 && !best.CCImmune(a, false, effNowMS) {
+			body := ptFromInt(best.PrepareDisplacement(a, effNowMS, false, false))
+			best.Position = best.MoveDestination(a, body, geometry.PointAt(center, origin, 72.0/dist), effNowMS)
 			best.Motion = nil
 			if best.Behavior != nil {
-				best.Behavior.Interrupt(a, best, "pull", nowMS)
+				best.Behavior.Interrupt(a, best, "pull", effNowMS)
 			}
-			emitMoveScene(a, best, best.Position, 0, 5)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(best.ID),
+				X:         int16(best.Position.X),
+				Y:         int16(best.Position.Y),
+				Speed:     0,
+				Direction: 8,
+				Kind:      5,
+			})
 		}
-		dealSchoolDamage(a, self, best, proj.Raw, combatmath.SchoolEnergy, 312201, nowMS)
-		applyBuffIDs(a, self, best, nowMS, 312212)
+		dealSchoolDamage(a, self, best, proj.Raw, combatmath.SchoolEnergy, 312201, effNowMS)
+		applyBuffIDs(a, self, best, effNowMS, 312212)
+		proj.Pos = geometry.PointAt(start, end, bestF)
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		return true
 	}
-	if nowMS >= proj.Finish.AtMS {
+	if waterBlocked || nowMS >= proj.Finish.AtMS {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
 	}
+	proj.Pos = end
 	proj.Previous.Set(nowMS)
 	ownerID := self.ID
 	a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
@@ -381,13 +435,18 @@ func (t *GhostBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			power:            power,
 		}
 		ch.end.Set(nowMS + 2500)
-		a.RegisterDeadline(&ch.end)
 		t.channel = ch
-		self.PrepareDisplacement(a, nowMS, false, false)
 		self.Position = req.Start
 		self.Motion = nil
 		emitSkillScene(a, self, 312301, start, target.PositionAt(nowMS), target.ID)
-		emitMoveScene(a, self, req.Start, 0, 5)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(self.ID),
+			X:         int16(req.Start.X),
+			Y:         int16(req.Start.Y),
+			Speed:     0,
+			Direction: 8,
+			Kind:      5,
+		})
 		applyBuffDur(a, self, target, 312311, 2500, nowMS)
 		applyBuffDur(a, self, target, 312321, 2500, nowMS)
 		applyBuffDur(a, self, self, 312331, 2500, nowMS)

@@ -10,6 +10,22 @@ import (
 )
 
 var caoCaoSlots = map[int]int{0: 366100, 1: 366201, 2: 366301, 10: 366401}
+var caoCaoSlotOrder = []int{0, 1, 2, 10}
+
+func caoEmitMoveScene(a *arena.Arena, self *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
+func isCaoCaoNonTank(t *arena.TankActor) bool {
+	return t.NPCTemplateID != 0 || t.IsNPC || t.IsSummon || t.IsMapObject || t.IsBase || t.IsRobo
+}
 
 type caoAura struct {
 	end        arena.Deadline
@@ -54,7 +70,8 @@ func (t *CaoCaoBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range caoCaoSlots {
+	for _, slot := range caoCaoSlotOrder {
+		skillID := caoCaoSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -125,13 +142,12 @@ func (t *CaoCaoBehavior) stepAura(a *arena.Arena, ownerID int, aura *caoAura, at
 			return
 		}
 		power := cur.CombatStat(ar, "iAttack", dueMS)
-		curPos := cur.PositionAt(dueMS)
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(curPos, tgt.PositionAt(dueMS)) > 240 {
+			if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || geometry.Dist(cur.PositionAt(dueMS), tgt.PositionAt(dueMS)) > 240 {
 				continue
 			}
 			out := dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.5"), combatmath.SchoolPhysical, 366401, dueMS)
-			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && tgt.NPCTemplateID == 0 && !tgt.IsNPC && !tgt.IsSummon && !tgt.IsMapObject {
+			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && !isCaoCaoNonTank(tgt) {
 				_, _ = cur.RestoreHP(ar, decMulStr(ar.DecCtx, cur.MaxHP, "0.02"), cur, dueMS)
 			}
 		}
@@ -147,11 +163,11 @@ func (t *CaoCaoBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor,
 	if !self.Alive || !hit.Applied || hit.Result.HPLoss == nil || hit.Result.HPLoss.Sign() <= 0 {
 		return
 	}
-	if nowMS >= t.passiveReadyAt.AtMS {
+	if !t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS {
 		t.passiveDamage = decAdd(a.DecCtx, t.passiveDamage, hit.Result.HPLoss)
 		thresh := decMulStr(a.DecCtx, self.MaxHP, "0.3")
 		if t.passiveDamage.Cmp(thresh) >= 0 {
-			t.passiveDamage = decSub(a.DecCtx, t.passiveDamage, thresh)
+			t.passiveDamage = pycompat.DecimalFromInt(0)
 			t.passiveReadyAt.Set(nowMS + 15000)
 			applyBuffIDs(a, self, self, nowMS, 366103, 366104)
 		}
@@ -187,6 +203,7 @@ func (t *CaoCaoBehavior) release(a *arena.Arena, self *arena.TankActor, nowMS in
 		}
 		tgt.SyncSpeed(a, nowMS)
 	}
+	self.SyncSpeed(a, nowMS)
 }
 
 func (t *CaoCaoBehavior) RedirectDamage(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, school combatmath.School, nowMS int64) *apd.Decimal {
@@ -217,7 +234,7 @@ func (t *CaoCaoBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankA
 	if t.dash != nil && t.dash.targetID == target.ID {
 		t.Interrupt(a, self, "death", nowMS)
 	}
-	if self.Alive && target.Camp != self.Camp && !target.IsNPC &&
+	if self.Alive && target.Camp != self.Camp && !isCaoCaoNonTank(target) &&
 		target.HasDamageCredit && target.DamageCreditID == self.ID && target.DamageCreditGen == self.Generation {
 		t.startAura(a, self, nowMS)
 	}
@@ -234,7 +251,7 @@ func (t *CaoCaoBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 		self.ForcedUntil.Clear()
 		t.dash = nil
 		removeBuffIDs(a, self, nowMS, 366302)
-		emitMoveScene(a, self, self.Position, 0, 5)
+		caoEmitMoveScene(a, self, self.Position, 0, 5)
 	}
 	if !self.Alive {
 		t.aura = nil
@@ -248,7 +265,10 @@ func (t *CaoCaoBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor
 		return
 	}
 	row := buffRow(a.Catalog, buff.TemplateID)
-	et := rowInt(row, "nEffectType", 0)
+	et := buff.EffectType
+	if et == 0 {
+		et = rowInt(row, "nEffectType", 0)
+	}
 	mask := rowInt(row, "fEffectValB", 0)
 	if (et == 30 || et == 35 || et == 66) && (mask == 0 || (mask&4) != 0) {
 		t.Interrupt(a, self, "control", nowMS)
@@ -275,7 +295,7 @@ func (t *CaoCaoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 	pos := proj.End
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 144 {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 144 {
 			continue
 		}
 		_, _ = self.Damage(a, tgt, proj.Raw, arena.DamageOptions{
@@ -291,10 +311,10 @@ func (t *CaoCaoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		if tgt.Alive && !tgt.CCImmune(a, false, nowMS) {
 			old := ptFromInt(tgt.PrepareDisplacement(a, nowMS, false, false))
 			dest := aimedPoint(old, pos, 72, false)
-			tgt.SetMotion(a, old, dest, 300, 0, 1, nowMS)
+			tgt.SetMotion(a, old, dest, 300, 8, 1, nowMS)
 			if tgt.Motion != nil {
 				tgt.ForcedUntil.Set(tgt.Motion.End.AtMS)
-				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 300, 1)
+				caoEmitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 300, 1)
 			}
 		}
 	}
@@ -334,9 +354,13 @@ func (t *CaoCaoBehavior) hold(a *arena.Arena, self *arena.TankActor, cast *caoCa
 		self.SyncSpeed(a, nowMS)
 		return
 	}
-	// Only remove self-owned CC-immunity buffs (nEffectType == 54).
+	// Remove all CC-immunity buffs (nEffectType == 54) held by tgt.
 	for _, b := range tgt.Buffs.Values() {
-		if b.SourceID == tgt.ID && rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0) == 54 {
+		et := b.EffectType
+		if et == 0 {
+			et = rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0)
+		}
+		if et == 54 {
 			tgt.RemoveBuff(a, b.InstID, nowMS)
 		}
 	}
@@ -353,8 +377,8 @@ func (t *CaoCaoBehavior) hold(a *arena.Arena, self *arena.TankActor, cast *caoCa
 	tgt.CaoCaoHostageOwnerID = self.ID
 	tgt.CaoCaoHostageGen = cast.generation
 	tgt.CaoCaoHostageEnd.Set(nowMS + 3000)
-	emitMoveScene(a, self, self.Position, 0, 5)
-	emitMoveScene(a, tgt, tgt.Position, 0, 5)
+	caoEmitMoveScene(a, self, self.Position, 0, 5)
+	caoEmitMoveScene(a, tgt, tgt.Position, 0, 5)
 	self.SyncSpeed(a, nowMS)
 	tgt.SyncSpeed(a, nowMS)
 	t.stepHostage(a, self.ID, cast, 1, nowMS+250)
@@ -397,8 +421,8 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	var enemy *arena.TankActor
 	if slot == 2 {
 		cand, okC := a.Actor(req.TargetID)
-		if !okC || !cand.Alive || cand.Camp == self.Camp || cand.NPCTemplateID != 0 || cand.IsNPC || cand.IsSummon || cand.IsMapObject || cand.IsUntargetable(a, nowMS) ||
-			cand.HasBuff(366806, nowMS) || cand.HasBuff(366801, nowMS) ||
+		if !okC || !cand.Alive || cand.Camp == self.Camp || isCaoCaoNonTank(cand) || cand.IsUntargetable(a, nowMS) ||
+			cand.HasBuff(366806, nowMS) ||
 			(cand.CaoCaoHostageOwnerID != 0 && cand.CaoCaoHostageEnd.Active && cand.CaoCaoHostageEnd.AtMS > nowMS) ||
 			geometry.Dist(start, cand.PositionAt(nowMS)) > 264 || !a.TeamVisible(self, cand, nowMS) {
 			return false
@@ -458,7 +482,7 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	ownerID := self.ID
 	a.Queue(nowMS+10, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.ready != cast {
+		if !ok || t.ready != cast || cast.generation != cur.Generation {
 			return
 		}
 		t.ready = nil
@@ -469,14 +493,14 @@ func (t *CaoCaoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		cStart := cur.PositionAt(dueMS)
 		cDest := tgt.PositionAt(dueMS)
-		dur := cur.SetMotion(ar, cStart, cDest, 960, 0, 3, dueMS)
+		dur := cur.SetMotion(ar, cStart, cDest, 960, 8, 3, dueMS)
 		cast.end.Set(dueMS + dur)
 		t.dash = cast
 		t.stepDash(ar, ownerID, cast, dueMS+min64(20, dur))
 		t.startAura(ar, cur, dueMS)
 		applyBuffIDs(ar, cur, cur, dueMS, 366302)
 		if cur.Motion != nil {
-			emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
+			caoEmitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
 		}
 		emitSkillScene(ar, cur, 366301, cStart, cDest, tgt.ID)
 		cur.SyncSpeed(ar, dueMS)

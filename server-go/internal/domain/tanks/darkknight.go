@@ -56,7 +56,8 @@ func (t *DarkKnightBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range darkKnightSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := darkKnightSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -119,6 +120,12 @@ func (t *DarkKnightBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, b
 	}
 }
 
+func (t *DarkKnightBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	if hit.Applied && hit.Result.HPLoss != nil && hit.Result.HPLoss.Sign() > 0 {
+		self.RemoveBuffByTemplate(a, 305202, nowMS)
+	}
+}
+
 func (t *DarkKnightBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if t.channel != nil {
 		t.channel = nil
@@ -134,7 +141,7 @@ func (t *DarkKnightBehavior) OnControl(a *arena.Arena, self, source *arena.TankA
 	if buff == nil {
 		return
 	}
-	et := rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", 0)
+	et := rowInt(buffRow(a.Catalog, buff.TemplateID), "nEffectType", buff.EffectType)
 	if et == 30 || et == 35 || et == 66 {
 		t.Interrupt(a, self, "control", nowMS)
 	}
@@ -208,7 +215,7 @@ func (t *DarkKnightBehavior) stepPoison(a *arena.Arena, ownerID int, dot *dkPois
 
 func (t *DarkKnightBehavior) dartHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, pen *apd.Decimal, nowMS int64) {
 	raw := proj.Raw
-	for i := 0; i < len(proj.Hits)-1; i++ {
+	for i := 0; i < len(proj.HitsGen)-1; i++ {
 		raw = decMulStr(a.DecCtx, raw, "0.5")
 	}
 	t.dealWithPen(a, self, target, raw, pen, true, false, nowMS)
@@ -243,6 +250,9 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 	pen := pycompat.DecimalFromInt(0)
 	if self.HasBuff(305201, nowMS) {
 		pen = pycompat.MustDecimal("0.25")
+	}
+	if slot != 1 {
+		self.RemoveBuffByTemplate(a, 305202, nowMS)
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	ownerID := self.ID
@@ -284,7 +294,7 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		})
 	case 2:
 		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || tgt.NPCTemplateID == 20006 || tgt.NPCTemplateID == 20017 ||
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || tgt.NPCTemplateID == 20006 || tgt.NPCTemplateID == 20017 ||
 				!geometry.InCone(tgt.PositionAt(nowMS), start, dest, 240, 90) {
 				continue
 			}
@@ -303,7 +313,7 @@ func (t *DarkKnightBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		if wasMoving && self.Motion == nil {
 			origin = stoppedPos
 		}
-		dur := self.SetMotion(a, origin, back, 960, 0, 4, nowMS)
+		dur := self.SetMotion(a, origin, back, 960, 8, 4, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		if self.Motion != nil {
 			emitMoveScene(a, self, intPoint(self.Motion.Dest), 960, 4)

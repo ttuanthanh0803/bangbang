@@ -54,7 +54,7 @@ type DoraemonBehavior struct {
 	marks          map[string]*doraMark
 	reactions      map[doraReactionKey]bool
 	passiveReadyAt arena.Deadline
-	nextTick       map[arena.ActorGenKey]int64
+	nextTick       map[arena.ActorGenKey]*arena.Deadline
 }
 
 // NewDoraemonBehavior constructs a Doraemon tank behavior.
@@ -63,8 +63,46 @@ func NewDoraemonBehavior() arena.TankBehavior {
 		portals:   make(map[uint32]*doraPortal),
 		marks:     make(map[string]*doraMark),
 		reactions: make(map[doraReactionKey]bool),
-		nextTick:  make(map[arena.ActorGenKey]int64),
+		nextTick:  make(map[arena.ActorGenKey]*arena.Deadline),
 	}
+}
+
+// ShiftDeadlines shifts active per-cast/mark/portal/tick deadlines during Arena.ShiftAll.
+// passiveReadyAt is registered with Arena.RegisterDeadline in OnSpawn and shifted there.
+func (t *DoraemonBehavior) ShiftDeadlines(deltaMS int64) {
+	for _, mk := range t.marks {
+		mk.end.Shift(deltaMS)
+	}
+	for _, p := range t.portals {
+		p.end.Shift(deltaMS)
+		p.previous.Shift(deltaMS)
+	}
+	for _, dl := range t.nextTick {
+		dl.Shift(deltaMS)
+	}
+}
+
+func doraEmitMoveScene(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
+func doraEffectBlocked(a *arena.Arena, tgt *arena.TankActor, nowMS int64) bool {
+	if tgt.InStasis(nowMS) {
+		return true
+	}
+	if eb, ok := tgt.Behavior.(interface {
+		EffectBlocked(*arena.Arena, *arena.TankActor, int64) bool
+	}); ok && eb.EffectBlocked(a, tgt, nowMS) {
+		return true
+	}
+	return false
 }
 
 // HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
@@ -121,7 +159,7 @@ func (t *DoraemonBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActo
 		return
 	}
 	applyBuffIDs(a, self, self, nowMS, 354111)
-	if self.HP.Cmp(decMulStr(a.DecCtx, self.MaxHP, "0.3")) < 0 && nowMS >= t.passiveReadyAt.AtMS {
+	if self.HP.Cmp(decMulStr(a.DecCtx, self.MaxHP, "0.3")) < 0 && (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) {
 		t.passiveReadyAt.Set(nowMS + 30000)
 		for tmpl := 354121; tmpl <= 354126; tmpl++ {
 			applyBuffIDs(a, self, self, nowMS, tmpl)
@@ -202,6 +240,11 @@ func (t *DoraemonBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 			delete(t.reactions, rk)
 		}
 	}
+	for k, dl := range t.nextTick {
+		if !dl.Active || dl.AtMS <= nowMS {
+			delete(t.nextTick, k)
+		}
+	}
 	if t.ready != nil && self.SkillSealed(a, 2, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
@@ -223,7 +266,6 @@ func (t *DoraemonBehavior) mark(a *arena.Arena, self, target *arena.TankActor, c
 	key := fmt.Sprintf("%d:%d:%s", target.ID, target.Generation, kind)
 	mk := &doraMark{castToken: cast.token, version: target.BuffVersion(tmpl)}
 	mk.end.Set(nowMS + 3000)
-	a.RegisterDeadline(&mk.end)
 	t.marks[key] = mk
 	otherKey := fmt.Sprintf("%d:%d:%s", target.ID, target.Generation, otherKind)
 	other := t.marks[otherKey]
@@ -254,7 +296,7 @@ func (t *DoraemonBehavior) trapTick(a *arena.Arena, ownerID int, cast *doraCast,
 			if tgt.ID == cur.ID && cast.generation != cur.Generation {
 				continue
 			}
-			if tgt.HasBuff(354209, nowMS) {
+			if tgt.HasBuff(354209, nowMS) || doraEffectBlocked(a, tgt, nowMS) {
 				continue
 			}
 			tgt.Cleanse(a, nowMS)
@@ -267,8 +309,13 @@ func (t *DoraemonBehavior) trapTick(a *arena.Arena, ownerID int, cast *doraCast,
 		} else {
 			applyBuffIDs(a, cur, tgt, nowMS, 354203, 354204)
 			tKey := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
-			if idx > 0 && idx%2 == 0 && t.nextTick[tKey] <= nowMS {
-				t.nextTick[tKey] = nowMS + 500
+			dl := t.nextTick[tKey]
+			if idx > 0 && idx%2 == 0 && (dl == nil || !dl.Active || dl.AtMS <= nowMS) {
+				if dl == nil {
+					dl = &arena.Deadline{}
+					t.nextTick[tKey] = dl
+				}
+				dl.Set(nowMS + 500)
 				out, _ := cur.Damage(a, tgt, decMulStr(a.DecCtx, cast.power, "0.5"), arena.DamageOptions{
 					School:   combatmath.SchoolEnergy,
 					SkillID:  354201,
@@ -296,7 +343,7 @@ func (t *DoraemonBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 		return false
 	}
 	if proj.SkillTemplate == 354301 {
-		total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+		total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 		pA := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 		pB := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
 		for _, tgt := range a.ActorsInOrder() {
@@ -336,7 +383,6 @@ func (t *DoraemonBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 		p := &doraPortal{id: id, pos: proj.End, power: proj.Power, generation: self.Generation}
 		p.end.Set(nowMS + 4000)
 		p.previous.Set(nowMS)
-		a.RegisterDeadline(&p.end, &p.previous)
 		t.portals[id] = p
 		t.stepPortal(a, self.ID, p, nowMS+50)
 		return true
@@ -345,11 +391,15 @@ func (t *DoraemonBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	if cast != nil {
 		a.RemoveObject(cast.warning, false)
 	}
+	power := proj.Power
+	if cast != nil && cast.power != nil {
+		power = cast.power
+	}
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(proj.End, tgt.PositionAt(nowMS)) > 168 {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(proj.End, tgt.PositionAt(nowMS)) > 168 {
 			continue
 		}
-		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, cast.power, "3.35"), combatmath.SchoolEnergy, 354301, nowMS)
+		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, power, "3.35"), combatmath.SchoolEnergy, 354301, nowMS)
 		if a.Finished() {
 			return true
 		}
@@ -358,7 +408,7 @@ func (t *DoraemonBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			pDest := tgt.MoveDestination(a, origin, proj.End, nowMS)
 			tgt.Position = pDest
 			tgt.Motion = nil
-			emitMoveScene(a, tgt, pDest, 0, 5)
+			doraEmitMoveScene(a, tgt, pDest, 0, 5)
 		}
 		t.mark(a, self, tgt, cast, "space", nowMS)
 	}
@@ -398,7 +448,7 @@ func (t *DoraemonBehavior) stepPortal(a *arena.Arena, ownerID int, p *doraPortal
 			tID := best.ID
 			tGen := best.Generation
 			savedPos := ptFromInt(best.Position)
-			emitMoveScene(ar, best, best.Position, 0, 5)
+			doraEmitMoveScene(ar, best, best.Position, 0, 5)
 			best.SyncSpeed(ar, dueMS)
 			ar.Queue(dueMS+1000, func(a2 *arena.Arena, eMS int64) {
 				tgt2, ok2 := a2.Actor(tID)
@@ -406,17 +456,18 @@ func (t *DoraemonBehavior) stepPortal(a *arena.Arena, ownerID int, p *doraPortal
 					return
 				}
 				tgt2.DoraTravel = 0
-				removeBuffIDs(a2, tgt2, eMS, 354404)
 				dest := savedPos
-				if c2, okC := a2.Actor(ownerID); okC && c2.Alive && c2.Generation == p.generation {
+				c2, okC := a2.Actor(ownerID)
+				if okC && c2.Alive && c2.Generation == p.generation {
 					dest = c2.PositionAt(eMS)
 				}
 				bDest := tgt2.BlinkDestination(a2, tgt2.PositionAt(eMS), dest, eMS)
 				tgt2.Position = bDest
 				tgt2.Motion = nil
 				tgt2.PortalSafeUntil.Set(eMS + 500)
-				emitMoveScene(a2, tgt2, bDest, 0, 5)
-				_, _ = tgt2.RestoreHP(a2, decMulStr(a2.DecCtx, p.power, "2.13"), cur, eMS)
+				removeBuffIDs(a2, tgt2, eMS, 354404)
+				doraEmitMoveScene(a2, tgt2, bDest, 0, 5)
+				_, _ = tgt2.RestoreHP(a2, decMulStr(a2.DecCtx, p.power, "2.13"), c2, eMS)
 				tgt2.SyncSpeed(a2, eMS)
 			})
 			return
@@ -523,6 +574,7 @@ func (t *DoraemonBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 				return
 			}
 			t.ready = nil
+			cur.SyncSpeed(ar, dueMS)
 			cStart := cur.PositionAt(dueMS)
 			cur.Shoot(ar, cast.dest, arena.ShootOptions{
 				SkillTemplate: 354301,
@@ -534,7 +586,6 @@ func (t *DoraemonBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 				ThroughWalls:  true,
 				Context:       cast,
 			}, dueMS)
-			cur.SyncSpeed(ar, dueMS)
 		})
 		emitSkillReadyScene(a, self, 354301, start, dest, 0)
 		self.SyncSpeed(a, nowMS)

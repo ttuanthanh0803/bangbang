@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"strings"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -21,12 +22,18 @@ type thachRoll struct {
 // ThachSanhBehavior implements tank 10000063 (Thach Sanh).
 type ThachSanhBehavior struct {
 	arena.BaseBehavior
-	roll *thachRoll
+	roll     *thachRoll
+	borrowed bool
 }
 
 // NewThachSanhBehavior constructs a ThachSanh tank behavior.
 func NewThachSanhBehavior() arena.TankBehavior {
 	return &ThachSanhBehavior{}
+}
+
+// SetBorrowedMode suppresses ThachSanh's passive kill reward when piloted by Kakashi's borrowed E.
+func (t *ThachSanhBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
 }
 
 func (t *ThachSanhBehavior) HandlesSlot0Cast() bool { return true }
@@ -59,6 +66,7 @@ func (t *ThachSanhBehavior) emitBasicSlot(a *arena.Arena, self *arena.TankActor,
 }
 
 func (t *ThachSanhBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.roll = nil
 	applyBuffIDs(a, self, self, nowMS, 338411, 338412, 338413)
 	t.emitBasicSlot(a, self, nowMS)
 }
@@ -81,38 +89,32 @@ func (t *ThachSanhBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ s
 	self.Position = intPoint(self.PositionAt(nowMS))
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
-	emitMoveScene(a, self, self.Position, 0, 5)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(self.Position.X),
+		Y:         int16(self.Position.Y),
+		Speed:     0,
+		Direction: 8,
+		Kind:      5,
+	})
 	removeBuffIDs(a, self, nowMS, 338106)
 }
 
 func (t *ThachSanhBehavior) reward(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
-	if !self.Alive || self.Generation != gen {
+	if t.borrowed || !self.Alive || self.Generation != gen {
 		return
 	}
 	applyBuffIDs(a, self, self, nowMS, 338421)
 	if self.HasBuff(338305, nowMS) {
 		for _, tmpl := range thachSanhSpace {
-			var endMS int64
-			for _, b := range self.Buffs.Values() {
-				if b.TemplateID == tmpl {
-					endMS = b.End.AtMS
-				}
-			}
-			if endMS > nowMS {
-				applyBuffDur(a, self, self, tmpl, endMS-nowMS+5000, nowMS)
+			if b, ok := self.BuffByTemplate(tmpl, nowMS); ok && b.End.Active && b.End.AtMS > nowMS {
+				applyBuffDur(a, self, self, tmpl, b.End.AtMS-nowMS+5000, nowMS)
 			}
 		}
 		applyBuffIDs(a, self, self, nowMS, 338405, 338406)
 		self.SetCooldown(10, 338101, 0)
 		t.emitCD(a, self, 10, false, nowMS)
 	}
-}
-
-func isThachSanhRewardTarget(target *arena.TankActor) bool {
-	if target == nil {
-		return false
-	}
-	return !target.IsMapObject && !target.IsMapTurret && !target.IsBase && !target.IsSummon && target.OwnerID == 0
 }
 
 func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) {
@@ -141,12 +143,17 @@ func (t *ThachSanhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankAc
 			ls = proj.Lifesteal
 		}
 		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
-			School:          combatmath.SchoolPhysical,
-			Basic:           proj.Basic,
-			Lifesteal:       ls,
-			CriticalDisplay: proj.CriticalDisplay,
+			School:             combatmath.SchoolPhysical,
+			SkillID:            proj.SkillTemplate,
+			Basic:              proj.Basic,
+			BulletID:           proj.ID,
+			Lifesteal:          ls,
+			CriticalHandled:    proj.Basic,
+			DisableCrystalVamp: proj.Basic,
+			CriticalDisplay:    proj.CriticalDisplay,
 		}, nowMS)
-		if wasAlive && !target.Alive && isThachSanhRewardTarget(target) {
+		if wasAlive && !target.Alive && !t.borrowed &&
+			target.NPCTemplateID == 0 && !target.IsNPC && !target.IsSummon && !target.IsMapObject {
 			t.reward(a, self, proj.SourceGeneration, nowMS)
 		}
 	}
@@ -161,9 +168,26 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	default:
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
-	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
-	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	prevMS := proj.Previous.AtMS
+	beginMS := proj.Begin.AtMS
+	finishMS := proj.Finish.AtMS
+	total := float64(max64(1, finishMS-beginMS))
+	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/total)
+	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/total))
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wh, okW := geometry.RectContact(start, end, water, 0); okW {
+			waterBlocked = true
+			stepMS = max64(prevMS, min64(finishMS-1, prevMS+int64(math.Floor(float64(nowMS-prevMS)*wh))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-beginMS)/total))
+		}
+	}
 	type contact struct {
 		f float64
 		a *arena.TankActor
@@ -171,7 +195,7 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	var contacts []contact
 	for _, tgt := range a.ActorsInOrder() {
 		if tgt.Alive && tgt.Camp != self.Camp && !hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
-			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, geometry.TankContactRadius); ok {
+			if f, ok := arena.ActorContact(start, end, tgt, prevMS, stepMS, geometry.TankContactRadius); ok {
 				contacts = append(contacts, contact{f: f, a: tgt})
 			}
 		}
@@ -186,26 +210,26 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	var wallFrac float64
 	var hasWall bool
 	if !proj.ThroughWalls && proj.SkillTemplate != 338311 {
-		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, false)
+		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, true)
 	}
 	for _, c := range contacts {
 		if hasWall && c.f >= wallFrac {
 			break
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.a.ID, Generation: c.a.Generation})
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.a, proj.Basic, stepMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
-		t.hitTarget(a, self, c.a, proj, nowMS)
+		t.hitTarget(a, self, c.a, proj, stepMS)
 		if proj.SkillTemplate != 338311 {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			return true
 		}
 	}
-	if nowMS >= proj.Finish.AtMS || hasWall {
+	if waterBlocked || stepMS >= finishMS || hasWall {
 		a.UnregisterProjectile(proj.ID)
 		if hasWall {
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
@@ -214,9 +238,9 @@ func (t *ThachSanhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 		}
 		return true
 	}
-	proj.Previous.Set(nowMS)
+	proj.Previous.Set(stepMS)
 	ownerID := self.ID
-	a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
+	a.Queue(min64(stepMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
 		if owner, ok := ar.Actor(ownerID); ok {
 			owner.FlightStep(ar, proj, dueMS)
 		} else {
@@ -248,7 +272,9 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		baseCD = 30000
 	}
 	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
-	t.emitCD(a, self, slot, false, nowMS)
+	if !t.borrowed && !(a != nil && a.ActiveCaster == self && a.CurrentSlot == slot && a.DamageContextID != 0) {
+		t.emitCD(a, self, slot, false, nowMS)
+	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	switch slot {
 	case 0:
@@ -302,7 +328,7 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		for _, b := range self.Buffs.Values() {
 			row := buffRow(a.Catalog, b.TemplateID)
 			et := rowInt(row, "nEffectType", 0)
-			if row["iAspect"] == "-1" && (et == 30 || et == 35 || et == 36 || et == 66 || (et == 201 && row["nTypeParam"] == "11" && rowDec(row, "fEffectValA", "0").Sign() < 0)) {
+			if strings.TrimSpace(row["iAspect"]) == "-1" && (et == 30 || et == 35 || et == 36 || et == 66 || (et == 201 && strings.TrimSpace(row["nTypeParam"]) == "11" && rowDec(row, "fEffectValA", "0").Sign() < 0)) {
 				self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
 			}
 		}
@@ -310,10 +336,18 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		t.emitCD(a, self, 1, false, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 338103, 338104, 338105, 338106)
 		rollDest := geometry.PointAt(start, dest, 264.0/geometry.Dist(start, dest))
-		dur := self.SetMotion(a, body, rollDest, 720, 0, 4, nowMS)
+		dur := self.SetMotion(a, body, rollDest, 720, 8, 4, nowMS)
 		if self.Motion != nil {
 			self.ForcedUntil.Set(self.Motion.End.AtMS)
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 4)
+			destInt := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(destInt.X),
+				Y:         int16(destInt.Y),
+				Speed:     720,
+				Direction: 8,
+				Kind:      4,
+			})
 			emitSkillScene(a, self, 338101, start, self.Motion.Dest, 0)
 		}
 		roll := &thachRoll{generation: self.Generation}
@@ -321,7 +355,7 @@ func (t *ThachSanhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 		ownerID := self.ID
 		a.Queue(nowMS+dur, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
-			if ok && t.roll == roll {
+			if ok && cur.Alive && cur.Generation == roll.generation && t.roll == roll {
 				cur.PrepareDisplacement(ar, dueMS, false, false)
 				t.Interrupt(ar, cur, "roll_end", dueMS)
 			}

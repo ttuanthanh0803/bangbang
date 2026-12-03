@@ -665,4 +665,99 @@ func TestBaymaxEmergencyReactor(t *testing.T) {
 	}
 }
 
+func TestBaymaxTetherBreakDistanceLowMPNonID1CancelAndEBombMiss(t *testing.T) {
+	ar, fc, b, ally, _, _ := setupBaymaxArena(
+		t,
+		geometry.IntPoint{X: 444, Y: 612},
+		geometry.IntPoint{X: 544, Y: 612},
+		geometry.IntPoint{X: 900, Y: 612},
+		nil,
+	)
+	cat := loadCatalogForTanks(t)
+	statsB, _ := cat.TankStats(10000073, 5, 0)
+	statsA2, _ := cat.TankStats(10000001, 5, 0)
+	b2 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 5, AcctID: 1005, Name: "Baymax2", TankID: 10000073, TankLevel: 5, Camp: 1, Human: false,
+		Position: geometry.IntPoint{X: 444, Y: 612}, Stats: statsB, Behavior: tanks.NewBehavior(10000073, cat),
+	})
+	a2 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 6, AcctID: 1006, Name: "Ally2", TankID: 10000001, TankLevel: 5, Camp: 1, Human: false,
+		Position: geometry.IntPoint{X: 544, Y: 612}, Stats: statsA2, Behavior: tanks.NewBehavior(10000001, cat),
+	})
+	ar.AddActor(b2, fc.NowMillis())
+	ar.AddActor(a2, fc.NowMillis())
+	now := fc.NowMillis()
+	_ = ar.FlushPackets()
+
+	// 1. Non-ID-1 Baymax (ID=5) casts tether onto Ally2 (ID=6), then cancels via C503 even if 347402 was absent:
+	// must emit only ONE S1572(347401) and zero S1579.
+	ar.HandleInput(5, protocol.MsgCBattleSkill, encodeBaymaxC503(ar.SceneID, 6, 10, 544, 612), now)
+	if !a2.HasBuff(347401, now) || !b2.HasBuff(347402, now) {
+		t.Fatalf("expected b2 tether active onto a2")
+	}
+	fc.Advance(1000 * time.Millisecond)
+	now = fc.NowMillis()
+	ar.Step(now)
+	b2.RemoveBuffByTemplate(ar, 347402, now)
+	_ = ar.FlushPackets()
+	cancelPkts := ar.HandleInput(5, protocol.MsgCBattleSkill, encodeBaymaxC503(ar.SceneID, 6, 10, 544, 612), now)
+	cancelCDs := collectBaymaxCDs(cancelPkts)
+	if len(cancelCDs) != 1 || cancelCDs[0].msgID != protocol.MsgSBattleCooldown || cancelCDs[0].skillID != 347401 || cancelCDs[0].ownerID != 5 {
+		t.Fatalf("non-ID-1 tether cancel CDs = %+v, want single S1572(347401, owner=5)", cancelCDs)
+	}
+	if a2.HasBuff(347401, now) {
+		t.Fatal("expected a2 347401 removed on cancel")
+	}
+
+	// 2. Tether breaks when distance exceeds 360px.
+	b.MP = 50
+	ar.HandleInput(1, protocol.MsgCBattleSkill, encodeBaymaxC503(ar.SceneID, 3, 10, 544, 612), now)
+	if !ally.HasBuff(347401, now) {
+		t.Fatal("expected Baymax tether onto ally")
+	}
+	ally.Position = geometry.IntPoint{X: 820, Y: 612} // dist = 376 > 360
+	ally.Motion = nil
+	fc.Advance(20 * time.Millisecond)
+	now = fc.NowMillis()
+	ar.Step(now)
+	if ally.HasBuff(347401, now) || b.HasBuff(347402, now) {
+		t.Fatal("expected tether to break when distance > 360")
+	}
+
+	// 3. Tether breaks on 1s tick if MP reaches 0 (start with 30 MP -> 10 after cast -> 0 on tick).
+	ally.Position = geometry.IntPoint{X: 544, Y: 612}
+	fc.Advance(1000 * time.Millisecond)
+	now = fc.NowMillis()
+	ar.Step(now)
+	b.MP = 30
+	ar.HandleInput(1, protocol.MsgCBattleSkill, encodeBaymaxC503(ar.SceneID, 3, 10, 544, 612), now)
+	if b.MP != 10 || !ally.HasBuff(347401, now) {
+		t.Fatalf("expected 10 MP after tether cast, got %d", b.MP)
+	}
+	// Step 980ms (<1000ms so passive +5 MP hasn't fired yet? stepMP fired at spawn+1000*k).
+	// Set MP=10 right before tether tick at +1000ms to test exact mp==0 endLink.
+	for i := 0; i < 49; i++ {
+		fc.Advance(20 * time.Millisecond)
+		ar.Step(fc.NowMillis())
+	}
+	b.MP = 10
+	fc.Advance(20 * time.Millisecond)
+	now = fc.NowMillis()
+	ar.Step(now)
+	if b.MP != 0 || ally.HasBuff(347401, now) || b.HasBuff(347402, now) {
+		t.Fatalf("expected tether to end at MP=0 on tick: mp=%d ally347401=%v b347402=%v", b.MP, ally.HasBuff(347401, now), b.HasBuff(347402, now))
+	}
+
+	// 4. E bomb missing all enemies grants no 347214 and no MP refund.
+	b.MP = 40
+	ar.HandleInput(1, protocol.MsgCBattleSkill, encodeBaymaxC503(ar.SceneID, 0, 1, 200, 612), now)
+	for i := 0; i < 25; i++ {
+		fc.Advance(20 * time.Millisecond)
+		ar.Step(fc.NowMillis())
+	}
+	if b.HasBuff(347214, fc.NowMillis()) {
+		t.Fatal("missed E bomb must not apply 347214")
+	}
+}
+
 var _ gamedata.Row

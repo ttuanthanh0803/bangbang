@@ -46,6 +46,7 @@ type starLordSweep struct {
 // StarLordBehavior ports server/domain/actions/starlord_actions.py (10000089).
 type StarLordBehavior struct {
 	arena.BaseBehavior
+	borrowed     bool
 	marks        map[int]*starLordMark
 	ready        *starLordCast
 	jump         *starLordCast
@@ -62,7 +63,15 @@ func (s *StarLordBehavior) HandlesSlot0Cast() bool { return true }
 
 func (s *StarLordBehavior) IsReady() bool { return s.ready != nil }
 
+// SetBorrowedMode isolates Kakashi's borrowed E from StarLord's passive _burn and donor CD overwrites.
+func (s *StarLordBehavior) SetBorrowedMode(borrowed bool) {
+	s.borrowed = borrowed
+}
+
 func (s *StarLordBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if s.borrowed {
+		return nil
+	}
 	if sid, ok := starLordSlots[slot]; ok {
 		pkt := arena.EncodeCooldown(uint32(sid), uint8(slot), -1, uint64(self.CooldownEnd(slot)), 0, uint32(self.ID))
 		return &pkt
@@ -71,6 +80,9 @@ func (s *StarLordBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor,
 }
 
 func (s *StarLordBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if s.borrowed {
+		return
+	}
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 364101, SourceID: self.ID}, nowMS)
 }
 
@@ -98,7 +110,9 @@ func (s *StarLordBehavior) DamageImmune(_ *arena.Arena, _ *arena.TankActor, _ *a
 }
 
 func (s *StarLordBehavior) OnTargetDeath(_ *arena.Arena, _ *arena.TankActor, victim *arena.TankActor, _ int64) {
-	delete(s.marks, victim.ID)
+	if victim != nil {
+		delete(s.marks, victim.ID)
+	}
 }
 
 func (s *StarLordBehavior) endJump(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -157,7 +171,7 @@ func (s *StarLordBehavior) validMark(target *arena.TankActor, mark *starLordMark
 }
 
 func (s *StarLordBehavior) applyBurn(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201}, nowMS)) {
+	if s.borrowed || !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201}, nowMS)) {
 		return
 	}
 	old := s.marks[target.ID]
@@ -239,6 +253,12 @@ func (s *StarLordBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	basic := proj.SkillTemplate == 364100
 	radius := 66.0
 	if basic {
@@ -258,11 +278,12 @@ func (s *StarLordBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, true)
 	if bestTgt != nil && (!hasWall || bestFrac < wallFrac) {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, bestTgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
+		proj.Pos = geometry.PointAt(start, end, bestFrac)
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		if basic {
@@ -278,9 +299,20 @@ func (s *StarLordBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			}
 			if self.Alive && self.Generation == proj.SourceGeneration {
 				for _, sl := range []int{1, 2, 10} {
+					if s.borrowed && sl == 1 {
+						continue
+					}
+					skID := starLordSlots[sl]
+					if s.borrowed {
+						cs, ok := self.Cooldowns.Get(sl)
+						if !ok || cs.SkillID == 0 {
+							continue
+						}
+						skID = cs.SkillID
+					}
 					nextEnd := max64(nowMS, self.CooldownEnd(sl)-int64(1000*len(targets)))
-					self.SetCooldown(sl, starLordSlots[sl], nextEnd)
-					emitCooldownSlot(a, self, starLordSlots[sl], sl, -1, nextEnd, 0, false)
+					self.SetCooldown(sl, skID, nextEnd)
+					emitCooldownSlot(a, self, skID, sl, -1, nextEnd, 0, false)
 				}
 			}
 		}
@@ -314,7 +346,7 @@ func (s *StarLordBehavior) pushTarget(a *arena.Arena, target *arena.TankActor, c
 	if dist == 0 || target.CCImmune(a, false, nowMS) {
 		return
 	}
-	start := ptFromInt(target.StopPosition(a, nowMS, false))
+	start := ptFromInt(target.PeekStopPosition(a, nowMS))
 	safeDist := geometry.Dist(start, center)
 	var dest geometry.Point
 	if safeDist > 0 {
@@ -336,13 +368,20 @@ func (s *StarLordBehavior) pushTarget(a *arena.Arena, target *arena.TankActor, c
 		sp := intPoint(start)
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(sp.X), int16(sp.Y)))
 	}
-	dur := target.SetMotion(a, start, dest, 720, 0, 1, nowMS)
+	dur := target.SetMotion(a, start, dest, 720, 8, 1, nowMS)
 	target.ForcedUntil.Set(nowMS + dur)
 	finalDest := intPoint(dest)
 	if target.Motion != nil {
 		finalDest = intPoint(target.Motion.Dest)
 	}
-	emitMoveScene(a, target, finalDest, 720, 1)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(target.ID),
+		X:         int16(finalDest.X),
+		Y:         int16(finalDest.Y),
+		Speed:     720,
+		Direction: 8,
+		Kind:      1,
+	})
 }
 
 func (s *StarLordBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
@@ -358,7 +397,16 @@ func (s *StarLordBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 30000, 10: 8000}[slot]
-	startSlotCooldown(a, self, skillID, slot, baseCD, nowMS)
+	cdSkillID := skillID
+	if s.borrowed {
+		if cs, ok := self.Cooldowns.Get(slot); ok && cs.SkillID != 0 {
+			cdSkillID = cs.SkillID
+		}
+	}
+	self.SetCooldown(slot, cdSkillID, nowMS+self.SkillCooldown(a, baseCD, slot))
+	if !s.borrowed && a.ActiveCaster != self {
+		emitCooldownSlot(a, self, skillID, slot, -1, self.CooldownEnd(slot), 0, false)
+	}
 	switch slot {
 	case 0, 1:
 		mult := "1.5"
@@ -410,14 +458,25 @@ func (s *StarLordBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			curStart := cur.PositionAt(dueMS)
 			mvDest := ptFromInt(cur.MoveDestination(ar, curStart, cast.dest, dueMS))
 			spd := math.Max(1, geometry.Dist(curStart, mvDest)*2)
-			dur := cur.SetMotion(ar, curStart, mvDest, spd, 0, 4, dueMS)
+			dur := cur.SetMotion(ar, curStart, mvDest, spd, 8, 4, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
 			applyBuffDur(ar, cur, cur, 364409, dur, dueMS)
 			id1 := ar.AddObject(364404, cur.Camp, cur.ID, intPoint(curStart))
 			id2 := ar.AddObject(364402, cur.Camp, cur.ID, intPoint(mvDest))
 			ar.Queue(dueMS+100, func(ar2 *arena.Arena, _ int64) { ar2.RemoveObject(id1, true) })
 			ar.Queue(dueMS+400, func(ar2 *arena.Arena, _ int64) { ar2.RemoveObject(id2, true) })
-			emitMoveScene(ar, cur, intPoint(mvDest), int16(pycompat.Round(spd)), 4)
+			jumpDest := intPoint(mvDest)
+			if cur.Motion != nil {
+				jumpDest = intPoint(cur.Motion.Dest)
+			}
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(cur.ID),
+				X:         int16(jumpDest.X),
+				Y:         int16(jumpDest.Y),
+				Speed:     int16(pycompat.Round(spd)),
+				Direction: 8,
+				Kind:      4,
+			})
 			for _, tgt := range areaEnemyTargets(ar, cur, curStart, 144, dueMS) {
 				s.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.39"), cast.power, cast.generation, false, dueMS)
 				if ar.Finished() {

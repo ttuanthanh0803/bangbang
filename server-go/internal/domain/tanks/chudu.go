@@ -49,6 +49,7 @@ type chuDuCast struct {
 type ChuDuBehavior struct {
 	arena.BaseBehavior
 	cat         *gamedata.Catalog
+	borrowed    bool
 	eCount      int
 	eNextCharge arena.Deadline
 	ready       *chuDuCast
@@ -74,8 +75,19 @@ func (c *ChuDuBehavior) HandlesSlot0Cast() bool { return true }
 // IsReady reports whether ChuDu is in Space/R ready windup.
 func (c *ChuDuBehavior) IsReady() bool { return c.ready != nil }
 
+// IsChanneling reports whether ChuDu is actively channeling R (388401).
+func (c *ChuDuBehavior) IsChanneling() bool { return c.channel != nil }
+
+// SetBorrowedMode suppresses independent passive burn/reward hooks when piloted by Kakashi's borrowed E.
+func (c *ChuDuBehavior) SetBorrowedMode(borrowed bool) { c.borrowed = borrowed }
+
+// AddResource implements arena.ResourceProvider for external MP grants/drains.
+func (c *ChuDuBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	c.addMP(a, self, delta, nowMS)
+}
+
 func (c *ChuDuBehavior) syncESlot(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if self == nil || self.Cooldowns == nil || c.borrowed {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(1)
@@ -99,7 +111,7 @@ func (c *ChuDuBehavior) syncESlot(self *arena.TankActor) {
 }
 
 func (c *ChuDuBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if self == nil || self.Cooldowns == nil || c.borrowed {
 		return
 	}
 	for slot, skillID := range chuDuSlots {
@@ -114,6 +126,9 @@ func (c *ChuDuBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (c *ChuDuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
+	if c.borrowed {
+		return
+	}
 	skill := chuDuSlots[slot]
 	end := self.CooldownEnd(slot)
 	if slot == 10 && c.channel != nil {
@@ -161,6 +176,9 @@ func (c *ChuDuBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int, 
 }
 
 func (c *ChuDuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if c.borrowed {
+		return
+	}
 	a.RegisterDeadline(&c.eNextCharge)
 	c.syncCooldownSlots(self)
 	if self.MaxMP == 0 {
@@ -272,8 +290,8 @@ func (c *ChuDuBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID
 		x := int(int16(binary.LittleEndian.Uint16(payload[4:6])))
 		y := int(int16(binary.LittleEndian.Uint16(payload[6:8])))
 		if sceneID == a.SceneID {
-			cur := intPoint(self.PositionAt(nowMS))
-			if x != cur.X || y != cur.Y {
+			cur := self.PositionAt(nowMS)
+			if float64(x) != cur.X || float64(y) != cur.Y {
 				c.channel.dest = geometry.Point{X: float64(x), Y: float64(y)}
 			}
 		}
@@ -293,7 +311,10 @@ func (c *ChuDuBehavior) validMark(target *arena.TankActor, mark *chuDuMark, nowM
 }
 
 func (c *ChuDuBehavior) burn(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, chain map[arena.ActorGenKey]bool, nowMS int64) {
-	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201}, nowMS)) {
+	if c.borrowed {
+		return
+	}
+	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID, Harmful: target.Camp != self.Camp}, nowMS)) {
 		return
 	}
 	direct := chain == nil
@@ -313,24 +334,26 @@ func (c *ChuDuBehavior) burn(a *arena.Arena, self, target *arena.TankActor, powe
 		mark = &chuDuMark{}
 		a.RegisterDeadline(&mark.end)
 	}
-	applyBuffDur(a, self, target, 388113, 2000, nowMS)
+	applyBuffDur(a, self, target, 388113, 3000, nowMS)
 	mark.version = target.BuffVersion(388113)
-	mark.end.Set(nowMS + 2000)
+	mark.end.Set(nowMS + 3000)
 	mark.power = power
 	mark.srcGen = gen
 	mark.targetGen = target.Generation
 	c.marks[target.ID] = mark
 	if direct {
-		applyBuffDur(a, self, target, 388111, 2000, nowMS)
-		applyBuffDur(a, self, target, 388112, 2000, nowMS)
+		applyBuffDur(a, self, target, 388111, 3000, nowMS)
+		applyBuffDur(a, self, target, 388112, 3000, nowMS)
 		stacks := 1
 		if inst, ok := target.BuffByTemplate(388111, nowMS); ok {
 			stacks = inst.Stacks
 		}
 		for tmpl := 388115; tmpl <= 388119; tmpl++ {
-			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+			if target.HasBuff(tmpl, nowMS) {
+				target.RemoveBuffByTemplate(a, tmpl, nowMS)
+			}
 		}
-		applyBuffDur(a, self, target, 388114+stacks, 2000, nowMS)
+		applyBuffDur(a, self, target, 388114+stacks, 3000, nowMS)
 	}
 	if !valid {
 		c.queueDot(a, self.ID, target.ID, mark, nowMS+1000)
@@ -377,6 +400,9 @@ func (c *ChuDuBehavior) queueDot(a *arena.Arena, ownerID, tgtID int, mark *chuDu
 }
 
 func (c *ChuDuBehavior) reward(a *arena.Arena, self, target *arena.TankActor, gen int, nowMS int64) {
+	if c.borrowed {
+		return
+	}
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
 	if !self.Alive || self.Generation != gen || c.rewarded[key] {
 		return
@@ -386,6 +412,7 @@ func (c *ChuDuBehavior) reward(a *arena.Arena, self, target *arena.TankActor, ge
 	applyBuffIDs(a, self, self, nowMS, 388121)
 	if c.eNextCharge.Active {
 		c.eNextCharge.Set(max64(nowMS, c.eNextCharge.AtMS-400))
+		c.syncESlot(self)
 	}
 	self.SetCooldown(2, 388301, max64(nowMS, self.CooldownEnd(2)-1500))
 	if c.channel == nil {
@@ -469,6 +496,7 @@ func (c *ChuDuBehavior) explodeOrb(a *arena.Arena, ownerID int, orb *chuDuOrb, n
 	if hit && cur.Alive && orb.generation == cur.Generation && c.eNextCharge.Active {
 		rem := max64(0, c.eNextCharge.AtMS-nowMS)
 		c.eNextCharge.Set(nowMS + pycompat.Round(float64(rem)*0.75))
+		c.syncESlot(cur)
 		c.emitCD(a, cur, 1, false)
 	}
 	gID := a.AddObject(388213, cur.Camp, cur.ID, intPoint(orb.pos))
@@ -536,10 +564,18 @@ func (c *ChuDuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		dist := geometry.Dist(start, pos)
 		if dist > 0 && dist <= 168 && !self.CCImmune(a, false, nowMS) {
 			dest := geometry.PointAt(pos, start, 1.0+240.0/dist)
-			dur := self.SetMotion(a, start, dest, 720, 0, 1, nowMS)
+			dur := self.SetMotion(a, start, dest, 720, 8, 1, nowMS)
 			self.ForcedUntil.Set(nowMS + dur)
 			if self.Motion != nil {
-				emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 1)
+				dPt := intPoint(self.Motion.Dest)
+				a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(self.ID),
+					X:         int16(dPt.X),
+					Y:         int16(dPt.Y),
+					Speed:     720,
+					Direction: 8,
+					Kind:      1,
+				})
 			}
 		}
 	}
@@ -608,11 +644,13 @@ func (c *ChuDuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			Start:         &start,
 		}, nowMS)
 	case 1:
-		c.eCount--
-		if !c.eNextCharge.Active {
-			c.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
+		if !c.borrowed {
+			c.eCount--
+			if !c.eNextCharge.Active {
+				c.eNextCharge.Set(nowMS + self.SkillCooldown(a, 8000, -1))
+			}
+			c.syncESlot(self)
 		}
-		c.syncESlot(self)
 		dist := math.Min(480.0, geometry.Dist(start, dest))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate:   388201,
@@ -659,7 +697,7 @@ func (c *ChuDuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			}
 			applyBuffIDs(ar, cur, cur, dueMS, 388302)
 			for _, tgt := range areaEnemyTargets(ar, cur, pos, 10000, dueMS) {
-				if !ar.TeamVisible(cur, tgt, dueMS) {
+				if tgt.NPCTemplateID != 0 || tgt.IsNPC || tgt.IsSummon || tgt.IsMapObject || !ar.TeamVisible(cur, tgt, dueMS) {
 					continue
 				}
 				applyBuffIDs(ar, cur, tgt, dueMS, 388301)

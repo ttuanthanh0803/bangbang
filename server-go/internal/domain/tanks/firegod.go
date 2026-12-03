@@ -65,7 +65,8 @@ func (f *FireGodBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range fireGodSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := fireGodSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -168,7 +169,7 @@ func (f *FireGodBehavior) DamageBonus(a *arena.Arena, self, _ *arena.TankActor, 
 }
 
 func (f *FireGodBehavior) burn(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive || target.InStasis(nowMS) || a.Finished() || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID}, nowMS)) {
+	if !target.Alive || target.InStasis(nowMS) || a.Finished() || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 201, SourceID: self.ID, Harmful: target.Camp != self.Camp}, nowMS)) {
 		return
 	}
 	old := f.marks[target.ID]
@@ -183,7 +184,11 @@ func (f *FireGodBehavior) burn(a *arena.Arena, self, target *arena.TankActor, po
 		stacks = min(5, stacks+1)
 		nextStack = nowMS + 100
 	}
-	removeBuffIDs(a, target, nowMS, fireGodBurns...)
+	for _, b := range fireGodBurns {
+		if target.HasBuff(b, nowMS) {
+			target.RemoveBuffByTemplate(a, b, nowMS)
+		}
+	}
 	tmpl := fireGodBurns[stacks-1]
 	prevVer := target.BuffVersion(tmpl)
 	applyBuffIDs(a, self, target, nowMS, tmpl)
@@ -321,7 +326,14 @@ func (f *FireGodBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 		self.Position = pos
 		self.Motion = nil
 		self.ForcedUntil.Set(nowMS)
-		emitMoveScene(a, self, pos, 0, 5)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(self.ID),
+			X:         int16(pos.X),
+			Y:         int16(pos.Y),
+			Speed:     0,
+			Direction: 8,
+			Kind:      5,
+		})
 	}
 	if !self.Alive {
 		f.trail = nil
@@ -348,21 +360,24 @@ func (f *FireGodBehavior) queueTrail(a *arena.Arena, ownerID int, tr *fireGodTra
 		if geometry.Dist(pos, tr.previous) > 0 {
 			id := ar.AddObject(380144, cur.Camp, cur.ID, intPoint(pos))
 			tr.previous = pos
-			f.queueLava(ar, ownerID, id, pos, tr.power, tr.generation, dueMS+6000, dueMS+1000)
+			var lavaEnd arena.Deadline
+			lavaEnd.Set(dueMS + 6000)
+			ar.RegisterDeadline(&lavaEnd)
+			f.queueLava(ar, ownerID, id, pos, tr.power, tr.generation, &lavaEnd, dueMS+1000)
 		}
 		f.queueTrail(ar, ownerID, tr, dueMS+300)
 	})
 }
 
-func (f *FireGodBehavior) queueLava(a *arena.Arena, ownerID int, objID uint32, pos geometry.Point, power *apd.Decimal, gen int, endMS, atMS int64) {
+func (f *FireGodBehavior) queueLava(a *arena.Arena, ownerID int, objID uint32, pos geometry.Point, power *apd.Decimal, gen int, end *arena.Deadline, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		if cur, ok := ar.Actor(ownerID); ok {
 			for _, tgt := range areaEnemyTargets(ar, cur, pos, 72, dueMS) {
 				f.burn(ar, cur, tgt, power, gen, dueMS)
 			}
 		}
-		if dueMS < endMS {
-			f.queueLava(ar, ownerID, objID, pos, power, gen, endMS, dueMS+1000)
+		if dueMS < end.AtMS {
+			f.queueLava(ar, ownerID, objID, pos, power, gen, end, dueMS+1000)
 		} else {
 			ar.RemoveObject(objID, false)
 		}
@@ -470,7 +485,9 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}
 		f.emitBasicSlot(a, self, nowMS)
 	case 1:
-		dest = clampDistDest(start, dest, 480)
+		if d := geometry.Dist(start, dest); d > 480 {
+			dest = geometry.PointAt(start, dest, 480.0/d)
+		}
 		forcedUntil := int64(0)
 		if self.ForcedUntil.Active {
 			forcedUntil = self.ForcedUntil.AtMS
@@ -500,13 +517,21 @@ func (f *FireGodBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			curStart := cur.PositionAt(dueMS)
 			mvDest := ptFromInt(cur.MoveDestination(ar, curStart, cast.dest, dueMS))
 			spd := math.Max(1, geometry.Dist(curStart, mvDest)*2)
-			dur := cur.SetMotion(ar, curStart, mvDest, spd, 0, 4, dueMS)
+			dur := cur.SetMotion(ar, curStart, mvDest, spd, 8, 4, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
 			id2 := ar.AddObject(380202, cur.Camp, cur.ID, intPoint(mvDest))
 			ar.Queue(dueMS+200, func(ar2 *arena.Arena, _ int64) { ar2.RemoveObject(id2, false) })
 			applyBuffIDs(ar, cur, cur, dueMS, 380203)
 			if cur.Motion != nil {
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), int16(pycompat.Round(spd)), 4)
+				mvPt := intPoint(cur.Motion.Dest)
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(cur.ID),
+					X:         int16(mvPt.X),
+					Y:         int16(mvPt.Y),
+					Speed:     int16(pycompat.Round(spd)),
+					Direction: 8,
+					Kind:      4,
+				})
 			}
 			ar.Queue(dueMS+550, func(ar2 *arena.Arena, landMS int64) {
 				cur2, ok := ar2.Actor(ownerID)

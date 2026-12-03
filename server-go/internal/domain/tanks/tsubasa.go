@@ -172,6 +172,17 @@ func (t *TsubasaBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64
 	return base
 }
 
+func emitTsubasaMove(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *TsubasaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if t.ready != nil {
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 386301))
@@ -184,7 +195,7 @@ func (t *TsubasaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 		self.Motion = nil
 		self.ForcedUntil.Set(nowMS)
 		t.dash = nil
-		emitMoveScene(a, self, pos, 0, 5)
+		emitTsubasaMove(a, self, pos, 0, 5)
 		removeBuffIDs(a, self, nowMS, 386202, 386221, 386231)
 	}
 	self.SyncSpeed(a, nowMS)
@@ -211,8 +222,10 @@ func (t *TsubasaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 		} else {
 			t.eNextCharge.Clear()
 		}
-		t.syncESlot(self)
-		t.emitCD(a, self, 1)
+		if !t.borrowed {
+			t.syncESlot(self)
+			t.emitCD(a, self, 1)
+		}
 	}
 	kept := t.reflections[:0]
 	for _, r := range t.reflections {
@@ -223,13 +236,50 @@ func (t *TsubasaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 	t.reflections = kept
 }
 
+func (t *TsubasaBehavior) reflectReply(a *arena.Arena, self *arena.TankActor, dest geometry.Point, nowMS int64) {
+	if len(t.reflections) == 0 {
+		return
+	}
+	req := t.reflections[0]
+	t.reflections = t.reflections[1:]
+	start := self.PositionAt(nowMS)
+	if !self.Alive || req.generation != self.Generation || req.end.AtMS < nowMS || start == dest {
+		return
+	}
+	power := req.power
+	if power == nil {
+		power = pycompat.DecimalFromInt(0)
+	}
+	self.Shoot(a, dest, arena.ShootOptions{
+		SkillTemplate: 386121,
+		School:        combatmath.SchoolPhysical,
+		Raw:           power,
+		Start:         &start,
+		Reflected:     true,
+		ThroughWalls:  true,
+	}, nowMS)
+}
+
 func (t *TsubasaBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool {
 	ver := self.BuffVersion(386111)
-	if !self.HasBuff(386111, nowMS) || t.reflectUsed == ver {
+	if !self.HasBuff(386111, nowMS) || t.reflectUsed == ver || self.IsUntargetable(a, nowMS) {
 		return false
 	}
-	if _, hit := arena.ActorContact(start, end, self, prevMS, nowMS, 36.0); !hit {
+	hitFrac, hit := arena.ActorContact(start, end, self, prevMS, nowMS, geometry.TankContactRadius)
+	if !hit {
 		return false
+	}
+	if !proj.ThroughWalls {
+		if wf, ok := a.Map.WallContact(start, end, 0, nil, true); ok && wf <= hitFrac {
+			return false
+		}
+	}
+	if proj.SkillTemplate != 352501 {
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wf, ok := geometry.RectContact(start, end, water, 0); ok && wf <= hitFrac {
+				return false
+			}
+		}
 	}
 	t.reflectUsed = ver
 	req := &tsubasaReflect{
@@ -239,7 +289,6 @@ func (t *TsubasaBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor
 		version:    ver,
 	}
 	req.end.Set(nowMS + 2000)
-	a.RegisterDeadline(&req.end)
 	ownerID := self.ID
 	a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
@@ -253,42 +302,45 @@ func (t *TsubasaBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor
 			return
 		}
 		t.reflections = append(t.reflections, req)
+		if cur.Human {
+			ar.EmitPacket(arena.Packet{MsgID: 1590, ViewerID: cur.ID})
+			return
+		}
+		dest := cur.PositionAt(dueMS)
+		if t.hasBotAim {
+			dest = t.botAim
+		}
+		t.reflectReply(ar, cur, dest, dueMS)
 	})
 	return true
 }
 
 func (t *TsubasaBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
 	if msgID == protocol.MsgCBattleAttack {
+		if t.borrowed && len(t.reflections) == 0 {
+			return false
+		}
 		if len(payload) >= 12 && binary.LittleEndian.Uint32(payload[0:4]) == a.SceneID {
 			x := int(int16(binary.LittleEndian.Uint16(payload[8:10])))
 			y := int(int16(binary.LittleEndian.Uint16(payload[10:12])))
-			if len(t.reflections) > 0 {
-				req := t.reflections[0]
-				t.reflections = t.reflections[1:]
-				start := self.PositionAt(nowMS)
-				dest := geometry.Point{X: float64(x), Y: float64(y)}
-				if self.Alive && req.generation == self.Generation && req.end.AtMS >= nowMS && start != dest {
-					self.Shoot(a, dest, arena.ShootOptions{
-						SkillTemplate: 386121,
-						School:        combatmath.SchoolPhysical,
-						Raw:           req.power,
-						Start:         &start,
-						Reflected:     true,
-						ThroughWalls:  true,
-					}, nowMS)
-				}
-			}
+			t.reflectReply(a, self, geometry.Point{X: float64(x), Y: float64(y)}, nowMS)
 		}
 		return true
 	}
-	if msgID == protocol.MsgCBattleAim && len(payload) >= 8 && t.dash != nil {
+	if msgID == protocol.MsgCBattleAim && len(payload) >= 8 {
 		sceneID := binary.LittleEndian.Uint32(payload[0:4])
 		x := int(int16(binary.LittleEndian.Uint16(payload[4:6])))
 		y := int(int16(binary.LittleEndian.Uint16(payload[6:8])))
-		if sceneID == a.SceneID && t.dash != nil {
-			t.dash.dest = geometry.Point{X: float64(x), Y: float64(y)}
+		if sceneID == a.SceneID {
+			if !self.Human {
+				t.botAim = geometry.Point{X: float64(x), Y: float64(y)}
+				t.hasBotAim = true
+			}
+			if t.dash != nil {
+				t.dash.dest = geometry.Point{X: float64(x), Y: float64(y)}
+			}
 		}
-		return true
+		return t.dash != nil
 	}
 	return false
 }
@@ -298,21 +350,21 @@ func (t *TsubasaBehavior) pushTarget(a *arena.Arena, target *arena.TankActor, or
 		return
 	}
 	cur := target.PositionAt(nowMS)
-	pos := ptFromInt(target.StopPosition(a, nowMS, false))
+	sp := target.PeekStopPosition(a, nowMS)
+	pos := ptFromInt(sp)
 	end := aimedPoint(origin, pos, geometry.Dist(origin, pos)+dist, true)
 	if pos != cur {
-		target.Position = intPoint(pos)
+		target.Position = sp
 		target.Motion = nil
 		if target.Behavior != nil {
 			target.Behavior.Interrupt(a, target, "push", nowMS)
 		}
-		sp := intPoint(pos)
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(sp.X), int16(sp.Y)))
 	}
-	dur := target.SetMotion(a, pos, end, speed, 0, 1, nowMS)
+	dur := target.SetMotion(a, pos, end, speed, 8, 1, nowMS)
 	target.ForcedUntil.Set(nowMS + dur)
 	if target.Motion != nil {
-		emitMoveScene(a, target, intPoint(target.Motion.Dest), int16(speed), 1)
+		emitTsubasaMove(a, target, intPoint(target.Motion.Dest), int16(speed), 1)
 	}
 }
 
@@ -323,9 +375,14 @@ func (t *TsubasaBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActo
 	}
 	current := self.Alive && self.Generation == gen
 	out, _ := self.Damage(a, target, proj.Raw, arena.DamageOptions{
-		School:    combatmath.SchoolPhysical,
-		Basic:     proj.Basic,
-		Reflected: proj.Reflected,
+		School:           combatmath.SchoolPhysical,
+		SkillID:          proj.SkillTemplate,
+		Basic:            proj.Basic,
+		BulletID:         proj.ID,
+		Reflected:        proj.Reflected,
+		AttackerAP:       proj.AttackerAP,
+		SourceGeneration: proj.SourceGeneration,
+		HasSourceGen:     true,
 	}, nowMS)
 	if proj.Basic {
 		if current {
@@ -415,7 +472,20 @@ func (t *TsubasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		}
 		proj.Pos = end
 		proj.End = dest
-		_, caught := geometry.CircleContact(start, end, self.PositionAt(proj.Previous.AtMS), dest, 48)
+		waterFrac := 2.0
+		hasWater := false
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+				waterFrac = wf
+				hasWater = true
+			}
+		}
+		hitFrac, caught := geometry.CircleContact(start, end, self.PositionAt(proj.Previous.AtMS), dest, 48)
+		if hasWater && (!caught || hitFrac >= waterFrac) {
+			a.UnregisterProjectile(proj.ID)
+			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+			return true
+		}
 		if caught || nowMS >= proj.Finish.AtMS {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
@@ -424,7 +494,11 @@ func (t *TsubasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 					*cPtr = true
 					rem := max64(0, self.CooldownEnd(10)-nowMS)
 					self.SetCooldown(10, 386401, nowMS+pycompat.Round(float64(rem)*0.75))
-					self.AddBuffShield(a, 386413, decMulStr(a.DecCtx, proj.Power, "1.5"), self, 0, false, nowMS)
+					pwr := proj.Power
+					if pwr == nil {
+						pwr = pycompat.DecimalFromInt(0)
+					}
+					self.AddBuffShield(a, 386413, decMulStr(a.DecCtx, pwr, "1.5"), self, 0, false, nowMS)
 					t.addMP(a, self, 50, nowMS)
 					applyBuffIDs(a, self, self, nowMS, 386111)
 					t.emitCD(a, self, 10)
@@ -462,6 +536,12 @@ func (t *TsubasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		proj.Pos = end
 		proj.End = dest
 		wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, true)
+		if water := a.WaterWallRects(nowMS); len(water) > 0 {
+			if wf, ok := geometry.RectContact(start, end, water, 0); ok && (!hasWall || wf < wallFrac) {
+				wallFrac = wf
+				hasWall = true
+			}
+		}
 		var best *arena.TankActor
 		bestF := math.Inf(1)
 		ctx, _ := proj.Context.(*tsubasaBasicCtx)
@@ -480,7 +560,7 @@ func (t *TsubasaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 			}
 		}
 		if best != nil {
-			if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+			if self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) || a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
 				a.UnregisterProjectile(proj.ID)
 				a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 				return true
@@ -595,17 +675,16 @@ func (t *TsubasaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		t.syncESlot(self)
 		intended := aimedPoint(start, dest, 300, true)
 		body := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
-		dur := self.SetMotion(a, body, intended, 720, 0, 3, nowMS)
+		dur := self.SetMotion(a, body, intended, 720, 8, 3, nowMS)
 		cast := &tsubasaCast{slot: 1, dest: dest, power: power, generation: self.Generation}
 		cast.previous.Set(nowMS)
 		cast.finish.Set(nowMS + dur)
-		a.RegisterDeadline(&cast.previous, &cast.finish)
 		t.dash = cast
 		self.ForcedUntil.Set(nowMS + dur)
 		applyBuffIDs(a, self, self, nowMS, 386111, 386232, 386202)
 		applyBuffDur(a, self, self, 386221, dur+500, nowMS)
 		if self.Motion != nil {
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 720, 3)
+			emitTsubasaMove(a, self, intPoint(self.Motion.Dest), 720, 3)
 		}
 		emitSkillScene(a, self, 386201, start, dest, 0)
 		t.stepDash(a, ownerID, cast, nowMS+min64(20, dur))
@@ -629,7 +708,7 @@ func (t *TsubasaBehavior) stepDash(a *arena.Arena, ownerID int, cast *tsubasaCas
 			var best *arena.TankActor
 			bestF := math.Inf(1)
 			for _, ac := range ar.ActorsInOrder() {
-				if ac.ID == cur.ID || !ac.Alive || ac.IsNPC || ac.IsUntargetable(ar, dueMS) {
+				if ac.ID == cur.ID || !ac.Alive || ac.IsNPC || ac.NPCTemplateID != 0 || ac.IsUntargetable(ar, dueMS) {
 					continue
 				}
 				if f, ok := arena.ActorContact(start, end, ac, cast.previous.AtMS, dueMS, 36.0); ok {
@@ -648,13 +727,13 @@ func (t *TsubasaBehavior) stepDash(a *arena.Arena, ownerID int, cast *tsubasaCas
 				applyBuffIDs(ar, cur, cur, dueMS, 386231)
 				bounce := cur.StopPositionAt(ar, dueMS, end, false)
 				if bounce != intPoint(end) {
-					a.EmitPacket(arena.EncodeStopMove(ar.SceneID, uint32(cur.ID), int16(bounce.X), int16(bounce.Y)))
+					ar.EmitPacket(arena.EncodeStopMove(ar.SceneID, uint32(cur.ID), int16(bounce.X), int16(bounce.Y)))
 				}
 				bPt := ptFromInt(bounce)
-				dur := cur.SetMotion(ar, bPt, aimedPoint(bPt, cast.dest, 300, true), 720, 0, 3, dueMS)
+				dur := cur.SetMotion(ar, bPt, aimedPoint(bPt, cast.dest, 300, true), 720, 8, 3, dueMS)
 				cast.finish.Set(dueMS + dur)
 				if cur.Motion != nil {
-					emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 720, 3)
+					emitTsubasaMove(ar, cur, intPoint(cur.Motion.Dest), 720, 3)
 				}
 			}
 		}

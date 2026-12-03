@@ -135,6 +135,7 @@ func (t *ChopperBehavior) OnShieldBreak(a *arena.Arena, self *arena.TankActor, s
 
 func (t *ChopperBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	if !self.Alive && t.aura != nil {
+		t.aura.end.Clear()
 		t.aura = nil
 		self.SetCooldown(2, 304301, nowMS+self.SkillCooldown(a, 25000, 2))
 		t.emitCD(a, self, 2)
@@ -142,7 +143,10 @@ func (t *ChopperBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 }
 
 func (t *ChopperBehavior) OnDeath(a *arena.Arena, self, killer *arena.TankActor, nowMS int64) {
-	t.aura = nil
+	if t.aura != nil {
+		t.aura.end.Clear()
+		t.aura = nil
+	}
 	t.shieldEpoch++
 }
 
@@ -198,7 +202,7 @@ func (t *ChopperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 					dest = geometry.PointAt(origin, dest, math.Max(0, wf-0.001))
 				}
 				dest = roundPoint(dest)
-				dur := tgt.SetMotion(a, origin, dest, 480, 0, 3, nowMS)
+				dur := tgt.SetMotion(a, origin, dest, 480, 8, 3, nowMS)
 				tgt.ForcedUntil.Set(nowMS + dur)
 				if tgt.Motion != nil {
 					emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 480, 3)
@@ -307,6 +311,7 @@ func (t *ChopperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				}
 			}
 			if dueMS == aura.end.AtMS {
+				aura.end.Clear()
 				t.aura = nil
 				cur.SetCooldown(2, 304301, dueMS+cur.SkillCooldown(ar, 25000, 2))
 				t.emitCD(ar, cur, 2)

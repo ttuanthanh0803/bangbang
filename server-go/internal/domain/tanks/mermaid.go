@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -21,7 +22,8 @@ type mermaidCast struct {
 // MermaidBehavior implements tank 10000065 (Mermaid).
 type MermaidBehavior struct {
 	arena.BaseBehavior
-	ready *mermaidCast
+	ready    *mermaidCast
+	borrowed bool
 }
 
 // NewMermaidBehavior constructs a Mermaid tank behavior.
@@ -35,6 +37,11 @@ func (t *MermaidBehavior) HandlesSlot0Cast() bool {
 
 func (t *MermaidBehavior) IsReady() bool {
 	return t.ready != nil
+}
+
+// SetBorrowedMode isolates borrowed E execution from Mermaid's passive mark/slow/reductions.
+func (t *MermaidBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
 }
 
 func (t *MermaidBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
@@ -65,6 +72,7 @@ func (t *MermaidBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 }
 
 func (t *MermaidBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.ready = nil
 	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 340101)
 }
@@ -96,6 +104,10 @@ func (t *MermaidBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 }
 
 func (t *MermaidBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, nowMS int64) {
+	if t.borrowed {
+		dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, 340101, nowMS)
+		return
+	}
 	marked := target.HasBuff(340103, nowMS) && target.BuffSource(340103) == self.ID
 	out := dealSchoolDamage(a, self, target, raw, combatmath.SchoolEnergy, 340101, nowMS)
 	if !out.Applied || out.Result.HPLoss == nil || out.Result.HPLoss.Sign() <= 0 {
@@ -123,7 +135,7 @@ func (t *MermaidBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	if proj.SkillTemplate != 340301 && proj.SkillTemplate != 340401 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
 	wave := proj.SkillTemplate == 340301
@@ -144,15 +156,18 @@ func (t *MermaidBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 			contacts = append(contacts, contact{f: f, a: tgt})
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].f < contacts[i].f || (contacts[j].f == contacts[i].f && contacts[j].a.ID < contacts[i].a.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].f != contacts[j].f {
+			return contacts[i].f < contacts[j].f
 		}
-	}
+		return contacts[i].a.ID < contacts[j].a.ID
+	})
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
+		absorbed := false
+		if ab, ok := c.a.Behavior.(arena.ProjectileAbsorber); ok {
+			absorbed = ab.AbsorbProjectile(a, c.a, proj, start, end, proj.Previous.AtMS, nowMS)
+		}
+		if absorbed || self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -267,7 +282,7 @@ func (t *MermaidBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		emitSkillReadyScene(a, self, 340301, start, dest, 0)
 		self.SyncSpeed(a, nowMS)
 	}
-	if a.ActiveCaster != self {
+	if a.ActiveCaster != self && !t.borrowed {
 		t.emitCD(a, self, slot)
 	}
 	return true

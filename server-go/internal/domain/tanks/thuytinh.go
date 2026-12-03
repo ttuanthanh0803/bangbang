@@ -95,8 +95,8 @@ func (t *ThuyTinhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor,
 	return &pkt
 }
 
-func (t *ThuyTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	cancel := slot == 1 && t.waterWall != nil && self.HasBuff(353501, a.Clock.NowMillis())
+func (t *ThuyTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	cancel := slot == 1 && t.waterWall != nil && self.HasBuff(353501, nowMS)
 	skill := thuyTinhSlots[slot]
 	end := self.CooldownEnd(slot)
 	if cancel {
@@ -109,7 +109,7 @@ func (t *ThuyTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot in
 func (t *ThuyTinhBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.passiveReadyAt)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 353111, SourceID: self.ID}, nowMS)
-	t.emitCD(a, self, 1, true)
+	t.emitCD(a, self, 1, true, nowMS)
 }
 
 func (t *ThuyTinhBehavior) Speed(_ *arena.Arena, _ *arena.TankActor, base float64, _ int64) float64 {
@@ -149,8 +149,17 @@ func (t *ThuyTinhBehavior) endIce(a *arena.Arena, self *arena.TankActor, nowMS i
 	self.SyncSpeed(a, nowMS)
 }
 
-func (t *ThuyTinhBehavior) PreventLethalHit(a *arena.Arena, self *arena.TankActor, _ combatmath.HitResult, _ *arena.TankActor, _ arena.DamageOptions, nowMS int64) (*apd.Decimal, bool) {
-	if t.ice != nil || (t.passiveReadyAt.Active && nowMS < t.passiveReadyAt.AtMS) {
+func (t *ThuyTinhBehavior) OnBeforeCommitHP(a *arena.Arena, self *arena.TankActor, hp *apd.Decimal, nowMS int64) (*apd.Decimal, bool) {
+	if t.borrowed || self.HP == nil || self.HP.Sign() <= 0 || hp == nil {
+		return nil, false
+	}
+	qNext := hp
+	if a.Calc != nil {
+		if q, err := a.Calc.Quantize(hp); err == nil {
+			qNext = q
+		}
+	}
+	if qNext.Sign() > 0 || t.ice != nil || (t.passiveReadyAt.Active && nowMS < t.passiveReadyAt.AtMS) {
 		return nil, false
 	}
 	t.Interrupt(a, self, "ice", nowMS)
@@ -200,7 +209,7 @@ func (t *ThuyTinhBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (t *ThuyTinhBehavior) mark(a *arena.Arena, self, target *arena.TankActor, count int, nowMS int64) {
-	if !target.Alive || target.HasBuff(353403, nowMS) || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{SourceID: self.ID, EffectType: 201}, nowMS)) {
+	if t.borrowed || !target.Alive || target.HasBuff(353403, nowMS) || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{SourceID: self.ID, EffectType: 201}, nowMS)) {
 		return
 	}
 	stage := 0
@@ -238,8 +247,8 @@ func (t *ThuyTinhBehavior) removeWall(a *arena.Arena, self *arena.TankActor, now
 	}
 	a.RemoveObject(wall.prop, false)
 	self.RemoveBuffByTemplate(a, 353501, nowMS)
-	t.emitCD(a, self, 1, true)
-	t.emitCD(a, self, 1, false)
+	t.emitCD(a, self, 1, true, nowMS)
+	t.emitCD(a, self, 1, false, nowMS)
 }
 
 func (t *ThuyTinhBehavior) createWall(a *arena.Arena, self *arena.TankActor, start, center geometry.Point, power *apd.Decimal, nowMS int64) {
@@ -279,14 +288,13 @@ func (t *ThuyTinhBehavior) createWall(a *arena.Arena, self *arena.TankActor, sta
 			X: center.X + axisX*float64(idx*72),
 			Y: center.Y + axisY*float64(idx*72),
 		}
-		cInt := a.Map.ClampTankPosition(cand)
-		r := geometry.Point{X: float64(pycompat.Round(cand.X)), Y: float64(pycompat.Round(cand.Y))}
-		if cInt.X == int(r.X) && cInt.Y == int(r.Y) {
+		rInt := geometry.IntPoint{X: int(pycompat.Round(cand.X)), Y: int(pycompat.Round(cand.Y))}
+		if a.Map.ClampTankPositionInt(rInt) == rInt {
 			rect := geometry.Rect{
-				Left: float64(cInt.X - 36), Top: float64(cInt.Y - 36),
-				Right: float64(cInt.X + 36), Bottom: float64(cInt.Y + 36),
+				Left: float64(rInt.X - 36), Top: float64(rInt.Y - 36),
+				Right: float64(rInt.X + 36), Bottom: float64(rInt.Y + 36),
 			}
-			planned = append(planned, plannedBlock{pos: cInt, rect: rect})
+			planned = append(planned, plannedBlock{pos: rInt, rect: rect})
 			extraRects = append(extraRects, rect)
 		}
 	}
@@ -308,7 +316,7 @@ func (t *ThuyTinhBehavior) createWall(a *arena.Arena, self *arena.TankActor, sta
 			if _, hit := geometry.RectContact(cur, cur, []geometry.Rect{blk.rect}, geometry.WalkBodyPadding); !hit {
 				continue
 			}
-			if target.IsNPC || target.IsSummon {
+			if target.IsNPC || target.IsSummon || target.NPCTemplateID != 0 {
 				okBlock = false
 				break
 			}
@@ -371,6 +379,10 @@ func (t *ThuyTinhBehavior) createWall(a *arena.Arena, self *arena.TankActor, sta
 			if target.ForcedUntil.Active && nowMS+dur < target.ForcedUntil.AtMS {
 				target.ForcedUntil.Set(nowMS + dur)
 			}
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner: uint32(target.ID), X: int16(clipped2.X), Y: int16(clipped2.Y),
+				Speed: int16(spd), Direction: 8, Kind: kind,
+			})
 		}
 	}
 
@@ -390,7 +402,7 @@ func (t *ThuyTinhBehavior) createWall(a *arena.Arena, self *arena.TankActor, sta
 		}
 	})
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 353501, SourceID: self.ID}, nowMS)
-	t.emitCD(a, self, 1, true)
+	t.emitCD(a, self, 1, true, nowMS)
 }
 
 func (t *ThuyTinhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
@@ -403,6 +415,8 @@ func (t *ThuyTinhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 		a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
 			if cur, ok := ar.Actor(ownerID); ok {
 				cur.FlightStep(ar, proj, dueMS)
+			} else {
+				ar.UnregisterProjectile(proj.ID)
 			}
 		})
 		return true
@@ -488,7 +502,7 @@ func (t *ThuyTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			Start:         &start,
 			Raw:           power,
 		}, nowMS)
-		t.emitCD(a, self, 0, false)
+		t.emitCD(a, self, 0, false, nowMS)
 		return true
 	}
 
@@ -559,7 +573,7 @@ func (t *ThuyTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			cur.SyncSpeed(ar, dueMS)
 		})
 	}
-	t.emitCD(a, self, req.Slot, false)
+	t.emitCD(a, self, req.Slot, false, nowMS)
 	self.SyncSpeed(a, nowMS)
 	return true
 }

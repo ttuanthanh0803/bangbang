@@ -562,7 +562,7 @@ func (t *BaymaxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	}
 	inExecuteCast := !t.borrowed && a.ActiveCaster == self && a.CurrentSlot == slot && a.DamageContextID != 0
 	if slot == 10 && t.link != nil && self.Alive && nowMS >= self.CooldownEnd(10) {
-		emitS1572 := !inExecuteCast || (self.ID != 1 && !self.HasBuff(347402, nowMS))
+		emitS1572 := !inExecuteCast
 		t.endLinkWithCD(a, self, nowMS, emitS1572)
 		return true
 	}

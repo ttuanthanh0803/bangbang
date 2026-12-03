@@ -69,7 +69,8 @@ func (p *PantherBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 func (p *PantherBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	p.combo = nil
 	if self.Cooldowns != nil {
-		for s, sk := range pantherSlots {
+		for _, s := range []int{0, 1, 2, 10} {
+			sk := pantherSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -104,7 +105,7 @@ func (p *PantherBehavior) valid(self *arena.TankActor, c *pantherCast) bool {
 func (p *PantherBehavior) enemiesInRadius(a *arena.Arena, self *arena.TankActor, pos geometry.Point, radius float64, nowMS int64) []*arena.TankActor {
 	var out []*arena.TankActor
 	for _, cand := range a.ActorsInOrder() {
-		if cand.Alive && cand.Camp != self.Camp && !cand.IsUntargetable(a, nowMS) &&
+		if cand.Alive && cand.Camp != self.Camp && !isNonTankActor(cand) && !cand.IsUntargetable(a, nowMS) &&
 			geometry.Dist(pos, cand.PositionAt(nowMS)) <= radius && a.TeamVisible(self, cand, nowMS) {
 			out = append(out, cand)
 		}
@@ -154,7 +155,12 @@ func (p *PantherBehavior) finish(a *arena.Arena, self *arena.TankActor, nowMS in
 		}
 	}
 	for _, tmpl := range pantherOwnBuffs {
-		self.RemoveBuffByTemplate(a, tmpl, nowMS)
+		for _, b := range self.Buffs.ValuesView() {
+			if b.TemplateID == tmpl {
+				self.RemoveBuff(a, b.InstID, nowMS)
+				break
+			}
+		}
 	}
 	if !finished {
 		self.SyncSpeed(a, nowMS)
@@ -206,7 +212,7 @@ func (p *PantherBehavior) dashStep(a *arena.Arena, self *arena.TankActor, cast *
 			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || hasGenKey(cast.hits, tgt.ID, tgt.Generation) {
 				continue
 			}
-			if frac, hit := geometry.CircleContact(start, end, tgt.PositionAt(prevMS), tgt.PositionAt(nowMS), geometry.TankContactRadius); hit {
+			if frac, hit := arena.ActorContact(start, end, tgt, prevMS, nowMS, geometry.TankContactRadius); hit {
 				contacts = append(contacts, hitPair{frac: frac, id: tgt.ID})
 			}
 		}
@@ -617,7 +623,7 @@ func (p *PantherBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if !cand.Alive || cand.Camp == self.Camp {
 			continue
 		}
-		if frac, hit := geometry.CircleContact(start, end, cand.PositionAt(prevMS), cand.PositionAt(nowMS), geometry.TankContactRadius); hit {
+		if frac, hit := arena.ActorContact(start, end, cand, prevMS, nowMS, geometry.TankContactRadius); hit {
 			if bestTgt == nil || frac < bestHit || (frac == bestHit && cand.ID < bestTgt.ID) {
 				bestTgt = cand
 				bestHit = frac
@@ -665,11 +671,13 @@ func (p *PantherBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msg
 	if msgID != protocol.MsgCBattleAim {
 		return false
 	}
-	in, err := arena.DecodeAimInput(payload)
-	if err == nil && p.combo != nil && p.combo.kind == "r" && self.Alive && in.SceneID == a.SceneID {
-		pt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
-		if pt != self.PositionAt(nowMS) {
-			p.combo.aim = pt
+	if len(payload) == 8 && p.combo != nil && p.combo.kind == "r" && self.Alive {
+		in, err := arena.DecodeAimInput(payload)
+		if err == nil && in.SceneID == a.SceneID {
+			pt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
+			if pt != self.PositionAt(nowMS) {
+				p.combo.aim = pt
+			}
 		}
 	}
 	return true
@@ -732,7 +740,10 @@ func (p *PantherBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 
 	body := start
 	if req.Slot == 1 {
-		body = ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
+		cur := intPoint(self.PositionAt(nowMS))
+		if bodyInt := self.PrepareDisplacement(a, nowMS, false, false); bodyInt != cur {
+			body = ptFromInt(bodyInt)
+		}
 	}
 	kindName := map[int]string{1: "e", 2: "space", 10: "r"}[req.Slot]
 	cast := &pantherCast{

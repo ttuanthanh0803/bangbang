@@ -14,6 +14,7 @@ import (
 
 var (
 	saitamaSlots       = map[int]int{0: 377100, 1: 377201, 2: 377301, 10: 377401}
+	saitamaSlotOrder   = []int{0, 1, 2, 10}
 	saitamaChargeBuffs = []int{377321, 377322, 377323, 377324, 377325}
 )
 
@@ -28,15 +29,20 @@ type saitamaCast struct {
 	generation int
 }
 
+type saitamaWallCast struct {
+	end arena.Deadline
+}
+
 // SaitamaBehavior implements tank 10000102 (Saitama).
 type SaitamaBehavior struct {
 	arena.BaseBehavior
-	stacks     int
-	received   *apd.Decimal
-	procClocks [2]arena.Deadline
-	ready      *saitamaCast
-	dash       *saitamaCast
-	serious    *saitamaCast
+	stacks         int
+	received       *apd.Decimal
+	procClocks     [2]arena.Deadline
+	ready          *saitamaCast
+	dash           *saitamaCast
+	serious        *saitamaCast
+	suppressCastCD bool
 }
 
 // NewSaitamaBehavior constructs a Saitama tank behavior.
@@ -56,7 +62,11 @@ func (t *SaitamaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.procClocks[0], &t.procClocks[1])
 }
 
-func (t *SaitamaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+func (t *SaitamaBehavior) CooldownPacket(a *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if a != nil && a.ActiveCaster == self && t.suppressCastCD {
+		t.suppressCastCD = false
+		return nil
+	}
 	skill, ok := saitamaSlots[slot]
 	if !ok {
 		return nil
@@ -71,8 +81,16 @@ func (t *SaitamaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 }
 
 func (t *SaitamaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
-		return
+	if a.ActiveCaster == self && a.DamageContextID != 0 {
+		if !changed && slot != 2 {
+			return
+		}
+		if changed {
+			if self.ID != 1 {
+				return
+			}
+			t.suppressCastCD = true
+		}
 	}
 	skill := saitamaSlots[slot]
 	endMS := self.CooldownEnd(slot)
@@ -83,8 +101,8 @@ func (t *SaitamaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 	emitCooldownSlot(a, self, skill, slot, -1, endMS, 0, changed)
 }
 
-func (t *SaitamaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+func (t *SaitamaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
+	if self.NoelBoxID != 0 {
 		return
 	}
 	maxMP := rowInt(self.Stats, "iMp", 100)
@@ -100,16 +118,24 @@ func (t *SaitamaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta 
 	}
 }
 
+// AddResource adjusts Saitama's MP pool clamped within [0, iMp].
+func (t *SaitamaBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
+}
+
 func (t *SaitamaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.procClocks[0], &t.procClocks[1])
-	self.MP = rowInt(self.Stats, "iMp", 100)
+	self.MaxMP = rowInt(self.Stats, "iMp", 100)
+	self.MP = self.MaxMP
 	t.stacks = 0
 	t.received = pycompat.DecimalFromInt(0)
 	t.serious, t.dash, t.ready = nil, nil, nil
+	t.suppressCastCD = false
 	t.procClocks[0].Clear()
 	t.procClocks[1].Clear()
 	if self.Cooldowns != nil {
-		for s, sk := range saitamaSlots {
+		for _, s := range saitamaSlotOrder {
+			sk := saitamaSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -161,9 +187,7 @@ func (t *SaitamaBehavior) stack(a *arena.Arena, self *arena.TankActor, count int
 		t.stacks = 0
 	}
 	for tmpl := 377111; tmpl <= 377120; tmpl++ {
-		if self.HasBuff(tmpl, nowMS) {
-			self.RemoveBuffByTemplate(a, tmpl, nowMS)
-		}
+		self.RemoveBuffByTemplate(a, tmpl, nowMS)
 	}
 	t.stacks = min(10, t.stacks+count)
 	applyBuffIDs(a, self, self, nowMS, 377110+t.stacks)
@@ -190,52 +214,48 @@ func (t *SaitamaBehavior) stepHeal(a *arena.Arena, ownerID int, s *saitamaCast, 
 			t.serious = nil
 			t.stacks = 0
 			for tmpl := 377111; tmpl <= 377129; tmpl++ {
-				if cur.HasBuff(tmpl, dueMS) {
-					cur.RemoveBuffByTemplate(ar, tmpl, dueMS)
-				}
+				cur.RemoveBuffByTemplate(ar, tmpl, dueMS)
 			}
 			applyBuffIDs(ar, cur, cur, dueMS, 377141)
 		}
 	})
 }
 
-func (t *SaitamaBehavior) deal(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, gen int, basic bool, nowMS int64) bool {
-	out, _ := self.Damage(a, target, raw, arena.DamageOptions{
-		School:  combatmath.SchoolPhysical,
-		SkillID: 377100,
-		Basic:   basic,
-	}, nowMS)
+func (t *SaitamaBehavior) OnDamageDealt(a *arena.Arena, self, _ *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	if opts.SkipPassive {
+		return
+	}
+	current := a.CurrentFlight == nil || a.CurrentFlight.SourceGeneration == self.Generation
 	lost := out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0
-	if lost && self.Alive && self.Generation == gen {
-		if basic {
-			t.resource(a, self, 5, nowMS)
-		}
-		idx := 0
-		var dur int64 = 500
-		if basic {
-			idx = 1
-			dur = 150
-		}
-		if nowMS >= t.procClocks[idx].AtMS {
-			t.procClocks[idx].Set(nowMS + dur)
-			if t.serious != nil {
-				t.resource(a, self, 10, nowMS)
-			} else {
-				t.stack(a, self, 1, nowMS)
-			}
+	if !lost || !current || !self.Alive {
+		return
+	}
+	if opts.Basic {
+		t.resource(a, self, 5, nowMS)
+	}
+	idx := 0
+	var dur int64 = 500
+	if opts.Basic {
+		idx = 1
+		dur = 150
+	}
+	if nowMS >= t.procClocks[idx].AtMS {
+		t.procClocks[idx].Set(nowMS + dur)
+		if t.serious != nil {
+			t.resource(a, self, 10, nowMS)
+		} else {
+			t.stack(a, self, 1, nowMS)
 		}
 	}
-	return lost
 }
 
-func (t *SaitamaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
-	if proj.SkillTemplate != 377100 {
-		return false
-	}
-	piercingStep(a, self, proj, nowMS, false, 36.0, func(tgt *arena.TankActor) {
-		t.deal(a, self, tgt, proj.Raw, proj.SourceGeneration, true, nowMS)
-	})
-	return true
+func (t *SaitamaBehavior) deal(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, skillID int, skipPassive bool, nowMS int64) bool {
+	out, _ := self.Damage(a, target, raw, arena.DamageOptions{
+		School:      combatmath.SchoolPhysical,
+		SkillID:     skillID,
+		SkipPassive: skipPassive,
+	}, nowMS)
+	return out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0
 }
 
 func (t *SaitamaBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
@@ -246,7 +266,7 @@ func (t *SaitamaBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor
 	step := decMulStr(a.DecCtx, self.MaxHP, "0.05")
 	if step.Sign() > 0 {
 		q := new(apd.Decimal)
-		_, _ = apd.BaseContext.WithPrecision(28).QuoInteger(q, t.received, step)
+		_, _ = apd.BaseContext.WithPrecision(pycompat.DefaultDecimalPrecision).QuoInteger(q, t.received, step)
 		cnt, _ := q.Int64()
 		if cnt > 0 {
 			t.received = decSub(a.DecCtx, t.received, decMul(a.DecCtx, pycompat.DecimalFromInt(cnt), step))
@@ -274,7 +294,7 @@ func (t *SaitamaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ str
 		t.dash = nil
 		self.Position = intPoint(self.PositionAt(nowMS))
 		self.Motion = nil
-		self.ForcedUntil.Clear()
+		self.ForcedUntil.Set(nowMS)
 		removeBuffIDs(a, self, nowMS, 377202)
 	}
 	if !self.Alive {
@@ -296,7 +316,7 @@ func (t *SaitamaBehavior) push(a *arena.Arena, self, tgt *arena.TankActor, dx, d
 		return
 	}
 	curPos := tgt.PositionAt(nowMS)
-	start := ptFromInt(tgt.StopPosition(a, nowMS, false))
+	start := ptFromInt(tgt.PeekStopPosition(a, nowMS))
 	dest := aimedPoint(start, geometry.Point{X: start.X + dx, Y: start.Y + dy}, 360, true)
 	hitWall := false
 	if frac, hw := a.Map.WallContact(start, dest, 36, nil, false); hw {
@@ -314,19 +334,25 @@ func (t *SaitamaBehavior) push(a *arena.Arena, self, tgt *arena.TankActor, dx, d
 	if start != curPos {
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(tgt.ID), int16(tgt.Position.X), int16(tgt.Position.Y)))
 	}
-	dur := tgt.SetMotion(a, start, dest, 960, 0, 1, nowMS)
+	dur := tgt.SetMotion(a, start, dest, 960, 8, 1, nowMS)
 	tgt.ForcedUntil.Set(nowMS + dur)
 	if !hitWall && tgt.Motion != nil && geometry.Dist(requested, tgt.Motion.Dest) > 0.1 {
 		hitWall = true
 	}
 	applyBuffIDs(a, self, tgt, nowMS, 377303)
 	if tgt.Motion != nil {
-		emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 960, 1)
+		destInt := intPoint(tgt.Motion.Dest)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner: uint32(tgt.ID), X: int16(destInt.X), Y: int16(destInt.Y), Speed: 960, Direction: 8, Kind: 1,
+		})
 	}
-	t.stepWall(a, self.ID, tgt.ID, tgt.Generation, self.Generation, tgt.Motion, nowMS+dur, hitWall, nowMS+min64(20, dur))
+	wallCast := &saitamaWallCast{}
+	wallCast.end.Set(nowMS + dur)
+	a.RegisterDeadline(&wallCast.end)
+	t.stepWall(a, self.ID, tgt.ID, tgt.Generation, self.Generation, tgt.Motion, wallCast, hitWall, nowMS+min64(20, dur))
 }
 
-func (t *SaitamaBehavior) stepWall(a *arena.Arena, ownerID, tID, tGen, srcGen int, mRef *arena.MotionState, endMS int64, hitWall bool, atMS int64) {
+func (t *SaitamaBehavior) stepWall(a *arena.Arena, ownerID, tID, tGen, srcGen int, mRef *arena.MotionState, wallCast *saitamaWallCast, hitWall bool, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
 		tgt, okT := ar.Actor(tID)
@@ -337,13 +363,13 @@ func (t *SaitamaBehavior) stepWall(a *arena.Arena, ownerID, tID, tGen, srcGen in
 			tgt.RemoveBuffByTemplate(ar, 377303, dueMS)
 			return
 		}
-		if dueMS < endMS {
-			t.stepWall(ar, ownerID, tID, tGen, srcGen, mRef, endMS, hitWall, min64(dueMS+20, endMS))
+		if dueMS < wallCast.end.AtMS {
+			t.stepWall(ar, ownerID, tID, tGen, srcGen, mRef, wallCast, hitWall, min64(dueMS+20, wallCast.end.AtMS))
 			return
 		}
 		tgt.RemoveBuffByTemplate(ar, 377303, dueMS)
 		if hitWall {
-			t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, decSub(ar.DecCtx, tgt.MaxHP, tgt.HP), "0.5"), srcGen, false, dueMS)
+			t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, decSub(ar.DecCtx, tgt.MaxHP, tgt.HP), "0.5"), 377331, cur.Generation != srcGen, dueMS)
 			applyBuffIDs(ar, cur, tgt, dueMS, 377332)
 		}
 	})
@@ -356,18 +382,19 @@ func (t *SaitamaBehavior) release(a *arena.Arena, self *arena.TankActor, cast *s
 	t.ready = nil
 	frac := math.Min(1.0, math.Max(0.0, float64(nowMS-cast.begin.AtMS)/3000.0))
 	rad := 240.0 + 360.0*frac
-	mult := 1.0 + frac
-	power := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "1.58"), pycompat.MustDecimal(strconv.FormatFloat(mult, 'f', -1, 64)))
+	fracDec := pycompat.MustDecimal(strconv.FormatFloat(frac, 'f', -1, 64))
+	multDec := decAdd(a.DecCtx, pycompat.DecimalFromInt(1), fracDec)
+	power := decMul(a.DecCtx, decMulStr(a.DecCtx, cast.power, "1.58"), multDec)
 	start := self.PositionAt(nowMS)
 	t.clearCharge(a, self, nowMS)
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 377301))
 	emitSkillScene(a, self, 377301, start, cast.dest, 0)
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
 			continue
 		}
 		if inCone(tgt.PositionAt(nowMS), start, cast.dest, rad, 60) {
-			t.deal(a, self, tgt, power, cast.generation, false, nowMS)
+			t.deal(a, self, tgt, power, 377301, false, nowMS)
 			if a.Finished() {
 				return
 			}
@@ -405,13 +432,15 @@ func (t *SaitamaBehavior) stepDash(a *arena.Arena, ownerID int, cast *saitamaCas
 			cur.ForcedUntil.Set(dueMS)
 			done = true
 			ar.EmitPacket(arena.EncodeStopMove(ar.SceneID, uint32(cur.ID), int16(cur.Position.X), int16(cur.Position.Y)))
-			emitMoveScene(ar, cur, cur.Position, 0, 5)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner: uint32(cur.ID), X: int16(cur.Position.X), Y: int16(cur.Position.Y), Speed: 0, Direction: 8, Kind: 5,
+			})
 			emitSkillScene(ar, cur, 377211, impact, impact, 0)
 			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) || geometry.Dist(impact, tgt.PositionAt(dueMS)) > 144 {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || geometry.Dist(impact, tgt.PositionAt(dueMS)) > 144 {
 					continue
 				}
-				t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.25"), cast.generation, false, dueMS)
+				t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.25"), 377211, false, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 377212)
 			}
 		}
@@ -426,6 +455,7 @@ func (t *SaitamaBehavior) stepDash(a *arena.Arena, ownerID int, cast *saitamaCas
 }
 
 func (t *SaitamaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
+	t.suppressCastCD = false
 	slot := req.Slot
 	if t.ready != nil && t.ready.slot == 2 && slot == 2 && self.Alive {
 		t.release(a, self, t.ready, nowMS)
@@ -486,7 +516,7 @@ func (t *SaitamaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		cStart := cur.PositionAt(dueMS)
 		cur.SyncSpeed(ar, dueMS)
 		if cast.slot == 1 {
-			dur := cur.SetMotion(ar, cStart, aimedPoint(cStart, cast.dest, 480, true), 960, 0, 3, dueMS)
+			dur := cur.SetMotion(ar, cStart, aimedPoint(cStart, cast.dest, 480, true), 960, 8, 3, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
 			cast.end.Set(dueMS + dur)
 			cast.previous.Set(dueMS)
@@ -494,20 +524,23 @@ func (t *SaitamaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			t.stepDash(ar, ownerID, cast, dueMS+min64(20, dur))
 			applyBuffDur(ar, cur, cur, 377202, dur, dueMS)
 			if cur.Motion != nil {
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
+				destInt := intPoint(cur.Motion.Dest)
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner: uint32(cur.ID), X: int16(destInt.X), Y: int16(destInt.Y), Speed: 960, Direction: 8, Kind: 3,
+				})
 			}
 			return
 		}
 		emitSkillScene(ar, cur, 377401, cStart, cast.dest, 0)
 		cnt := 0
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+			if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) {
 				continue
 			}
 			if !inCone(tgt.PositionAt(dueMS), cStart, cast.dest, 360, 60) {
 				continue
 			}
-			if t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.75"), cast.generation, false, dueMS) {
+			if t.deal(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.75"), 377401, false, dueMS) {
 				cnt++
 			}
 			if ar.Finished() {
@@ -517,10 +550,13 @@ func (t *SaitamaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			if tgt.Alive && !tgt.CCImmune(ar, false, dueMS) {
 				o := ptFromInt(tgt.PrepareDisplacement(ar, dueMS, true, false))
 				end := aimedPoint(o, aimedPoint(cStart, cast.dest, 360, false), 120, false)
-				dur := tgt.SetMotion(ar, o, end, 720, 0, 1, dueMS)
+				dur := tgt.SetMotion(ar, o, end, 720, 8, 1, dueMS)
 				tgt.ForcedUntil.Set(dueMS + dur)
 				if tgt.Motion != nil {
-					emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 720, 1)
+					destInt := intPoint(tgt.Motion.Dest)
+					ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+						Owner: uint32(tgt.ID), X: int16(destInt.X), Y: int16(destInt.Y), Speed: 720, Direction: 8, Kind: 1,
+					})
 				}
 			}
 		}

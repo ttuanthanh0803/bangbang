@@ -110,7 +110,7 @@ func (g *GundamBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 		return
 	}
 	g.readyID = 0
-	breakCD := rowInt64(g.skills[302801], "iSkillBreakCoolTime", 5000)
+	breakCD := rowInt64(g.skills[302801], "iSkillBreakCoolTime", 10000)
 	self.SetCooldown(2, 302801, nowMS+self.SkillCooldown(a, breakCD, 2))
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 302801))
 	emitCooldownSlot(a, self, 302801, 2, -1, self.CooldownEnd(2), 0, false)
@@ -132,14 +132,14 @@ func (g *GundamBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 	}
 	g.comboTarget = key
 	g.comboCount++
-	persist := rowInt64(g.comboBuffRow, "iPersistTime", 5000)
+	persist := rowInt64(g.comboBuffRow, "iPersistTime", 1000)
 	g.comboUntil.Set(nowMS + persist)
 	target.RemoveBuffByTemplate(a, 302601, nowMS)
 	target.RemoveBuffByTemplate(a, 302602, nowMS)
 	if g.comboCount == 3 {
 		g.comboCount = 0
 		target.ApplyBuff(a, arena.BuffSpec{TemplateID: 302612, SourceID: self.ID}, nowMS)
-		dmg := decMul(a.DecCtx, proj.Power, rowDec(g.effects[302611], "fAddVal", "0"))
+		dmg := decMul(a.DecCtx, proj.Power, rowDec(g.effects[302611], "fAddVal", "1.5"))
 		_, _ = self.Damage(a, target, dmg, arena.DamageOptions{
 			School: combatmath.SchoolEnergy,
 			Basic:  true,
@@ -149,7 +149,7 @@ func (g *GundamBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 	}
 	if target.Alive && a.RNG.Float64() < gundamExtraMissileOdds {
 		start := self.PositionAt(nowMS)
-		dmg := decMul(a.DecCtx, proj.Power, rowDec(g.effects[302701], "fAddVal", "0"))
+		dmg := decMul(a.DecCtx, proj.Power, rowDec(g.effects[302701], "fAddVal", "0.90"))
 		self.Shoot(a, target.PositionAt(nowMS), arena.ShootOptions{
 			SkillTemplate: 302602,
 			School:        combatmath.SchoolEnergy,
@@ -180,7 +180,7 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if req.Slot == 1 {
 		target, exists := a.Actor(req.TargetID)
 		if !exists || !target.Alive || target.Camp == self.Camp || target.IsUntargetable(a, nowMS) ||
-			geometry.Dist(start, target.PositionAt(nowMS)) > float64(rowInt(row, "iRange", 500)) {
+			geometry.Dist(start, target.PositionAt(nowMS)) > float64(rowInt(row, "iRange", 600)) {
 			return true
 		}
 		homingTarget = target
@@ -193,13 +193,14 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	if req.Slot == 0 {
 		cdMS = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
 	} else {
-		cdMS = self.SkillCooldown(a, rowInt64(row, "iCoolTime", 8000), req.Slot)
+		defCD := map[int]int64{1: 6000, 2: 25000, 10: 8000}[req.Slot]
+		cdMS = self.SkillCooldown(a, rowInt64(row, "iCoolTime", defCD), req.Slot)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 
 	switch req.Slot {
 	case 0:
-		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302600], "fAddVal", "1"))
+		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302600], "fAddVal", "1.5"))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate:   skillID,
 			School:          combatmath.SchoolEnergy,
@@ -214,11 +215,11 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 
 	case 1:
-		count := rowInt(row, "iCount", 3)
-		interval := rowInt64(row, "iInterval", 150)
+		count := rowInt(row, "iCount", 4)
+		interval := rowInt64(row, "iInterval", 500)
 		selfID, selfGen := self.ID, self.Generation
 		tgtID, tgtGen := homingTarget.ID, homingTarget.Generation
-		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302701], "fAddVal", "0.5"))
+		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302701], "fAddVal", "0.90"))
 		for c := 1; c <= count; c++ {
 			a.Queue(nowMS+int64(c)*interval, func(ar *arena.Arena, dueMS int64) {
 				cur, ok1 := ar.Actor(selfID)
@@ -247,7 +248,7 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 
 	case 10:
-		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302911], "fAddVal", "1"))
+		dmg := decMul(a.DecCtx, power, rowDec(g.effects[302911], "fAddVal", "1.22"))
 		self.Shoot(a, dest, arena.ShootOptions{
 			SkillTemplate: 302911,
 			School:        combatmath.SchoolEnergy,
@@ -295,7 +296,7 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		self.Motion = nil
 		selfGen := self.Generation
 		selfID := self.ID
-		readyTime := rowInt64(row, "iReadyTime", 200)
+		readyTime := rowInt64(row, "iReadyTime", 500)
 		a.Queue(nowMS+readyTime, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(selfID)
 			if !ok || !cur.Alive || cur.Generation != selfGen || g.readyID != token {
@@ -309,7 +310,7 @@ func (g *GundamBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			eff := g.effects[302801]
 			length := float64(rowInt(eff, "iRange1", 528))
 			halfW := float64(rowInt(eff, "iRange2", 72)) / 2.0
-			dmg := decMul(ar.DecCtx, power, rowDec(eff, "fAddVal", "1"))
+			dmg := decMul(ar.DecCtx, power, rowDec(eff, "fAddVal", "4.45"))
 			for _, target := range ar.ActorsInOrder() {
 				if !target.Alive || target.Camp == cur.Camp {
 					continue

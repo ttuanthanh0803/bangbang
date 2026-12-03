@@ -106,7 +106,7 @@ func (t *MulanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, 
 		sk = 374411
 		endMS = 0
 	}
-	emitCooldownSlot(a, self, sk, slot, -1, endMS, 0, changed)
+	emitCooldownSlot(a, self, sk, slot, -1, max64(0, endMS), 0, changed)
 }
 
 func (t *MulanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
@@ -212,15 +212,26 @@ func (t *MulanBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int6
 	}
 }
 
+func mulanEmitMove(a *arena.Arena, target *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(target.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *MulanBehavior) moveTarget(a *arena.Arena, tgt *arena.TankActor, dest geometry.Point, spd float64, nowMS int64) {
 	if !tgt.Alive || tgt.CCImmune(a, false, nowMS) {
 		return
 	}
 	start := ptFromInt(tgt.PrepareDisplacement(a, nowMS, true, false))
-	dur := tgt.SetMotion(a, start, dest, spd, 0, 1, nowMS)
+	dur := tgt.SetMotion(a, start, dest, spd, 8, 1, nowMS)
 	tgt.ForcedUntil.Set(nowMS + dur)
 	if tgt.Motion != nil {
-		emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
+		mulanEmitMove(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
 	}
 }
 
@@ -321,12 +332,12 @@ func (t *MulanBehavior) stepDash(a *arena.Arena, ownerID int, cast *mulanCast, a
 		}
 		if done && cast.slot == 10 && !cast.second {
 			cast.second = true
-			dur := cur.SetMotion(ar, end, aimedPoint(end, geometry.Point{X: end.X + cast.dx, Y: end.Y + cast.dy}, 168, true), 720, 0, 3, dueMS)
+			dur := cur.SetMotion(ar, end, aimedPoint(end, geometry.Point{X: end.X + cast.dx, Y: end.Y + cast.dy}, 168, true), 720, 8, 3, dueMS)
 			cast.end.Set(dueMS + dur)
 			cur.ForcedUntil.Set(cast.end.AtMS)
 			done = false
 			if cur.Motion != nil {
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 720, 3)
+				mulanEmitMove(ar, cur, intPoint(cur.Motion.Dest), 720, 3)
 			}
 		}
 		if done {
@@ -354,12 +365,8 @@ func (t *MulanBehavior) stepField(a *arena.Arena, ownerID int, f *mulanField, at
 			}
 			if dueMS < f.end.AtMS {
 				cnt := 0
-				if tgt.HasBuff(374422, dueMS) && tgt.BuffSource(374422) == cur.ID {
-					for _, b := range tgt.Buffs.Values() {
-						if b.TemplateID == 374422 {
-							cnt = b.Stacks
-						}
-					}
+				if inst, ok := tgt.BuffByTemplate(374422, dueMS); ok && tgt.BuffSource(374422) == cur.ID {
+					cnt = inst.Stacks
 				}
 				add := 0
 				if dmgTick {
@@ -490,7 +497,7 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		spd = 240.0
 		end = aimedPoint(start, dest, 360, true)
 	}
-	dur := self.SetMotion(a, start, end, spd, 0, 3, nowMS)
+	dur := self.SetMotion(a, start, end, spd, 8, 3, nowMS)
 	self.ForcedUntil.Set(nowMS + dur)
 	cast := &mulanCast{
 		slot:       slot,
@@ -550,7 +557,7 @@ func (t *MulanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	t.stepDash(a, ownerID, cast, nowMS+min64(20, dur))
 	if self.Motion != nil {
-		emitMoveScene(a, self, intPoint(self.Motion.Dest), int16(spd), 3)
+		mulanEmitMove(a, self, intPoint(self.Motion.Dest), int16(spd), 3)
 	}
 	if a.ActiveCaster != self {
 		t.emitCD(a, self, slot, false, nowMS)

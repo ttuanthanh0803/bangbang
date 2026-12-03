@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -36,6 +37,7 @@ type LegolasBehavior struct {
 	eNextCharge arena.Deadline
 	ready       *legolasCast
 	fields      map[uint32]*legolasField
+	borrowed    bool
 }
 
 // NewLegolasBehavior constructs a Legolas tank behavior.
@@ -54,8 +56,29 @@ func (t *LegolasBehavior) IsReady() bool {
 	return t.ready != nil
 }
 
+// SetBorrowedMode isolates borrowed E execution from independent passive hooks and host slot overwrites.
+func (t *LegolasBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts active deadlines for Kakashi borrowed-E donors (which skip OnSpawn registration).
+func (t *LegolasBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.borrowed && deltaMS != 0 {
+		t.eNextCharge.Shift(deltaMS)
+	}
+}
+
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (t *LegolasBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if t.eNextCharge.Active {
+		t.eNextCharge.Set(max64(nowMS, t.eNextCharge.AtMS-deltaMS))
+	}
+	t.syncECharge(self)
+	return true
+}
+
 func (t *LegolasBehavior) syncECharge(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(1)
@@ -76,10 +99,11 @@ func (t *LegolasBehavior) syncECharge(self *arena.TankActor) {
 }
 
 func (t *LegolasBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
 		return
 	}
-	for slot, skillID := range legolasSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := legolasSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -91,11 +115,17 @@ func (t *LegolasBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (t *LegolasBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
+	if t.borrowed {
+		return
+	}
 	a.RegisterDeadline(&t.eNextCharge)
 	t.syncCooldownSlots(self)
 }
 
 func (t *LegolasBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if t.borrowed {
+		return
+	}
 	cnt := -1
 	var next int64
 	if slot == 1 {
@@ -130,6 +160,9 @@ func (t *LegolasBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 				t.eNextCharge.Clear()
 			}
 		}
+		if t.eCount >= 3 {
+			t.eNextCharge.Clear()
+		}
 		t.syncECharge(self)
 		t.emitCD(a, self, 1)
 	}
@@ -158,14 +191,18 @@ func (t *LegolasBehavior) markStage(self, target *arena.TankActor, nowMS int64) 
 }
 
 func (t *LegolasBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, _ arena.HitOutcome, nowMS int64) {
-	if proj.SkillTemplate != 315100 || proj.SourceGeneration != self.Generation || !self.Alive || !target.Alive {
+	if t.borrowed || proj.SkillTemplate != 315100 || proj.SourceGeneration != self.Generation || !self.Alive || !target.Alive {
 		return
 	}
 	stage := t.markStage(self, target, nowMS) + 1
 	if stage > 3 {
 		stage = 3
 	}
-	removeBuffIDs(a, target, nowMS, legolasMarks...)
+	for _, tmpl := range legolasMarks {
+		if target.HasBuff(tmpl, nowMS) {
+			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 	applyBuffIDs(a, self, target, nowMS, legolasMarks[stage-1])
 	applyBuffIDs(a, self, self, nowMS, 315121)
 }
@@ -253,7 +290,11 @@ func (t *LegolasBehavior) detonate(a *arena.Arena, self, target *arena.TankActor
 	if stage == 0 || !target.Alive {
 		return
 	}
-	removeBuffIDs(a, target, nowMS, legolasMarks...)
+	for _, tmpl := range legolasMarks {
+		if target.HasBuff(tmpl, nowMS) {
+			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 	applyBuffIDs(a, self, target, nowMS, 315112)
 	if stage == 3 {
 		t.spawnField(a, self, 315104, target.PositionAt(nowMS), power, 400, "mark_blast", gen, nowMS)
@@ -282,7 +323,7 @@ func (t *LegolasBehavior) pushTarget(a *arena.Arena, target *arena.TankActor, st
 	if dist == 0 {
 		return
 	}
-	origin := ptFromInt(target.StopPosition(a, nowMS, false))
+	origin := ptFromInt(target.PeekStopPosition(a, nowMS))
 	safeDist := geometry.Dist(start, origin)
 	var dest geometry.Point
 	if safeDist > 0 {
@@ -305,10 +346,18 @@ func (t *LegolasBehavior) pushTarget(a *arena.Arena, target *arena.TankActor, st
 	if origin != cur {
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(origin.X), int16(origin.Y)))
 	}
-	dur := target.SetMotion(a, origin, dest, 720, 0, 3, nowMS)
+	dur := target.SetMotion(a, origin, dest, 720, 8, 3, nowMS)
 	target.ForcedUntil.Set(nowMS + dur)
 	if target.Motion != nil {
-		emitMoveScene(a, target, intPoint(target.Motion.Dest), 720, 3)
+		mvDest := intPoint(target.Motion.Dest)
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(target.ID),
+			X:         int16(mvDest.X),
+			Y:         int16(mvDest.Y),
+			Speed:     720,
+			Direction: 8,
+			Kind:      3,
+		})
 	}
 }
 
@@ -324,6 +373,21 @@ func (t *LegolasBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterBlocked = true
+			stepMS = max64(prevMS, min64(finishMS-1, prevMS+int64(math.Floor(float64(nowMS-prevMS)*wf))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-beginMS)/denom))
+		}
+	}
 	proj.Pos = end
 
 	rad := 36.0 + 48.0
@@ -339,32 +403,31 @@ func (t *LegolasBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if !target.Alive || target.Camp == self.Camp || hasGenKey(proj.HitsGen, target.ID, target.Generation) {
 			continue
 		}
-		if hit, ok := arena.ActorContact(start, end, target, prevMS, nowMS, rad); ok {
+		if hit, ok := arena.ActorContact(start, end, target, prevMS, stepMS, rad); ok {
 			contacts = append(contacts, hitEntry{frac: hit, target: target})
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
+		return contacts[i].target.ID < contacts[j].target.ID
+	})
 	for _, c := range contacts {
 		target := c.target
-		if self.ProjectileBlockedInArena(a, target, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, target, proj.Basic, stepMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: target.ID, Generation: target.Generation})
-		pos := target.PositionAt(nowMS)
+		pos := target.PositionAt(stepMS)
 		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
 			School: combatmath.SchoolPhysical,
 			Basic:  proj.Basic,
-		}, nowMS)
+		}, stepMS)
 		if proj.Basic {
-			t.OnBulletHit(a, self, target, proj, arena.HitOutcome{}, nowMS)
+			t.OnBulletHit(a, self, target, proj, arena.HitOutcome{}, stepMS)
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			return true
@@ -372,31 +435,31 @@ func (t *LegolasBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 		if a.Finished() {
 			break
 		}
-		t.detonate(a, self, target, proj.Power, proj.SourceGeneration, nowMS)
+		t.detonate(a, self, target, proj.Power, proj.SourceGeneration, stepMS)
 		if a.Finished() {
 			break
 		}
 		if proj.SkillTemplate == 315301 {
-			t.spawnField(a, self, 315303, pos, proj.Power, 200, "root_start", proj.SourceGeneration, nowMS)
+			t.spawnField(a, self, 315303, pos, proj.Power, 200, "root_start", proj.SourceGeneration, stepMS)
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			return true
 		}
 		if target.Alive {
-			if target.HasBuff(315203, nowMS) && target.BuffSource(315203) == self.ID {
-				removeBuffIDs(a, target, nowMS, 315203)
-				t.pushTarget(a, target, proj.Start, nowMS)
+			if target.HasBuff(315203, stepMS) && target.BuffSource(315203) == self.ID {
+				target.RemoveBuffByTemplate(a, 315203, stepMS)
+				t.pushTarget(a, target, proj.Start, stepMS)
 			} else {
-				applyBuffIDs(a, self, target, nowMS, 315203)
+				applyBuffIDs(a, self, target, stepMS, 315203)
 			}
 		}
 	}
-	if nowMS >= finishMS {
+	if waterBlocked || stepMS >= finishMS {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
 	}
-	proj.Previous.Set(nowMS)
+	proj.Previous.Set(stepMS)
 	ownerID := self.ID
 	a.Queue(min64(nowMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
 		owner, ok := ar.Actor(ownerID)

@@ -28,6 +28,7 @@ type ichigoVanish struct {
 // IchigoBehavior implements tank 10000064 (Ichigo).
 type IchigoBehavior struct {
 	arena.BaseBehavior
+	borrowed    bool
 	eCount      int
 	eNextCharge arena.Deadline
 	ready       *ichigoReady
@@ -50,8 +51,13 @@ func (t *IchigoBehavior) IsReady() bool {
 	return t.ready != nil
 }
 
+// SetBorrowedMode isolates Kakashi's borrowed E execution from Ichigo's passives and slot overwrites.
+func (t *IchigoBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
 func (t *IchigoBehavior) syncECharge(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if t.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(1)
@@ -75,7 +81,8 @@ func (t *IchigoBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range ichigoSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := ichigoSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -127,22 +134,32 @@ func (t *IchigoBehavior) skill(self *arena.TankActor, slot int, nowMS int64) int
 }
 
 func (t *IchigoBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	sk := t.skill(self, slot, nowMS)
 	cnt := int8(-1)
 	var next int64
 	if slot == 1 {
 		cnt = int8(t.eCount)
-		next = t.eNextCharge.AtMS
+		if t.eNextCharge.Active {
+			next = t.eNextCharge.AtMS
+		}
 	}
 	end := self.CooldownEnd(slot)
 	if sk == 339306 {
 		end = 0
 	}
-	emitCooldownSlot(a, self, sk, slot, cnt, end, next, changed)
+	emitCooldownSlot(a, self, sk, slot, cnt, max64(0, end), max64(0, next), changed)
 }
 
-func (t *IchigoBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+// AddResource implements arena.ResourceProvider for external MP grants/drains (0..150).
+func (t *IchigoBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
+}
+
+func (t *IchigoBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
+	if self.NoelBoxID != 0 {
 		return
 	}
 	old := self.MP
@@ -159,6 +176,9 @@ func (t *IchigoBehavior) resource(a *arena.Arena, self *arena.TankActor, delta i
 }
 
 func (t *IchigoBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	a.RegisterDeadline(&t.eNextCharge, &t.nextStackAt)
 	self.MP = 150
 	t.ready = nil
@@ -185,16 +205,19 @@ func (t *IchigoBehavior) stepEnergy(a *arena.Arena, ownerID, gen int, atMS int64
 }
 
 func (t *IchigoBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	applyBuffIDs(a, self, self, nowMS, 339111)
 	t.emitCD(a, self, 0, true, nowMS)
 }
 
-func (t *IchigoBehavior) hit(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, fury uint8, nowMS int64) {
+func (t *IchigoBehavior) hit(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, critDisplay bool, nowMS int64) {
 	out, _ := self.Damage(a, target, power, arena.DamageOptions{
-		School:   combatmath.SchoolPhysical,
-		FuryFlag: fury,
+		School:          combatmath.SchoolPhysical,
+		CriticalDisplay: critDisplay,
 	}, nowMS)
-	if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive && nowMS >= t.nextStackAt.AtMS {
+	if !t.borrowed && out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive && (!t.nextStackAt.Active || nowMS >= t.nextStackAt.AtMS) {
 		t.nextStackAt.Set(nowMS + 500)
 		applyBuffIDs(a, self, self, nowMS, 339112, 339113, 339114)
 	}
@@ -213,7 +236,7 @@ func (t *IchigoBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff 
 	case 339302:
 		slot = 10
 	}
-	if slot >= 0 {
+	if slot >= 0 && !t.borrowed {
 		t.emitCD(a, self, slot, true, nowMS)
 		t.emitCD(a, self, slot, false, nowMS)
 	}
@@ -225,6 +248,9 @@ func (t *IchigoBehavior) cleanseAll(a *arena.Arena, self *arena.TankActor, nowMS
 		src, ok := a.Actor(b.SourceID)
 		if ok && src.Camp != self.Camp {
 			et := rowInt(buffRow(a.Catalog, b.TemplateID), "nEffectType", 0)
+			if et == 0 {
+				et = b.EffectType
+			}
 			if et == 30 || et == 35 || et == 36 || et == 39 || et == 62 || et == 66 {
 				self.RemoveBuffByTemplate(a, b.TemplateID, nowMS)
 			}
@@ -256,7 +282,7 @@ func (t *IchigoBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec 
 }
 
 func (t *IchigoBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
-	return t.vanish != nil || (t.vanish == nil && false)
+	return t.vanish != nil
 }
 
 func (t *IchigoBehavior) DamageImmune(a *arena.Arena, self, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) bool {
@@ -285,14 +311,12 @@ func (t *IchigoBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 }
 
 func (t *IchigoBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
-		for t.eCount < 3 && nowMS >= t.eNextCharge.AtMS {
-			t.eCount++
-			if t.eCount < 3 {
-				t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
-			} else {
-				t.eNextCharge.Clear()
-			}
+	for t.eNextCharge.Active && nowMS >= t.eNextCharge.AtMS {
+		t.eCount = min(3, t.eCount+1)
+		if t.eCount < 3 {
+			t.eNextCharge.Set(t.eNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
+		} else {
+			t.eNextCharge.Clear()
 		}
 		t.syncECharge(self)
 		t.emitCD(a, self, 1, false, nowMS)
@@ -337,7 +361,7 @@ func (t *IchigoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 		current := self.Alive && self.Generation == proj.SourceGeneration
 		if current {
-			t.hit(a, self, target, proj.Raw, 0, nowMS)
+			t.hit(a, self, target, proj.Raw, false, nowMS)
 		} else {
 			dealSchoolDamage(a, self, target, proj.Raw, combatmath.SchoolPhysical, proj.SkillTemplate, nowMS)
 		}
@@ -353,10 +377,7 @@ func (t *IchigoBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 func (t *IchigoBehavior) enhanced(a *arena.Arena, self *arena.TankActor, start, dest geometry.Point, nowMS int64) {
 	power := self.CombatStat(a, "iAttack", nowMS)
 	landed := false
-	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
-			continue
-		}
+	for _, tgt := range areaEnemyTargets(a, self, geometry.Point{}, -1, nowMS) {
 		pos := tgt.PositionAt(nowMS)
 		if !geometry.InStrip(pos, start, dest, 408, 72) {
 			continue
@@ -394,7 +415,7 @@ func (t *IchigoBehavior) enhanced(a *arena.Arena, self *arena.TankActor, start, 
 
 func (t *IchigoBehavior) airborne(a *arena.Arena, target *arena.TankActor, nowMS int64) bool {
 	for _, b := range target.Buffs.Values() {
-		if b.End.AtMS > nowMS && rowInt(buffRow(a.Catalog, b.TemplateID), "nBuffShowType", 0) == 1 {
+		if b.End.Active && b.End.AtMS > nowMS && rowInt(buffRow(a.Catalog, b.TemplateID), "nBuffShowType", 0) == 1 {
 			return true
 		}
 	}
@@ -508,7 +529,7 @@ func (t *IchigoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			}, dueMS)
 			emitMoveScene(ar, cur, bDest, 0, 5)
 			if tgt.Camp != cur.Camp {
-				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, ready.power, "1.25"), 0, dueMS)
+				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, ready.power, "1.25"), false, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 339210)
 			}
 			applyBuffIDs(ar, cur, cur, dueMS, 339204, 339205, 339206)
@@ -558,10 +579,9 @@ func (t *IchigoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		self.Motion = nil
 		removeBuffIDs(a, self, nowMS, 339303)
 		objID := a.AddObject(339327, self.Camp, self.ID, intPoint(center))
-		var keys []arena.ActorGenKey
+		keys := make([]arena.ActorGenKey, 0, len(targets))
 		for _, tgt := range targets {
 			keys = append(keys, arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation})
-			applyBuffIDs(a, self, tgt, nowMS, 339306)
 		}
 		van := &ichigoVanish{
 			power:   power,
@@ -569,6 +589,9 @@ func (t *IchigoBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			object:  objID,
 		}
 		t.vanish = van
+		for _, tgt := range targets {
+			applyBuffIDs(a, self, tgt, nowMS, 339306)
+		}
 		applyBuffIDs(a, self, self, nowMS, 339336, 339346)
 		t.empower(a, self, nowMS)
 		self.SyncSpeed(a, nowMS)
@@ -589,7 +612,7 @@ func (t *IchigoBehavior) stepCut(a *arena.Arena, ownerID int, van *ichigoVanish,
 		}
 		for _, k := range van.targets {
 			if tgt, okT := ar.Actor(k.ID); okT && tgt.Alive && tgt.Generation == k.Generation {
-				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, van.power, "1.5"), 1, dueMS)
+				t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, van.power, "1.5"), true, dueMS)
 			}
 		}
 		if idx < 3 {

@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -37,6 +38,7 @@ type FoxBehavior struct {
 	ready           *foxReady
 	foxfire         *foxFireState
 	fireCount       int
+	borrowed        bool
 }
 
 func newFoxBehavior(_ *gamedata.Catalog) *FoxBehavior {
@@ -49,11 +51,26 @@ func (f *FoxBehavior) HandlesSlot0Cast() bool { return true }
 // IsReady reports whether Fox is in 50ms Space blink ready windup (360701).
 func (f *FoxBehavior) IsReady() bool { return f.ready != nil }
 
+// SetBorrowedMode suppresses independent foxfire passive and slot overwrites when piloted by Kakashi's borrowed E.
+func (f *FoxBehavior) SetBorrowedMode(borrowed bool) {
+	f.borrowed = borrowed
+}
+
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (f *FoxBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if f.eNextCharge.Active {
+		f.eNextCharge.Set(max64(nowMS, f.eNextCharge.AtMS-deltaMS))
+	}
+	f.syncChargeSlots(self)
+	return true
+}
+
 func (f *FoxBehavior) syncChargeSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if f.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range foxSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := foxSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			cs = &arena.CooldownSlot{Slot: slot, SkillID: skillID}
@@ -86,6 +103,9 @@ func (f *FoxBehavior) syncChargeSlots(self *arena.TankActor) {
 }
 
 func (f *FoxBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if f.borrowed {
+		return
+	}
 	cnt := int8(-1)
 	var nextCharge int64
 	switch slot {
@@ -189,7 +209,7 @@ func (f *FoxBehavior) fireVisual(a *arena.Arena, self *arena.TankActor, tmpl int
 }
 
 func (f *FoxBehavior) stackFire(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
-	if !self.Alive || gen != self.Generation || f.foxfire != nil {
+	if f.borrowed || !self.Alive || gen != self.Generation || f.foxfire != nil {
 		return
 	}
 	if f.fireCount > 0 && !self.HasBuff(360101+f.fireCount, nowMS) {
@@ -295,6 +315,22 @@ func (f *FoxBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wh, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterBlocked = true
+			stepMS = max64(prevMS, min64(finishMS-1, prevMS+int64(math.Floor(float64(nowMS-prevMS)*wh))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-beginMS)/denom))
+		}
+	}
 	proj.Pos = end
 
 	type hitEntry struct {
@@ -305,23 +341,22 @@ func (f *FoxBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *
 	var contacts []hitEntry
 	for _, target := range a.ActorsInOrder() {
 		key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
-		if !target.Alive || target.Camp == self.Camp || hasGenKey(proj.HitsGen, target.ID, target.Generation) || target.IsUntargetable(a, nowMS) {
+		if !target.Alive || target.Camp == self.Camp || hasGenKey(proj.HitsGen, target.ID, target.Generation) || target.IsUntargetable(a, stepMS) {
 			continue
 		}
-		if hit, ok := arena.ActorContact(start, end, target, prevMS, nowMS, 84.0); ok {
+		if hit, ok := arena.ActorContact(start, end, target, prevMS, stepMS, 84.0); ok {
 			contacts = append(contacts, hitEntry{frac: hit, target: target, key: key})
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
+		return contacts[i].target.ID < contacts[j].target.ID
+	})
 	counts, _ := proj.Context.(map[arena.ActorGenKey]int)
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.target, proj.Basic, stepMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -336,16 +371,17 @@ func (f *FoxBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *
 		if counts != nil {
 			counts[c.key] = cnt + 1
 		}
-		dealSchoolDamage(a, self, c.target, raw, combatmath.SchoolEnergy, 360401, nowMS)
+		dealSchoolDamage(a, self, c.target, raw, combatmath.SchoolEnergy, 360401, stepMS)
 		if self.Alive && proj.SourceGeneration == self.Generation {
 			if f.eNextCharge.Active {
-				f.eNextCharge.Set(max64(nowMS, f.eNextCharge.AtMS-300))
+				f.eNextCharge.Set(max64(stepMS, f.eNextCharge.AtMS-300))
+				f.syncChargeSlots(self)
 				f.emitCD(a, self, 1)
 			}
-			f.stackFire(a, self, proj.SourceGeneration, nowMS)
+			f.stackFire(a, self, proj.SourceGeneration, stepMS)
 		}
 	}
-	if nowMS >= finishMS {
+	if waterBlocked || nowMS >= finishMS {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
@@ -364,10 +400,7 @@ func (f *FoxBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *
 }
 
 func (f *FoxBehavior) blinkHit(a *arena.Arena, self *arena.TankActor, pos geometry.Point, power *apd.Decimal, gen int, nowMS int64) {
-	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 168 {
-			continue
-		}
+	for _, tgt := range areaEnemyTargets(a, self, pos, 168, nowMS) {
 		repeat := tgt.HasBuff(360302, nowMS) && tgt.BuffSource(360302) == self.ID
 		dealSchoolDamage(a, self, tgt, power, combatmath.SchoolEnergy, 360701, nowMS)
 		applyBuffIDs(a, self, tgt, nowMS, 360302)
@@ -394,8 +427,8 @@ func (f *FoxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 	}
 	var target *arena.TankActor
 	if slot == 10 {
-		target = findTargetActor(a, self, req.TargetID, 480, nowMS)
-		if target == nil || !a.TeamVisible(self, target, nowMS) {
+		target = findTargetActor(a, self, req.TargetID, 0, nowMS)
+		if target == nil || geometry.Dist(start, target.PositionAt(nowMS)) > 480 || !a.TeamVisible(self, target, nowMS) {
 			return false
 		}
 	}
@@ -479,7 +512,14 @@ func (f *FoxBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 			finalDest := cur.BlinkDestination(ar, curStart, cast.dest, dueMS)
 			cur.Position = finalDest
 			cur.Motion = nil
-			emitMoveScene(ar, cur, finalDest, 0, 5)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(cur.ID),
+				X:         int16(finalDest.X),
+				Y:         int16(finalDest.Y),
+				Speed:     0,
+				Direction: 8,
+				Kind:      5,
+			})
 			emitSkillScene(ar, cur, 360701, curStart, ptFromInt(finalDest), 0)
 			f.blinkHit(ar, cur, ptFromInt(finalDest), cast.power, cast.generation, dueMS)
 			cur.SyncSpeed(ar, dueMS)

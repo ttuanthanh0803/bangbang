@@ -85,7 +85,7 @@ func (s *SimayiBehavior) syncCharges(self *arena.TankActor) {
 }
 
 func (s *SimayiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && a.DamageContextID != 0 && !changed && slot == a.CurrentSlot {
 		return
 	}
 	skill := simayiSlots[slot]
@@ -196,7 +196,8 @@ func (s *SimayiBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw 
 		School: combatmath.SchoolEnergy,
 		Basic:  basic,
 	}, nowMS)
-	if wasAlive && !target.Alive && !target.IsNPC && self.Alive && self.Generation == gen {
+	isNonTank := target.IsNPC || target.IsMapObject || target.IsBase || target.IsSummon || target.NPCTemplateID != 0
+	if wasAlive && !target.Alive && !isNonTank && self.Alive && self.Generation == gen {
 		s.setOrbs(a, self, 3, nowMS)
 		self.SetCooldown(2, 373301, nowMS)
 		s.emitCD(a, self, 2, false)
@@ -227,7 +228,6 @@ func (s *SimayiBehavior) newOrb(a *arena.Arena, self *arena.TankActor, pos geome
 		return
 	}
 	orbBeh.end.Set(nowMS + 8000)
-	a.RegisterDeadline(&orbBeh.end)
 	for _, tmpl := range []int{373202, 373203, 373204, 373440} {
 		applyBuffDur(a, orb, orb, tmpl, 8000, nowMS)
 	}
@@ -239,10 +239,7 @@ func (s *SimayiBehavior) newOrb(a *arena.Arena, self *arena.TankActor, pos geome
 		p := cur.PositionAt(dueMS)
 		emitSkillScene(ar, cur, 373430, p, p, 0)
 		if owner, ok2 := ar.Actor(self.ID); ok2 {
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == owner.Camp || tgt.IsUntargetable(ar, dueMS) || geometry.Dist(p, tgt.PositionAt(dueMS)) > 96 {
-					continue
-				}
+			for _, tgt := range areaEnemyTargets(ar, owner, p, 96, dueMS) {
 				s.hit(ar, owner, tgt, decMulStr(ar.DecCtx, power, "1.83"), gen, false, dueMS)
 			}
 		}
@@ -325,7 +322,6 @@ func (s *SimayiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 			return true
 		}
 		a.UnregisterProjectile(proj.ID)
-		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		if cast, ok := proj.Context.(*simayiVolley); ok {
 			key := arena.ActorGenKey{ID: bestTgt.ID, Generation: bestTgt.Generation}
 			mk := cast.hits[key]
@@ -350,6 +346,7 @@ func (s *SimayiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 				_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, cast.power, "0.5"), self, nowMS)
 			}
 		}
+		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		return true
 	}
 	if nowMS >= proj.Finish.AtMS {
@@ -416,10 +413,7 @@ func (s *SimayiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if !ok {
 				return
 			}
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 108 {
-					continue
-				}
+			for _, tgt := range areaEnemyTargets(ar, cur, pos, 108, dueMS) {
 				s.hit(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.83"), gen, false, dueMS)
 			}
 			s.newOrb(ar, cur, pos, power, gen, dueMS)
@@ -439,10 +433,7 @@ func (s *SimayiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				}
 			}
 		}
-		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || !inCone(tgt.PositionAt(nowMS), start, dest, 384, 45) {
-				continue
-			}
+		for _, tgt := range coneEnemyTargets(a, self, start, dest, 384, 45, nowMS) {
 			s.hit(a, self, tgt, decMulStr(a.DecCtx, power, "1.83"), gen, false, nowMS)
 			if a.Finished() {
 				s.emitCD(a, self, 10, false)
@@ -451,7 +442,7 @@ func (s *SimayiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			if tgt.Alive && !tgt.CCImmune(a, false, nowMS) {
 				pos := ptFromInt(tgt.PrepareDisplacement(a, nowMS, false, false))
 				pdest := aimedPoint(start, pos, geometry.Dist(start, pos)+168, true)
-				tgt.SetMotion(a, pos, pdest, 504, 0, 1, nowMS)
+				tgt.SetMotion(a, pos, pdest, 504, 8, 1, nowMS)
 				if tgt.Motion != nil {
 					tgt.ForcedUntil.Set(tgt.Motion.End.AtMS)
 					emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 504, 1)
@@ -463,7 +454,7 @@ func (s *SimayiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			ob := orb.Behavior.(*simaOrbBehavior)
 			pos := orb.PositionAt(nowMS)
 			endpoint := aimedPoint(start, pos, geometry.Dist(start, pos)+480, true)
-			dur := orb.SetMotion(a, pos, endpoint, 960, 0, 1, nowMS)
+			dur := orb.SetMotion(a, pos, endpoint, 960, 8, 1, nowMS)
 			ob.pushing = true
 			ob.pushToken++
 			token := ob.pushToken
@@ -612,10 +603,24 @@ type simaOrbBehavior struct {
 }
 
 func (o *simaOrbBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, _ int64) {
-	a.RegisterDeadline(&o.pushPrev, &o.pushFinish)
+	self.NPCTemplateID = 373201
+	a.RegisterDeadline(&o.end, &o.pushPrev, &o.pushFinish)
 	for _, k := range self.Cooldowns.Keys() {
 		self.Cooldowns.Delete(k)
 	}
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(
+		a.SceneID,
+		uint32(self.ID),
+		373201,
+		int16(self.Position.X),
+		int16(self.Position.Y),
+		int32(hpCeil),
+		uint8(self.Camp),
+		int32(maxHPCeil),
+		uint32(self.OwnerID),
+	))
 }
 
 func (o *simaOrbBehavior) IsUntargetable(_ *arena.Arena, _ *arena.TankActor, _ int64) bool {
@@ -641,8 +646,4 @@ func (o *simaOrbBehavior) despawn(a *arena.Arena, self *arena.TankActor, nowMS i
 		}
 	}
 	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
-	id := self.ID
-	a.Queue(nowMS+3000, func(ar *arena.Arena, _ int64) {
-		ar.RemoveActor(id)
-	})
 }

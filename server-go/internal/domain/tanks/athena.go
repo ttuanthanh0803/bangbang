@@ -27,10 +27,9 @@ type athenaCast struct {
 // AthenaBehavior implements tank 10000085 (Athena).
 type AthenaBehavior struct {
 	arena.BaseBehavior
-	borrowed    bool
-	rCount      int
-	rNextCharge arena.Deadline
-	ready       *athenaCast
+	borrowed bool
+	rCount   int
+	ready    *athenaCast
 }
 
 // NewAthenaBehavior constructs an Athena tank behavior.
@@ -49,9 +48,9 @@ func (t *AthenaBehavior) SetBorrowedMode(borrowed bool) {
 	t.borrowed = borrowed
 }
 
-func (t *AthenaBehavior) syncRSlot(self *arena.TankActor) {
+func (t *AthenaBehavior) syncRSlot(self *arena.TankActor) *arena.CooldownSlot {
 	if self == nil || self.Cooldowns == nil || t.borrowed {
-		return
+		return nil
 	}
 	cs, ok := self.Cooldowns.Get(10)
 	if !ok {
@@ -66,18 +65,26 @@ func (t *AthenaBehavior) syncRSlot(self *arena.TankActor) {
 	}
 	cs.Charges.Maximum = 3
 	cs.Charges.Available = t.rCount
-	if t.rNextCharge.Active {
-		cs.NextCharge.Set(t.rNextCharge.AtMS)
-	} else {
-		cs.NextCharge.Clear()
+	return cs
+}
+
+func (t *AthenaBehavior) rNextChargeAt(self *arena.TankActor) (int64, bool) {
+	if self == nil || self.Cooldowns == nil {
+		return 0, false
 	}
+	cs, ok := self.Cooldowns.Get(10)
+	if !ok || !cs.NextCharge.Active {
+		return 0, false
+	}
+	return cs.NextCharge.AtMS, true
 }
 
 func (t *AthenaBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil || t.borrowed {
 		return
 	}
-	for slot, skillID := range athenaSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := athenaSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			cs = &arena.CooldownSlot{Slot: slot, SkillID: skillID}
@@ -102,8 +109,8 @@ func (t *AthenaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, s
 	var next uint64
 	if slot == 10 {
 		cnt = int8(t.rCount)
-		if t.rNextCharge.Active {
-			next = uint64(t.rNextCharge.AtMS)
+		if at, active := t.rNextChargeAt(self); active {
+			next = uint64(at)
 		}
 	}
 	pkt := arena.EncodeCooldown(uint32(skillID), uint8(slot), cnt, uint64(max64(0, self.CooldownEnd(slot))), next, uint32(self.ID))
@@ -118,8 +125,8 @@ func (t *AthenaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int)
 	var next int64
 	if slot == 10 {
 		cnt = t.rCount
-		if t.rNextCharge.Active {
-			next = t.rNextCharge.AtMS
+		if at, active := t.rNextChargeAt(self); active {
+			next = at
 		}
 	}
 	emitCooldownSlot(a, self, athenaSlots[slot], slot, int8(cnt), self.CooldownEnd(slot), next, false)
@@ -150,7 +157,6 @@ func (t *AthenaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	if t.borrowed {
 		return
 	}
-	a.RegisterDeadline(&t.rNextCharge)
 	t.ready = nil
 	maxMP := rowInt(self.Stats, "iMp", 150)
 	self.MaxMP = maxMP
@@ -177,12 +183,13 @@ func (t *AthenaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
 	if !t.borrowed {
-		for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+		cs := t.syncRSlot(self)
+		for cs != nil && cs.NextCharge.Active && nowMS >= cs.NextCharge.AtMS {
 			t.rCount = min(3, t.rCount+1)
 			if t.rCount < 3 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
+				cs.NextCharge.Set(cs.NextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
 			} else {
-				t.rNextCharge.Clear()
+				cs.NextCharge.Clear()
 			}
 			t.syncRSlot(self)
 			t.emitCD(a, self, 10)
@@ -387,8 +394,8 @@ func (t *AthenaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		applyBuffIDs(a, self, target, nowMS, 359302)
 	} else {
 		t.rCount--
-		if !t.rNextCharge.Active {
-			t.rNextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
+		if cs := t.syncRSlot(self); cs != nil && !cs.NextCharge.Active {
+			cs.NextCharge.Set(nowMS + self.SkillCooldown(a, 6000, -1))
 		}
 		t.syncRSlot(self)
 		t.resource(a, self, -50, nowMS)

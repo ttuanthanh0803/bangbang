@@ -2461,34 +2461,114 @@ func (mc *ModeController) tickDeath(a *arena.Arena, d *DeathState, nowMS int64) 
 			return
 		}
 		if resetRound {
-			for _, lock := range mc.ResultLockIDs {
-				a.EmitPacket(arena.EncodeBuffRemove(uint32(lock.ActorID), lock.InstID))
-			}
-			mc.ResultLockIDs = nil
-			for _, objID := range mc.ActiveVents {
-				a.EmitPacket(encodeSceneRemoved(a.SceneID, objID))
-			}
-			mc.ActiveVents = make(map[int]uint32)
-			if mc.ZoneObjectID != 0 {
-				a.EmitPacket(encodeSceneRemoved(a.SceneID, mc.ZoneObjectID))
-				mc.ZoneObjectID = 0
-			}
-			// Respawn all non-NPC tanks at their original spawns for the new round
-			for _, act := range a.ActorsInOrder() {
-				if act.IsNPC || act.IsSummon {
-					continue
-				}
-				act.Respawn(a, nowMS)
-			}
-			if mc.PK != nil {
-				mc.PK.Begin.Set(d.Begin.AtMS)
-				mc.PK.End.Set(d.End.AtMS)
-				for _, p := range mc.PK.ScorePackets(a) {
-					a.EmitPacket(p)
-				}
-			}
-			a.EmitPacket(encodeDeathRoundPacket(d, a.SceneID))
+			mc.resetDeathRound(a, d, nowMS)
 		}
+	}
+}
+
+func (mc *ModeController) resetDeathRound(a *arena.Arena, d *DeathState, nowMS int64) {
+	for _, lock := range mc.ResultLockIDs {
+		a.EmitPacket(arena.EncodeBuffRemove(uint32(lock.ActorID), lock.InstID))
+	}
+	mc.ResultLockIDs = nil
+
+	var extraRemoved []uint32
+	for _, objID := range mc.ActiveVents {
+		extraRemoved = append(extraRemoved, objID)
+	}
+	mc.ActiveVents = make(map[int]uint32)
+	if mc.ZoneObjectID != 0 {
+		extraRemoved = append(extraRemoved, mc.ZoneObjectID)
+		mc.ZoneObjectID = 0
+	}
+	rt := mc.Runtime
+	if rt != nil && len(rt.Drops) > 0 {
+		for _, id := range rt.DropOrder {
+			extraRemoved = append(extraRemoved, id)
+		}
+		for id := range rt.Drops {
+			extraRemoved = append(extraRemoved, id)
+		}
+		rt.Drops = make(map[uint32]DropItem)
+		rt.DropOrder = nil
+	}
+
+	a.ResetRoundState(extraRemoved, nowMS)
+	a.SuppressPackets(func() {
+		installMapObjectsAndRobos(a, nowMS)
+	})
+
+	a.SetIntroUntil(d.IntroUntil.AtMS)
+	a.SetMatchEndDeadline(d.End.AtMS)
+
+	if rt != nil {
+		rt.IntroUntil.Set(d.IntroUntil.AtMS)
+		rt.IntroBuffs = nil
+		rt.IntroBuffsCleared = true
+		if rt.Portals != nil {
+			for _, p := range rt.Portals.Portals {
+				if p != nil {
+					p.State = 1
+					p.ReadyAt.Clear()
+				}
+			}
+		}
+		if airDropMaps[a.MapID] && a.Map != nil && len(a.Map.AirDrops) > 0 {
+			rt.AirDropDueAt.Set(d.Begin.AtMS + 60000)
+			if a.MapObjects != nil {
+				a.MapObjects.AirDropDueAt.Set(d.Begin.AtMS + 60000)
+			}
+		}
+		nextTickMS := nowMS + 50
+		rt.NextMapTick.Set(nextTickMS)
+		scheduleNextMapTick(a, mc.PK, rt, nextTickMS)
+	}
+
+	if mc.PK != nil {
+		mc.PK.Begin.Set(d.Begin.AtMS)
+		mc.PK.End.Set(d.End.AtMS)
+		mc.PK.Contributors = make(map[int]map[int]*DamageCredit)
+		mc.PK.Streaks = make(map[int]int)
+		mc.PK.Multi = make(map[int]*MultiKillRecord)
+	}
+
+	participants := make([]*arena.TankActor, 0, len(a.ActorsInOrder()))
+	for _, act := range a.ActorsInOrder() {
+		if act == nil || act.IsNPC || act.IsSummon || !act.InRoom {
+			continue
+		}
+		participants = append(participants, act)
+	}
+	for _, act := range participants {
+		for _, pkt := range BuildRespawnPackets(a, mc.PK, act, nowMS) {
+			a.EmitPacket(pkt)
+		}
+	}
+	for _, pkt := range StaticModePackets(a, rt, nowMS) {
+		a.EmitPacket(pkt)
+	}
+	if mc.PK != nil {
+		for _, p := range mc.PK.ScorePackets(a) {
+			a.EmitPacket(p)
+		}
+	}
+	if rt != nil && rt.Portals != nil {
+		cmd, body := PortalsSnapshotPacket(rt.Portals)
+		a.EmitPacket(arena.Packet{MsgID: cmd, Payload: body})
+	}
+	a.EmitPacket(encodeDeathRoundPacket(d, a.SceneID))
+
+	for _, act := range participants {
+		if act.Behavior != nil {
+			act.Behavior.OnSpawn(a, act, nowMS)
+		}
+		if act.Guild != nil && act.Guild.Eligible {
+			arena.SpawnGuildPassives(a, act.Guild, act, nowMS)
+		}
+		if mapBonusRespawnMaps[a.MapID] && act.Alive {
+			applyMapBonusBuffs(a, act, nowMS)
+		}
+		act.ApplySpawnProtectionBuffs(a, nowMS)
 	}
 }
 

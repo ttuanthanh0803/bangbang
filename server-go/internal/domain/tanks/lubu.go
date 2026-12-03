@@ -1,6 +1,7 @@
 package tanks
 
 import (
+	"bytes"
 	"math"
 
 	"github.com/cockroachdb/apd/v3"
@@ -8,6 +9,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/protocol"
 )
 
 var lubuSlots = map[int]int{0: 349100, 1: 349201, 2: 349301, 10: 349401}
@@ -25,7 +27,9 @@ type lubuReady struct {
 // LuBuBehavior implements tank 10000075 (Lu Bu).
 type LuBuBehavior struct {
 	arena.BaseBehavior
-	ready *lubuReady
+	ready          *lubuReady
+	borrowed       bool
+	suppressCastCD bool
 }
 
 // NewLuBuBehavior constructs a LuBu tank behavior.
@@ -41,12 +45,26 @@ func (t *LuBuBehavior) IsReady() bool {
 	return t.ready != nil
 }
 
+// SetBorrowedMode suppresses Lu Bu's passive empower and cooldown emissions when piloted by Kakashi's borrowed E.
+func (t *LuBuBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// AddResource implements arena.ResourceProvider for external MP grants/drains.
+func (t *LuBuBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
+}
+
 func (t *LuBuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, nowMS int64) *arena.Packet {
+	if t.suppressCastCD {
+		t.suppressCastCD = false
+		return nil
+	}
 	if _, ok := lubuSlots[slot]; !ok {
 		return nil
 	}
 	second := slot == 1 && self.HasBuff(349204, nowMS)
-	enhanced := slot == 0 && self.HasBuff(349111, nowMS)
+	enhanced := slot == 0 && !t.borrowed && self.HasBuff(349111, nowMS)
 	sk := lubuSlots[slot]
 	end := self.CooldownEnd(slot)
 	if second {
@@ -60,10 +78,11 @@ func (t *LuBuBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slo
 }
 
 func (t *LuBuBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if self == nil || self.Cooldowns == nil || t.borrowed {
 		return
 	}
-	for slot, skillID := range lubuSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := lubuSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -74,6 +93,9 @@ func (t *LuBuBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (t *LuBuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	second := slot == 1 && self.HasBuff(349204, nowMS)
 	enhanced := slot == 0 && self.HasBuff(349111, nowMS)
 	sk := lubuSlots[slot]
@@ -88,7 +110,18 @@ func (t *LuBuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, c
 }
 
 func (t *LuBuBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+	if t.borrowed {
+		if !self.Alive {
+			return
+		}
+		if rp, ok := self.Behavior.(arena.ResourceProvider); ok && self.Behavior != arena.TankBehavior(t) {
+			rp.AddResource(a, self, delta, nowMS)
+			return
+		}
+		self.AddMP(a, delta, false)
+		return
+	}
+	if self.NoelBoxID != 0 {
 		return
 	}
 	maxMP := rowInt(self.Stats, "iMp", 100)
@@ -106,6 +139,11 @@ func (t *LuBuBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int
 }
 
 func (t *LuBuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
+	t.ready = nil
+	t.suppressCastCD = false
 	self.MP = rowInt(self.Stats, "iMp", 100)
 	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 349101)
@@ -116,6 +154,9 @@ func (t *LuBuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int6
 
 func (t *LuBuBehavior) stepRegen(a *arena.Arena, ownerID, gen int, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
+		if ar.Finished() {
+			return
+		}
 		cur, ok := ar.Actor(ownerID)
 		if !ok || !cur.Alive || cur.Generation != gen {
 			return
@@ -126,6 +167,9 @@ func (t *LuBuBehavior) stepRegen(a *arena.Arena, ownerID, gen int, atMS int64) {
 }
 
 func (t *LuBuBehavior) empower(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	self.AddBuffShield(a, 349112, decMulStr(a.DecCtx, self.MaxHP, "0.15"), self, 0, false, nowMS)
 	applyBuffIDs(a, self, self, nowMS, 349111, 349113, 349114)
 	t.emitCD(a, self, 0, true, nowMS)
@@ -136,7 +180,7 @@ func (t *LuBuBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *a
 		return
 	}
 	templateID := buff.TemplateID
-	if templateID == 349111 {
+	if templateID == 349111 && !t.borrowed {
 		removeBuffIDs(a, self, nowMS, 349113, 349114)
 		t.emitCD(a, self, 0, true, nowMS)
 	}
@@ -212,6 +256,14 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	proj.Pos = end
+
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
@@ -225,9 +277,22 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 			}
 		}
 	}
-	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
+	wallFrac, hasStaticWall := a.Map.WallContact(start, end, 0, nil, true)
+	waterFrac := 2.0
+	hasWaterWall := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterFrac = wf
+			hasWaterWall = true
+		}
+	}
+	waterStopped := hasWaterWall && (!hasStaticWall || waterFrac <= wallFrac)
+	hasWall := hasStaticWall || hasWaterWall
+	if hasWaterWall && (!hasStaticWall || waterFrac < wallFrac) {
+		wallFrac = waterFrac
+	}
 	if best != nil && (!hasWall || bestF < wallFrac) {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -271,7 +336,7 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	}
 	if hasWall || nowMS >= proj.Finish.AtMS {
 		a.UnregisterProjectile(proj.ID)
-		if hasWall {
+		if hasStaticWall && !waterStopped {
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		} else {
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
@@ -288,6 +353,31 @@ func (t *LuBuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 		}
 	})
 	return true
+}
+
+// reorderStopPackets mirrors Python _stop_packets: ready/scene updates precede
+// a single authoritative StopMove, and all S1560 attr updates are emitted last.
+func (t *LuBuBehavior) reorderStopPackets(a *arena.Arena, self *arena.TankActor, pos geometry.IntPoint) {
+	pkts := a.FlushPackets()
+	stopPkt := arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(pos.X), int16(pos.Y))
+	var others, attrs []arena.Packet
+	for _, p := range pkts {
+		if p.MsgID == protocol.MsgSBattleAttrSync {
+			attrs = append(attrs, p)
+			continue
+		}
+		if p.MsgID == stopPkt.MsgID && bytes.Equal(p.Payload, stopPkt.Payload) {
+			continue
+		}
+		others = append(others, p)
+	}
+	for _, p := range others {
+		a.EmitPacket(p)
+	}
+	a.EmitPacket(stopPkt)
+	for _, p := range attrs {
+		a.EmitPacket(p)
+	}
 }
 
 func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
@@ -318,8 +408,11 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	}
 	t.resource(a, self, -cost, nowMS)
-	if a.ActiveCaster != self {
+	if !t.borrowed {
 		t.emitCD(a, self, slot, false, nowMS)
+		if a.ActiveCaster == self && a.CurrentSlot == slot && a.DamageContextID != 0 {
+			t.suppressCastCD = true
+		}
 	}
 	if slot == 0 {
 		enhanced := self.HasBuff(349111, nowMS)
@@ -372,6 +465,7 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	} else {
 		self.Position = intPoint(start)
 	}
+	body := self.Position
 	self.Motion = nil
 	maxDist := 720.0
 	if slot == 1 {
@@ -386,19 +480,22 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		power:      power,
 		generation: self.Generation,
 	}
+	t.ready = cast
 	if slot == 2 {
 		cast.object = a.AddObject(349311, self.Camp, self.ID, intPoint(bDest))
 		applyBuffIDs(a, self, self, nowMS, 349302)
 	}
-	t.ready = cast
 	delay := int64(1000)
 	if slot == 1 {
 		delay = 50
 	}
 	ownerID := self.ID
 	a.Queue(nowMS+delay, func(ar *arena.Arena, dueMS int64) {
+		if ar.Finished() {
+			return
+		}
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.ready != cast || !cur.Alive {
+		if !ok || t.ready != cast || !cur.Alive || cur.Generation != cast.generation {
 			return
 		}
 		t.ready = nil
@@ -436,7 +533,7 @@ func (t *LuBuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		cur.SyncSpeed(ar, dueMS)
 	})
 	emitSkillReadyScene(a, self, skillID, start, bDest, 0)
-	a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(self.Position.X), int16(self.Position.Y)))
 	self.SyncSpeed(a, nowMS)
+	t.reorderStopPackets(a, self, body)
 	return true
 }

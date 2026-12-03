@@ -241,7 +241,7 @@ func (t *WolfBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *a
 	}
 	targetHP := target.HP
 	vamp := pycompat.MustDecimal("0.25")
-	if !basic {
+	if !basic && self.MaxHP != nil && self.MaxHP.Sign() > 0 {
 		// Python order: D('.25') + D('.25') * missing / self.max_hp
 		num := decMulStr(a.DecCtx, missing, "0.25")
 		ratio := new(apd.Decimal)
@@ -342,31 +342,6 @@ func (t *WolfBehavior) taunt(a *arena.Arena, self, target *arena.TankActor, nowM
 	t.stepTaunt(a, self.ID, cast, nowMS)
 }
 
-func wolfCanForcedBasicAttack(a *arena.Arena, tgt *arena.TankActor, nowMS int64) bool {
-	if !tgt.Alive || tgt.InStasis(nowMS) || tgt.DraculaRitualActive || (tgt.CaoCaoHostageOwnerID != 0 && tgt.CaoCaoHostageEnd.Active && tgt.CaoCaoHostageEnd.AtMS > nowMS) {
-		return false
-	}
-	types := tgt.BuffTypes(a, nowMS)
-	if _, stun := types[30]; stun {
-		return false
-	}
-	if tgt.HasBuff(320311, nowMS) {
-		return false
-	}
-	for _, b := range tgt.Buffs.Values() {
-		if !b.End.Active || b.End.AtMS <= nowMS || b.TemplateID == 314304 {
-			continue
-		}
-		if b.EffectType == 62 {
-			return false
-		}
-	}
-	if tgt.Behavior != nil && tgt.Behavior.Blocked(a, tgt, "attack", nowMS) {
-		return false
-	}
-	return true
-}
-
 func (t *WolfBehavior) stepTaunt(a *arena.Arena, ownerID int, cast *wolfTaunt, nowMS int64) {
 	cur, ok := a.Actor(ownerID)
 	tgt, okT := a.Actor(cast.targetID)
@@ -416,20 +391,41 @@ func (t *WolfBehavior) stepTaunt(a *arena.Arena, ownerID int, cast *wolfTaunt, n
 			prevSlot := a.CurrentSlot
 			prevDmgID := a.DamageContextID
 			a.ForcedBasicActor = tgt.ID
-			a.ActiveCaster = tgt
+			// Leave ActiveCaster nil so taunted tanks emit their own S1572 cooldown packet
+			// just like Python target.cast(0, ...).
+			a.ActiveCaster = nil
 			a.CurrentSlot = 0
 			a.DamageContextID = 0
 			if isNPC {
 				if ap, ok := tgt.Behavior.(tauntAttackProvider); ok {
 					ap.TauntAttack(a, cur, nowMS)
 				}
-			} else if wolfCanForcedBasicAttack(a, tgt, nowMS) {
-				tgt.Behavior.Cast(a, tgt, arena.CastRequest{
+			} else if !tgt.Blocked(a, "attack", nowMS) {
+				startInt := intPoint(pos)
+				destInt := intPoint(dest)
+				casted := tgt.Behavior.Cast(a, tgt, arena.CastRequest{
 					Slot:     0,
-					Start:    intPoint(pos),
-					Dest:     intPoint(dest),
+					Start:    startInt,
+					Dest:     destInt,
 					TargetID: cur.ID,
 				}, nowMS)
+				if !casted && !tgt.SkillSealed(a, 0, nowMS) && nowMS >= tgt.CooldownEnd(0) && startInt != destInt {
+					handlesSlot0 := false
+					if sc, ok := tgt.Behavior.(interface{ HandlesSlot0Cast() bool }); ok && sc.HandlesSlot0Cast() {
+						handlesSlot0 = true
+					}
+					if !handlesSlot0 {
+						tgt.SetCooldown(0, tgt.BasicSkillID, nowMS+tgt.FireIntervalMS(a, nowMS))
+						startPt := ptFromInt(startInt)
+						tgt.Shoot(a, ptFromInt(destInt), arena.ShootOptions{
+							SkillTemplate: tgt.BasicSkillID,
+							School:        combatmath.SchoolPhysical,
+							Basic:         true,
+							Start:         &startPt,
+						}, nowMS)
+						a.EmitPacket(tgt.CooldownPacket(a, 0, nowMS))
+					}
+				}
 			}
 			a.ForcedBasicActor = prevForced
 			a.ActiveCaster = prevCaster

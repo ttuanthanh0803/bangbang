@@ -2144,7 +2144,84 @@ func (t *TankActor) Respawn(a *Arena, nowMS int64) {
 	if a.onActorRespawn != nil {
 		a.onActorRespawn(a, t, nowMS)
 	}
+	t.ApplySpawnProtectionBuffs(a, nowMS)
+}
+
+// ResetForNewRound restores an actor to its round-start state and reconstructs its Behavior
+// without running OnSpawn yet (callers emit S1550/S1552 before OnSpawn and ApplySpawnProtectionBuffs).
+func (t *TankActor) ResetForNewRound(a *Arena, nowMS int64) {
+	if t == nil || !t.InRoom {
+		return
+	}
+	t.Generation++
+	t.Alive = true
+	t.HP = cloneDecimal(t.MaxHP)
+	t.MP = int(statIntOrDefault(t.Stats, "iMp", 0))
+	if a.Map != nil && !t.IsNPC && !t.IsSummon && a.Map.Data != nil {
+		t.Spawn = a.Map.Spawn(t.Camp, t.SpawnIndex, false)
+	}
+	t.Position = t.Spawn
+	t.Motion = nil
+	t.ForcedUntil.Clear()
+	t.RespawnAt.Clear()
+	t.PortalSafeUntil.Clear()
+	t.PKSafeUntil.Clear()
+	t.RepairReadyAt.Clear()
+	t.CaoCaoHostageEnd.Clear()
+	t.CaoCaoHostageOwnerID = 0
+	t.CaoCaoHostageGen = 0
+	t.DraculaRitualActive = false
+	t.DoraTravel = 0
+	t.PortalExitID = 0
+	t.NoelBoxID = 0
+	t.SpeedLockID = 0
+	t.DashID = 0
+	t.UntargetableFlag = false
+	t.DamageImmuneFlag = false
+	t.HasDamageCredit = false
+	t.DamageCreditID = 0
+	t.DamageCreditGen = 0
+	t.DeathFloor = 0
+	t.TeleportHook = nil
+	t.MapShieldHits = 0
+	t.MapAmmoTemplate = 0
+	t.MapAmmoRemaining = 0
+	t.MapAmmoLastMS = 0
+	t.MapAmmoLastSkill = 0
+	t.Shields = nil
+	t.AthenaShield = nil
+	t.LastSpeed = statIntOrDefault(t.Stats, "iSpeed", 180)
+	t.LastInterval = statIntOrDefault(t.Stats, "iFireInterv", 1000)
+
+	t.Cooldowns = pycompat.NewOrderedMap[int, *CooldownSlot](5)
+	for _, slot := range []int{0, 1, 2, 10} {
+		t.Cooldowns.Set(slot, &CooldownSlot{Slot: slot})
+	}
+	if t.Crystal != nil {
+		t.Crystal.HealAt.Set(nowMS + 5000)
+		clear(t.Crystal.Crits)
+	}
+	if t.Guild != nil {
+		t.Guild.ReadyAt.Clear()
+		t.Guild.LastShotMS = 0
+		t.Guild.LastShotSkill = 0
+	}
+	if a != nil && a.behaviorFactory != nil && t.TankID > 0 {
+		if nb := a.behaviorFactory(t.TankID); nb != nil {
+			t.Behavior = nb
+		}
+	} else if rb, ok := t.Behavior.(interface{ Reset() }); ok {
+		rb.Reset()
+	}
+}
+
+// ApplySpawnProtectionBuffs applies 3s PK spawn protection (buff 1) and skin born buff (10200629) if eligible.
+func (t *TankActor) ApplySpawnProtectionBuffs(a *Arena, nowMS int64) {
+	if a == nil || t == nil {
+		return
+	}
 	if a.IsPK && !t.IsNPC && !t.IsSummon {
+		t.PKSafeUntil.Set(nowMS + 3000)
 		t.ApplyBuff(a, BuffSpec{
 			TemplateID:  1,
 			SourceID:    t.ID,

@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -86,7 +87,7 @@ func (p *PikachuBehavior) syncRCharge(self *arena.TankActor) {
 }
 
 func (p *PikachuBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && a.CurrentSlot == slot {
 		return
 	}
 	cnt := int8(-1)
@@ -161,7 +162,11 @@ func (p *PikachuBehavior) applyMark(a *arena.Arena, self, target *arena.TankActo
 				stage = idx + 1
 			}
 		}
-		removeBuffIDs(a, target, nowMS, pikachuMarks...)
+		for _, tmpl := range pikachuMarks {
+			if target.HasBuff(tmpl, nowMS) {
+				target.RemoveBuffByTemplate(a, tmpl, nowMS)
+			}
+		}
 		if stage < 4 {
 			applyBuffIDs(a, self, target, nowMS, pikachuMarks[stage])
 		} else {
@@ -193,6 +198,21 @@ func (p *PikachuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wf, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterBlocked = true
+			stepMS = max64(prevMS, min64(finishMS-1, prevMS+int64(math.Floor(float64(nowMS-prevMS)*wf))))
+			end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(stepMS-beginMS)/denom))
+		}
+	}
+	proj.Pos = end
 	type hitPair struct {
 		frac   float64
 		target *arena.TankActor
@@ -200,45 +220,44 @@ func (p *PikachuBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	var contacts []hitPair
 	for _, tgt := range a.ActorsInOrder() {
 		if tgt.Alive && tgt.Camp != self.Camp && !hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
-			if f, ok := arena.ActorContact(start, end, tgt, prevMS, nowMS, 36+48); ok {
+			if f, ok := arena.ActorContact(start, end, tgt, prevMS, stepMS, 36+48); ok {
 				contacts = append(contacts, hitPair{frac: f, target: tgt})
 			}
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
+		return contacts[i].target.ID < contacts[j].target.ID
+	})
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.target, proj.Basic, stepMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation})
-		dealSchoolDamage(a, self, c.target, proj.Raw, combatmath.SchoolEnergy, 321401, nowMS)
-		applyBuffIDs(a, self, c.target, nowMS, 321402)
+		dealSchoolDamage(a, self, c.target, proj.Raw, combatmath.SchoolEnergy, 321401, stepMS)
+		applyBuffIDs(a, self, c.target, stepMS, 321402)
 		if self.Alive && self.Generation == proj.SourceGeneration {
 			if p.rNextCharge.Active {
-				p.rNextCharge.Set(max64(nowMS, p.rNextCharge.AtMS-1000))
+				p.rNextCharge.Set(max64(stepMS, p.rNextCharge.AtMS-1000))
 				p.syncRCharge(self)
-				p.Update(a, self, nowMS)
+				p.Update(a, self, stepMS)
 				p.emitCD(a, self, 10)
 			}
-			p.applyMark(a, self, c.target, 1, false, nowMS)
+			p.applyMark(a, self, c.target, 1, false, stepMS)
 		}
 	}
-	if nowMS >= finishMS {
+	if waterBlocked || stepMS >= finishMS {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
 	}
-	proj.Previous.Set(nowMS)
+	proj.Previous.Set(stepMS)
 	ownerID := self.ID
-	a.Queue(min64(nowMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
+	a.Queue(min64(stepMS+20, finishMS), func(ar *arena.Arena, dueMS int64) {
 		if owner, ok := ar.Actor(ownerID); ok {
 			owner.FlightStep(ar, proj, dueMS)
 		} else {
@@ -260,6 +279,9 @@ func (p *PikachuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		return false
 	}
 	power := self.CombatStat(a, "iEgAtk", nowMS)
+	if slot == 10 {
+		p.syncRCharge(self)
+	}
 	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 1000}[slot]
 	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
@@ -304,7 +326,7 @@ func (p *PikachuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				return
 			}
 			end := geometry.PointAt(curStart, cast.dest, 360.0/dist)
-			dur := cur.SetMotion(ar, curStart, end, 720, 0, 3, dueMS)
+			dur := cur.SetMotion(ar, curStart, end, 720, 8, 3, dueMS)
 			finalEnd := end
 			if cur.Motion != nil {
 				finalEnd = cur.Motion.Dest
@@ -318,7 +340,15 @@ func (p *PikachuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			ar.Queue(dueMS+20, func(ar2 *arena.Arena, tMS int64) {
 				p.stepContact(ar2, ownerID, contact, tMS)
 			})
-			emitMoveScene(ar, cur, intPoint(finalEnd), 720, 3)
+			fe := intPoint(finalEnd)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(cur.ID),
+				X:         int16(fe.X),
+				Y:         int16(fe.Y),
+				Speed:     720,
+				Direction: 8,
+				Kind:      3,
+			})
 			emitSkillScene(ar, cur, 321201, curStart, finalEnd, 0)
 			applyBuffIDs(ar, cur, cur, dueMS, 321202, 321203, 321204, 321205, 321221)
 		})
@@ -379,8 +409,8 @@ func (p *PikachuBehavior) stepDischarge(a *arena.Arena, ownerID int, dis *pikach
 	if !ok || p.discharge != dis || !cur.Alive {
 		return
 	}
-	pos := cur.PositionAt(nowMS)
 	for _, tgt := range a.ActorsInOrder() {
+		pos := cur.PositionAt(nowMS)
 		if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(nowMS)) > 240 {
 			continue
 		}

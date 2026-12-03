@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -83,7 +84,7 @@ func (s *ScorpionBehavior) syncSpaceCharge(self *arena.TankActor) {
 }
 
 func (s *ScorpionBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot {
 		return
 	}
 	skill := scorpionSlots[slot]
@@ -187,7 +188,11 @@ func (s *ScorpionBehavior) applyPoison(a *arena.Arena, self, target *arena.TankA
 	if valid {
 		count = min(10, old.stacks+1)
 	}
-	removeBuffIDs(a, target, nowMS, scorpionPoison...)
+	for _, tmpl := range scorpionPoison {
+		if target.HasBuff(tmpl, nowMS) {
+			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 	tmpl := scorpionPoison[count-1]
 	applyBuffIDs(a, self, target, nowMS, tmpl)
 	mark := old
@@ -257,6 +262,12 @@ func (s *ScorpionBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 	denom := float64(max64(1, finishMS-beginMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(prevMS-beginMS)/denom)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-beginMS)/denom))
+	proj.Pos = end
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	enhanced := proj.SkillTemplate == 343211
 	radius := 36.0
 	if enhanced {
@@ -274,13 +285,12 @@ func (s *ScorpionBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			}
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
+		return contacts[i].target.ID < contacts[j].target.ID
+	})
 	var wallFrac float64
 	hasWall := false
 	if !enhanced {
@@ -294,7 +304,7 @@ func (s *ScorpionBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			break
 		}
 		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.target.ID, Generation: c.target.Generation})
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true

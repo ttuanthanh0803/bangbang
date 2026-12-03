@@ -20,7 +20,7 @@ type edwinaChannel struct {
 
 type edwinaSlow struct {
 	count int
-	end   int64
+	end   arena.Deadline
 }
 
 type edwinaSword struct {
@@ -86,8 +86,19 @@ func (t *EdwinaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int,
 	emitCooldownSlot(a, self, skill, slot, -1, self.CooldownEnd(slot), 0, changed)
 }
 
-func (t *EdwinaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+// ShiftDeadlines shifts active dynamic slow-stack windows during Arena.ShiftAll.
+func (t *EdwinaBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.channel == nil {
+		return
+	}
+	for k, s := range t.channel.slows {
+		s.end.Shift(deltaMS)
+		t.channel.slows[k] = s
+	}
+}
+
+func (t *EdwinaBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, _ int64) {
+	if self.NoelBoxID != 0 {
 		return
 	}
 	maxMP := rowInt(self.Stats, "iMp", 100)
@@ -143,6 +154,13 @@ func (t *EdwinaBehavior) OnCombat(a *arena.Arena, self *arena.TankActor, nowMS i
 	}
 }
 
+// OnDamageDealt refreshes Edwina's 5s combat window matching tank_actions.on_combat.
+func (t *EdwinaBehavior) OnDamageDealt(a *arena.Arena, self, _ *arena.TankActor, out arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
+	if out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 {
+		t.OnCombat(a, self, nowMS)
+	}
+}
+
 func (t *EdwinaBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor, amount *apd.Decimal, opts arena.DamageOptions, nowMS int64) bool {
 	if amount != nil && amount.Sign() > 0 {
 		t.OnCombat(a, self, nowMS)
@@ -186,7 +204,9 @@ func (t *EdwinaBehavior) endChannel(a *arena.Arena, self *arena.TankActor, nowMS
 	self.SetCooldown(1, 341201, nowMS+cd)
 	removeBuffIDs(a, self, nowMS, 341201, 341202, 341203, 341204)
 	t.emitCD(a, self, 1, true)
-	t.emitCD(a, self, 1, false)
+	if a.ActiveCaster != self {
+		t.emitCD(a, self, 1, false)
+	}
 	self.SyncSpeed(a, nowMS)
 }
 
@@ -256,7 +276,7 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		if !(hadMotion && self.Motion == nil) {
 			origin = start
 		}
-		dur := self.SetMotion(a, origin, endpoint, 600, 0, 3, nowMS)
+		dur := self.SetMotion(a, origin, endpoint, 600, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		ver := self.BuffVersion(341401) + 1
 		gen := self.Generation
@@ -271,7 +291,15 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		}
 		applyBuffIDs(a, self, self, nowMS, 341401, 341402, 341403, 341404)
 		if self.Motion != nil {
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 600, 3)
+			destPt := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(destPt.X),
+				Y:         int16(destPt.Y),
+				Speed:     600,
+				Direction: 8,
+				Kind:      3,
+			})
 		}
 	case 2:
 		hadMotion := self.Motion != nil
@@ -297,8 +325,10 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			t.ready = nil
 			removeBuffIDs(ar, cur, dueMS, 341321)
 			emitSkillScene(ar, cur, 341301, sw.start, sw.dest, 0)
-			for _, tgt := range edwinaStripEnemies(ar, cur, sw.start, sw.dest, 600, 150, dueMS) {
-				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, sw.power, "2.23"), combatmath.SchoolEnergy, 341301, dueMS)
+			for _, tgt := range edwinaAreaEnemies(ar, cur, dueMS) {
+				if geometry.InStrip(tgt.PositionAt(dueMS), sw.start, sw.dest, 600, 150) {
+					dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, sw.power, "2.23"), combatmath.SchoolEnergy, 341301, dueMS)
+				}
 			}
 			sw.id = ar.AddObject(341302, cur.Camp, cur.ID, intPoint(sw.start))
 			sw.end.Set(dueMS + 6000)
@@ -307,7 +337,10 @@ func (t *EdwinaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				ar.Queue(dueMS+int64(idx)*500, func(a2 *arena.Arena, fMS int64) {
 					c2, ok2 := a2.Actor(ownerID)
 					if ok2 {
-						for _, tgt := range edwinaStripEnemies(a2, c2, sw.start, sw.dest, 600, 150, fMS) {
+						for _, tgt := range edwinaAreaEnemies(a2, c2, fMS) {
+							if !geometry.InStrip(tgt.PositionAt(fMS), sw.start, sw.dest, 600, 150) {
+								continue
+							}
 							_, _ = c2.Damage(a2, tgt, decMulStr(a2.DecCtx, sw.power, "0.82"), arena.DamageOptions{
 								School:   combatmath.SchoolEnergy,
 								SkillID:  341301,
@@ -351,8 +384,8 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 		t.resource(ar, cur, -10, dueMS)
 		if idx%2 == 0 {
 			start := cur.PositionAt(dueMS)
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(start, tgt.PositionAt(dueMS)) > 144 {
+			for _, tgt := range edwinaAreaEnemies(ar, cur, dueMS) {
+				if geometry.Dist(start, tgt.PositionAt(dueMS)) > 144 {
 					continue
 				}
 				_, _ = cur.Damage(ar, tgt, decMulStr(ar.DecCtx, cur.CombatStat(ar, "iEgAtk", dueMS), "1.52"), arena.DamageOptions{
@@ -363,7 +396,7 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 				key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
 				last := ch.slows[key]
 				cnt := 0
-				if last.end >= dueMS {
+				if last.end.Active && dueMS <= last.end.AtMS {
 					cnt = last.count
 				}
 				nextCnt := cnt + 1
@@ -379,7 +412,9 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 					HasStacks:   true,
 				}, dueMS)
 				if tgt.HasBuff(341212, dueMS) {
-					ch.slows[key] = edwinaSlow{count: nextCnt, end: dueMS + 1000}
+					var dl arena.Deadline
+					dl.Set(dueMS + 1000)
+					ch.slows[key] = edwinaSlow{count: nextCnt, end: dl}
 				}
 			}
 		}
@@ -387,15 +422,13 @@ func (t *EdwinaBehavior) stepAura(a *arena.Arena, ownerID int, ch *edwinaChannel
 	})
 }
 
-func edwinaStripEnemies(a *arena.Arena, self *arena.TankActor, start, dest geometry.Point, length, width float64, nowMS int64) []*arena.TankActor {
+func edwinaAreaEnemies(a *arena.Arena, self *arena.TankActor, nowMS int64) []*arena.TankActor {
 	var out []*arena.TankActor
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
 			continue
 		}
-		if geometry.InStrip(tgt.PositionAt(nowMS), start, dest, length, width) {
-			out = append(out, tgt)
-		}
+		out = append(out, tgt)
 	}
 	return out
 }

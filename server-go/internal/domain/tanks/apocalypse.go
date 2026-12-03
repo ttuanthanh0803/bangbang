@@ -158,11 +158,10 @@ func (ap *ApocalypseBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 				}
 				cast.budget[key] = decAdd(a.DecCtx, used, raw)
 				_, _ = self.Damage(a, target, raw, arena.DamageOptions{
-					School:     combatmath.SchoolPhysical,
-					SkillID:    proj.SkillTemplate,
-					Basic:      true,
-					BulletID:   proj.ID,
-					AttackerAP: self.CombatStat(a, "iAttack", nowMS),
+					School:   combatmath.SchoolPhysical,
+					SkillID:  proj.SkillTemplate,
+					Basic:    true,
+					BulletID: proj.ID,
 				}, nowMS)
 				applyBuffIDs(a, self, target, nowMS, 346201)
 			}
@@ -235,13 +234,11 @@ func (ap *ApocalypseBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 		a.Queue(nowMS+2000, func(ar *arena.Arena, _ int64) { ar.RemoveObject(objID, false) })
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
-		apNow := self.CombatStat(a, "iAttack", nowMS)
 		for _, tgt := range areaEnemyTargets(a, self, pos, -1, nowMS) {
 			if geometry.Dist(pos, tgt.PositionAt(nowMS)) <= 120 {
 				_, _ = self.Damage(a, tgt, raw, arena.DamageOptions{
-					School:     combatmath.SchoolPhysical,
-					SkillID:    346301,
-					AttackerAP: apNow,
+					School:  combatmath.SchoolPhysical,
+					SkillID: 346301,
 				}, nowMS)
 				applyBuffIDs(a, self, tgt, nowMS, 346303)
 			}
@@ -364,13 +361,11 @@ func (ap *ApocalypseBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		case 1:
 			emitSkillScene(ar, cur, 346201, curStart, cast.dest, 0)
 			eDmg := decMulStr(ar.DecCtx, cast.power, "1.5")
-			apNow := cur.CombatStat(ar, "iAttack", dueMS)
 			for _, tgt := range areaEnemyTargets(ar, cur, curStart, -1, dueMS) {
 				if geometry.InStrip(tgt.PositionAt(dueMS), curStart, cast.dest, 480, 72) {
 					_, _ = cur.Damage(ar, tgt, eDmg, arena.DamageOptions{
-						School:     combatmath.SchoolPhysical,
-						SkillID:    346201,
-						AttackerAP: apNow,
+						School:  combatmath.SchoolPhysical,
+						SkillID: 346201,
 					}, dueMS)
 					applyBuffIDs(ar, cur, tgt, dueMS, 346203)
 				}

@@ -522,15 +522,23 @@ func TestAthenaEInterruptCharmSealTargetDeathAndBorrowedE(t *testing.T) {
 		if pkt.MsgID == protocol.MsgSBattleCooldown {
 			s1572Borrowed++
 			dec, _ := arena.DecodeCooldown(pkt.Payload)
-			if dec.EndMS != 4_010_020 {
-				t.Fatalf("borrowed Athena E leaked Athena cooldown instead of Kakashi 4010020: %+v", dec)
+			if dec.SkillID != 359201 || dec.EndMS != 4_008_040 {
+				t.Fatalf("borrowed Athena E cast expected active borrowed cooldown (skill=359201, end=4008040), got %+v", dec)
 			}
 		}
 	}
 	if s1572Borrowed != 1 {
 		t.Fatalf("expected 1 S1572 on Kakashi borrowed Athena E cast, got %d", s1572Borrowed)
 	}
+	if gotCD := kActor.CooldownEnd(1); gotCD != 4_010_020 {
+		t.Fatalf("borrowed Athena E overwrote Kakashi real slot-1 cooldown: got %d, want 4010020", gotCD)
+	}
 	athenaAdvanceTo(ar, fc, 4_000_100)
+	if pkt := kActor.Behavior.CooldownPacket(ar, kActor, 1, 4_000_100); pkt == nil {
+		t.Fatalf("expected non-nil Kakashi slot-1 CooldownPacket after borrowed Athena E windup")
+	} else if dec, err := arena.DecodeCooldown(pkt.Payload); err != nil || dec.SkillID != 330201 || dec.EndMS != 4_010_020 {
+		t.Fatalf("expected Kakashi slot-1 cooldown to revert to 330201 (end=4010020) after windup, got %+v (err=%v)", dec, err)
+	}
 	if len(ally.Shields) != 1 || pycompat.FormatString(ally.Shields[0].Remaining) != "854.400" {
 		t.Fatalf("expected Kakashi borrowed Athena E shield 854.400 on ally, got %+v", ally.Shields)
 	}
@@ -679,7 +687,9 @@ func TestAthenaRAutoLockChargesCDRMarkDeathRespawnAndShiftAll(t *testing.T) {
 		t.Fatalf("SpawnSummon enemy: %v", err)
 	}
 	// Also add a second enemy tank pStealth right next to p2 (750, 324) with stealth 358902:
-	// R cannot lock pStealth directly, but 359401 mark explosion (96px) MUST still hit & reveal pStealth!
+	// R cannot lock pStealth directly, but 359401 mark explosion (96px) MUST still hit pStealth!
+	// (Note: Python tank_actions.py:1323 clears 358902 on hp_loss > 0, whereas Go arena/actor.go
+	// intentionally preserves 358902 on damage per commit 5746057b / actor_parity_test.go:285.)
 	sGun, _ := ar.Catalog.TankStats(10000019, 5, 0)
 	pStealth := arena.NewTankActor(arena.TankActorConfig{
 		ID: 4, AcctID: 1004, Name: "StealthEnemy", TankID: 10000019, TankLevel: 5,
@@ -709,14 +719,14 @@ func TestAthenaRAutoLockChargesCDRMarkDeathRespawnAndShiftAll(t *testing.T) {
 	}
 	_ = pkts
 
-	// Advance +1000ms -> mark detonates: p2 HP 2000 -> 1501.191, object 359701 spawned, stealthed enemy damaged & revealed!
+	// Advance +1000ms -> mark detonates: p2 HP 2000 -> 1501.191, object 359701 spawned, stealthed enemy damaged (2816 -> 2439.591)!
 	detPkts := athenaAdvanceTo(ar, fc, tR+1000)
 	if pycompat.FormatString(p2.HP) != "1501.191" {
 		t.Fatalf("after R mark detonate p2.HP = %s, want 1501.191", pycompat.FormatString(p2.HP))
 	}
-	if pStealth.HP.Cmp(pStealth.MaxHP) >= 0 || pStealth.HasBuff(358902, tR+1000) {
-		t.Fatalf("expected 96px R mark explosion to hit and reveal stealthed enemy; HP=%s/%s stealth=%v",
-			pycompat.FormatString(pStealth.HP), pycompat.FormatString(pStealth.MaxHP), pStealth.HasBuff(358902, tR+1000))
+	if pycompat.FormatString(pStealth.HP) != "2439.591" {
+		t.Fatalf("expected 96px R mark explosion to hit stealthed enemy; HP=%s/%s, want 2439.591",
+			pycompat.FormatString(pStealth.HP), pycompat.FormatString(pStealth.MaxHP))
 	}
 	sawSpawnObj := false
 	for _, pkt := range detPkts {
@@ -830,5 +840,133 @@ func TestAthenaRAutoLockChargesCDRMarkDeathRespawnAndShiftAll(t *testing.T) {
 	decRec2, _ := arena.DecodeCooldown(c1.CooldownPacket(ar2, 10, t0+14700).Payload)
 	if decRec2.Count != 3 || decRec2.NextChargeMS != 0 {
 		t.Fatalf("shifted R full recharge mismatch: %+v, want count=3 next=0", decRec2)
+	}
+}
+
+func TestAthenaNoelBoxFreezeStrangeStasisMPAndPostDeathMarkBlessing(t *testing.T) {
+	// Subtest 1: NoelBox (329303) freezes Athena R NextCharge and suppresses MP ticks, then resumes on box break.
+	cat := loadCatalogForTanks(t)
+	bm, err := geometry.LoadBattleMap(cat, 101)
+	if err != nil {
+		t.Fatalf("LoadBattleMap(101): %v", err)
+	}
+	fc := clock.NewFake(time.UnixMilli(2_000_000))
+	ar, err := arena.NewArena(arena.ArenaConfig{
+		MatchID: "athena-noel-strange", SceneID: 1, MapID: 101, Map: bm, Catalog: cat, Clock: fc,
+	})
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	sAth, _ := cat.TankStats(10000085, 5, 0)
+	sNoel, _ := cat.TankStats(10000054, 5, 0)
+	sGun, _ := cat.TankStats(10000019, 5, 0)
+	p1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 1, AcctID: 1001, Name: "Athena", TankID: 10000085, TankLevel: 5,
+		Camp: 1, Human: true, Position: geometry.IntPoint{X: 444, Y: 612},
+		Stats: sAth, Behavior: tanks.NewBehavior(10000085, cat),
+	})
+	noel := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "Noel", TankID: 10000054, TankLevel: 5,
+		Camp: 2, Human: true, Position: geometry.IntPoint{X: 500, Y: 612},
+		Stats: sNoel, Behavior: tanks.NewBehavior(10000054, cat),
+	})
+	enemy := arena.NewTankActor(arena.TankActorConfig{
+		ID: 2, AcctID: 1002, Name: "Enemy", TankID: 10000019, TankLevel: 5,
+		Camp: 2, Human: true, Position: geometry.IntPoint{X: 564, Y: 612},
+		Stats: sGun, Behavior: tanks.NewBehavior(10000019, cat),
+	})
+	ally := arena.NewTankActor(arena.TankActorConfig{
+		ID: 4, AcctID: 1004, Name: "Ally", TankID: 10000019, TankLevel: 5,
+		Camp: 1, Human: true, Position: geometry.IntPoint{X: 380, Y: 612},
+		Stats: sGun, Behavior: tanks.NewBehavior(10000019, cat),
+	})
+	t0 := fc.Now().UnixMilli()
+	ar.AddActor(p1, t0)
+	ar.AddActor(enemy, t0)
+	ar.AddActor(noel, t0)
+	ar.AddActor(ally, t0)
+	ar.FlushPackets()
+
+	// Athena casts R at t0+20 -> MP=100, rCount=2, NextCharge = t0+6020.
+	tR := t0 + 20
+	fc.Set(time.UnixMilli(tR))
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 564, DY: 612,
+	}), tR)
+	decInit, _ := arena.DecodeCooldown(p1.CooldownPacket(ar, 10, tR).Payload)
+	if decInit.Count != 2 || decInit.NextChargeMS != uint64(tR+6000) {
+		t.Fatalf("before NoelBox R CD = %+v, want count=2 next=%d", decInit, tR+6000)
+	}
+
+	// Noel shoots Space (329301) onto Athena at t0+1000; 830ms after hit the box captures Athena.
+	athenaAdvanceTo(ar, fc, t0+1000)
+	ar.HandleInput(noel.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 444, DY: 612,
+	}), t0+1000)
+	athenaAdvanceTo(ar, fc, t0+2000)
+	if p1.NoelBoxID == 0 {
+		t.Fatalf("expected NoelBox to capture Athena")
+	}
+	// Advance past original NextCharge (t0+6020) and original MP ticks (t0+3000, t0+6000) while inside box!
+	athenaAdvanceTo(ar, fc, t0+6500)
+	if p1.MP != 100 {
+		t.Fatalf("Athena MP changed inside NoelBox: got %d, want 100", p1.MP)
+	}
+	decHeld, _ := arena.DecodeCooldown(p1.CooldownPacket(ar, 10, t0+6500).Payload)
+	if decHeld.Count != 2 {
+		t.Fatalf("Athena R recharged inside NoelBox! got count=%d next=%d", decHeld.Count, decHeld.NextChargeMS)
+	}
+	// Destroy NoelBox at t0+6500 -> NextCharge was frozen ~4600ms (from ~t0+1890 to t0+6500).
+	box, okBox := ar.Actor(p1.NoelBoxID)
+	if !okBox {
+		t.Fatalf("missing NoelBox actor %d", p1.NoelBoxID)
+	}
+	_, _ = ally.Damage(ar, box, pycompat.MustDecimal("10000"), arena.DamageOptions{School: "true"}, t0+6500)
+	if p1.NoelBoxID != 0 {
+		t.Fatalf("expected NoelBox to break on lethal damage")
+	}
+	decFreed, _ := arena.DecodeCooldown(p1.CooldownPacket(ar, 10, t0+6500).Payload)
+	if decFreed.Count != 2 || decFreed.NextChargeMS <= uint64(t0+10000) {
+		t.Fatalf("expected frozen R NextCharge > %d after NoelBox hold, got %+v", t0+10000, decFreed)
+	}
+
+	// Subtest 2: Dr. Strange 357402 exile stasis suppresses Athena _resource (intentional Group 1 bugfix over Python).
+	p1.MP = 50
+	p1.ApplyBuff(ar, arena.BuffSpec{TemplateID: 357402, SourceID: enemy.ID, DurationMS: 4000, HasDuration: true}, t0+6500)
+	if !p1.InStasis(t0 + 6500) {
+		t.Fatalf("expected 357402 to put Athena in InStasis")
+	}
+	athenaAdvanceTo(ar, fc, t0+9100) // passes t0+9000 stepMP tick
+	if p1.MP != 50 {
+		t.Fatalf("expected 357402 to block stepMP (stay 50), got MP=%d", p1.MP)
+	}
+	p1.RemoveBuffByTemplate(ar, 357402, t0+9100)
+
+	// Subtest 3: Athena dies after casting Space (359301/359302) and R (359401) -> both still resolve post-death!
+	ar3, fc3, d1, d2, d3 := setupAthenaArena(t, nil)
+	d1.RespawnDelayMS = 10000
+	ts := fc3.Now().UnixMilli()
+	d2.HP = pycompat.MustDecimal("2000")
+	d3.HP = pycompat.MustDecimal("500")
+	ar3.HandleInput(d1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar3.SceneID, TargetID: uint32(d3.ID), Slot: 2, DX: 500, DY: 612,
+	}), ts)
+	ar3.HandleInput(d1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar3.SceneID, Slot: 10, DX: 564, DY: 612,
+	}), ts)
+	// Passive healed d3 twice (+439.500 each -> 1379.000). Now kill Athena at ts+200.
+	_, _ = d2.Damage(ar3, d1, pycompat.MustDecimal("10000"), arena.DamageOptions{School: "true"}, ts+200)
+	if d1.Alive {
+		t.Fatalf("expected Athena d1 to die")
+	}
+	// At ts+1000, R mark still detonates on d2 -> 1501.191.
+	athenaAdvanceTo(ar3, fc3, ts+1000)
+	if pycompat.FormatString(d2.HP) != "1501.191" {
+		t.Fatalf("post-death R mark p2.HP = %s, want 1501.191", pycompat.FormatString(d2.HP))
+	}
+	// At ts+3000, Space blessing still heals d3 (+1008 -> 2387.000) even while Athena is dead.
+	athenaAdvanceTo(ar3, fc3, ts+3000)
+	if pycompat.FormatString(d3.HP) != "2387.000" {
+		t.Fatalf("post-death Space blessing d3.HP = %s, want 2387.000", pycompat.FormatString(d3.HP))
 	}
 }

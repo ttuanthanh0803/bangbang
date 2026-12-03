@@ -15,6 +15,7 @@ import (
 
 var (
 	ironManSlots        = map[int]int{0: 363100, 1: 363201, 2: 363301, 10: 363401}
+	ironManSlotOrder    = []int{0, 1, 2, 10}
 	ironManChannelBuffs = []int{363301, 363303, 363304, 363302, 363308, 363309}
 )
 
@@ -62,11 +63,17 @@ func (im *IronManBehavior) IsReady() bool {
 	return im.ready != nil
 }
 
+// IsChanneling reports whether IronMan is actively channeling Space (363301).
+func (im *IronManBehavior) IsChanneling() bool {
+	return im.channel != nil
+}
+
 func (im *IronManBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range ironManSlots {
+	for _, slot := range ironManSlotOrder {
+		skillID := ironManSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -157,6 +164,10 @@ func (im *IronManBehavior) OnShieldBreak(a *arena.Arena, self *arena.TankActor, 
 }
 
 func (im *IronManBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
+	im.interrupt(a, self, nowMS, true)
+}
+
+func (im *IronManBehavior) interrupt(a *arena.Arena, self *arena.TankActor, nowMS int64, emitFinalCD bool) {
 	if im.ready != nil {
 		slot := im.ready.slot
 		im.ready = nil
@@ -169,7 +180,9 @@ func (im *IronManBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 			self.RemoveBuffByTemplate(a, tmpl, nowMS)
 		}
 		im.emitCD(a, self, 2, true)
-		im.emitCD(a, self, 2, false)
+		if emitFinalCD {
+			im.emitCD(a, self, 2, false)
+		}
 	}
 }
 
@@ -254,7 +267,8 @@ func (im *IronManBehavior) AimBotChannel(a *arena.Arena, self *arena.TankActor, 
 
 func (im *IronManBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.CastRequest, nowMS int64) bool {
 	if req.Slot == 2 && im.channel != nil && im.cancelAvailable && self.Alive {
-		im.Interrupt(a, self, "cancel", nowMS)
+		// executeCast emits CooldownPacket (S1572) when Cast emits packets; suppress duplicate final S1572.
+		im.interrupt(a, self, nowMS, a.ActiveCaster != self)
 		return true
 	}
 	skillID, ok := ironManSlots[req.Slot]
@@ -277,7 +291,14 @@ func (im *IronManBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if req.Slot == 0 {
 		cdMS = self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0)
 	} else {
-		cdMS = self.SkillCooldown(a, rowInt64(row, "iCoolTime", 8000), req.Slot)
+		defaultCD := int64(8000)
+		switch req.Slot {
+		case 2:
+			defaultCD = 20000
+		case 10:
+			defaultCD = 6000
+		}
+		cdMS = self.SkillCooldown(a, rowInt64(row, "iCoolTime", defaultCD), req.Slot)
 	}
 	self.SetCooldown(req.Slot, skillID, nowMS+cdMS)
 	power := self.CombatStat(a, "iAttack", nowMS)
@@ -325,13 +346,15 @@ func (im *IronManBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		}
 		im.onPrepared(ar, cur, cast, dueMS)
 	})
+	startInt := intPoint(start)
+	destInt := intPoint(dest)
 	su := a.QueueSceneUpdate()
 	su.Moves = append(su.Moves, arena.MoveEvent{
-		Owner: uint32(self.ID), X: int16(start.X), Y: int16(start.Y), Speed: 0, Direction: 8, Kind: 5,
+		Owner: uint32(self.ID), X: int16(startInt.X), Y: int16(startInt.Y), Speed: 0, Direction: 8, Kind: 5,
 	})
 	su.Skills = append(su.Skills, arena.SkillEvent{
 		Owner: uint32(self.ID), SkillID: uint32(skillID),
-		SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y), Ready: 1,
+		SX: int16(startInt.X), SY: int16(startInt.Y), DX: int16(destInt.X), DY: int16(destInt.Y), Ready: 1,
 	})
 	if a.ActiveCaster != self {
 		im.emitCD(a, self, req.Slot, false)
@@ -342,15 +365,16 @@ func (im *IronManBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 func (im *IronManBehavior) onPrepared(a *arena.Arena, self *arena.TankActor, cast *ironManCast, nowMS int64) {
 	im.ready = nil
 	skillID := ironManSlots[cast.slot]
+	startInt := intPoint(cast.start)
+	destInt := intPoint(cast.dest)
 	a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
 		Owner: uint32(self.ID), SkillID: uint32(skillID),
-		SX: int16(cast.start.X), SY: int16(cast.start.Y), DX: int16(cast.dest.X), DY: int16(cast.dest.Y),
+		SX: int16(startInt.X), SY: int16(startInt.Y), DX: int16(destInt.X), DY: int16(destInt.Y),
 	})
 	actorID := self.ID
 
 	switch cast.slot {
 	case 1:
-		destInt := intPoint(cast.dest)
 		obj1 := a.AddObject(363201, self.Camp, self.ID, destInt)
 		a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
 			ar.RemoveObject(obj1, true)
@@ -417,9 +441,11 @@ func (im *IronManBehavior) onPrepared(a *arena.Arena, self *arena.TankActor, cas
 				if dest == start {
 					return
 				}
+				bStartInt := intPoint(start)
+				bDestInt := intPoint(dest)
 				ar.QueueSceneUpdate().Skills = append(ar.QueueSceneUpdate().Skills, arena.SkillEvent{
 					Owner: uint32(cur.ID), SkillID: 363501,
-					SX: int16(start.X), SY: int16(start.Y), DX: int16(dest.X), DY: int16(dest.Y),
+					SX: int16(bStartInt.X), SY: int16(bStartInt.Y), DX: int16(bDestInt.X), DY: int16(bDestInt.Y),
 				})
 				dmg := decMulStr(ar.DecCtx, cast.power, "1.25")
 				ls := pycompat.MustDecimal("0.25")

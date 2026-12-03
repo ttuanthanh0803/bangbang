@@ -17,17 +17,18 @@ var (
 )
 
 type nezhaCast struct {
-	slot   int
-	skill  int
-	dest   geometry.Point
-	power  *apd.Decimal
-	objID  uint32
-	hits   map[arena.ActorGenKey]bool
-	caught bool
-	landed bool
-	count  int
-	maxHP  *apd.Decimal
-	end    arena.Deadline
+	slot       int
+	skill      int
+	dest       geometry.Point
+	power      *apd.Decimal
+	objID      uint32
+	hits       map[arena.ActorGenKey]bool
+	caught     bool
+	intangible bool
+	landed     bool
+	count      int
+	maxHP      *apd.Decimal
+	end        arena.Deadline
 }
 
 type nezhaFollow struct {
@@ -64,6 +65,19 @@ func (t *NezhaBehavior) Init(a *arena.Arena, self *arena.TankActor) {
 	a.RegisterDeadline(&t.passiveReadyAt)
 }
 
+// ShiftDeadlines shifts active per-cast deadlines during Arena.ShiftAll without double-shifting passiveReadyAt.
+func (t *NezhaBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.ready != nil {
+		t.ready.end.Shift(deltaMS)
+	}
+	if t.form != nil {
+		t.form.end.Shift(deltaMS)
+	}
+	if t.eFollow != nil {
+		t.eFollow.end.Shift(deltaMS)
+	}
+}
+
 func (t *NezhaBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
 	if _, ok := nezhaSlots[slot]; !ok {
 		return nil
@@ -87,7 +101,7 @@ func (t *NezhaBehavior) skill(slot int) int {
 }
 
 func (t *NezhaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot {
 		return
 	}
 	endMS := self.CooldownEnd(slot)
@@ -108,7 +122,7 @@ func (t *NezhaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
-			} else if cs.SkillID == 0 {
+			} else {
 				cs.SkillID = sk
 			}
 		}
@@ -161,7 +175,7 @@ func (t *NezhaBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, 
 }
 
 func (t *NezhaBehavior) OnControl(a *arena.Arena, self, source *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
-	if !self.Alive || nowMS < t.passiveReadyAt.AtMS {
+	if !self.Alive || (t.passiveReadyAt.Active && nowMS < t.passiveReadyAt.AtMS) {
 		return
 	}
 	t.passiveReadyAt.Set(nowMS + 3000)
@@ -195,11 +209,11 @@ func (t *NezhaBehavior) CCImmune(a *arena.Arena, self *arena.TankActor, slow boo
 }
 
 func (t *NezhaBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowMS int64) bool {
-	return t.vanished()
+	return t.form != nil && t.form.intangible
 }
 
 func (t *NezhaBehavior) DamageImmune(a *arena.Arena, self, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) bool {
-	return t.vanished()
+	return t.form != nil && t.form.intangible
 }
 
 func (t *NezhaBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, nowMS int64) bool {
@@ -300,7 +314,7 @@ func (t *NezhaBehavior) root(a *arena.Arena, self, target *arena.TankActor, visi
 		}
 		pos := tgt.PositionAt(dueMS)
 		for _, other := range ar.ActorsInOrder() {
-			if !other.Alive || other.Camp == cur.Camp || other.IsUntargetable(ar, dueMS) {
+			if !other.Alive || other.Camp == cur.Camp || !other.IsAreaTargetable(ar, dueMS) {
 				continue
 			}
 			if geometry.Dist(pos, other.PositionAt(dueMS)) <= 144 {
@@ -316,7 +330,7 @@ func (t *NezhaBehavior) bulletHit(a *arena.Arena, self, target *arena.TankActor,
 			School:          combatmath.SchoolPhysical,
 			Basic:           true,
 			SkillID:         proj.SkillTemplate,
-			Critical:        proj.SkillTemplate == 356601,
+			CriticalHandled: proj.SkillTemplate == 356601,
 			CriticalDisplay: proj.SkillTemplate == 356601,
 		}, nowMS)
 		return
@@ -382,7 +396,7 @@ func (t *NezhaBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		})
 		return true
 	}
-	if proj.SkillTemplate != 356201 && proj.SkillTemplate != 356221 && proj.SkillTemplate != 356401 && proj.SkillTemplate != 356411 && proj.SkillTemplate != 356601 {
+	if proj.SkillTemplate != 356100 && proj.SkillTemplate != 356201 && proj.SkillTemplate != 356221 && proj.SkillTemplate != 356401 && proj.SkillTemplate != 356411 && proj.SkillTemplate != 356601 {
 		return false
 	}
 	if proj.SkillTemplate != 356201 && proj.SkillTemplate != 356221 {
@@ -483,7 +497,7 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	if follow {
 		t.endFollow(a, self, nowMS)
 		applyBuffIDs(a, self, self, nowMS, 356111, 356112)
-		dur := self.SetMotion(a, start, aimedPoint(start, dest, 240, true), 720, 0, 3, nowMS)
+		dur := self.SetMotion(a, start, aimedPoint(start, dest, 240, true), 720, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		if self.Motion != nil {
 			emitSkillScene(a, self, 356211, start, self.Motion.Dest, 0)
@@ -496,7 +510,6 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		self.SetCooldown(1, skill, nowMS+self.SkillCooldown(a, 8000, 1))
 		fl := &nezhaFollow{}
 		fl.end.Set(nowMS + 3000)
-		a.RegisterDeadline(&fl.end)
 		t.eFollow = fl
 		applyBuffIDs(a, self, self, nowMS, 356111, 356112, 356205)
 		cast := &nezhaCast{slot: 1, skill: skill, power: power, dest: dest, hits: make(map[arena.ActorGenKey]bool)}
@@ -558,7 +571,6 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	pos := ptFromInt(self.BlinkDestination(a, start, dest, nowMS))
 	id := a.AddObject(356314, self.Camp, self.ID, intPoint(pos))
 	cast := &nezhaCast{slot: 2, skill: 356301, dest: pos, objID: id, power: power}
-	a.RegisterDeadline(&cast.end)
 	t.ready = cast
 	self.SetCooldown(2, 356301, nowMS+self.SkillCooldown(a, 30000, 2))
 	emitSkillReadyScene(a, self, 356301, start, pos, 0)
@@ -570,6 +582,7 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		t.ready = nil
 		t.form = cast
+		cast.intangible = true
 		cast.maxHP = cur.MaxHP
 		cast.end.Set(dueMS + 13000)
 		cur.Cleanse(ar, dueMS)
@@ -584,11 +597,12 @@ func (t *NezhaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			if !ok2 || t.form != cast || !c2.Alive {
 				return
 			}
+			cast.intangible = false
 			a2.RemoveObject(cast.objID, true)
 			removeBuffIDs(a2, c2, lMS, 356302)
 			var tgts []*arena.TankActor
 			for _, tgt := range a2.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == c2.Camp || tgt.IsUntargetable(a2, lMS) {
+				if !tgt.Alive || tgt.Camp == c2.Camp || !tgt.IsAreaTargetable(a2, lMS) {
 					continue
 				}
 				if geometry.Dist(cast.dest, tgt.PositionAt(lMS)) <= 216 {

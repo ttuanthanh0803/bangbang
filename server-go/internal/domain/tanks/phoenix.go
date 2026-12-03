@@ -34,21 +34,31 @@ type phoenixBurn struct {
 	version          int
 }
 
+type phoenixTrail struct {
+	id    uint32
+	pos   geometry.Point
+	power *apd.Decimal
+	end   arena.Deadline
+}
+
 // PhoenixBehavior implements tank 10000059 (Phoenix).
 type PhoenixBehavior struct {
 	arena.BaseBehavior
+	borrowed     bool
 	dash         *phoenixDash
 	egg          *phoenixEgg
 	eSecondUntil arena.Deadline
 	burns        map[arena.ActorGenKey]*phoenixBurn
-	trailHits    map[arena.ActorGenKey]int64
+	trails       map[uint32]*phoenixTrail
+	trailHits    map[arena.ActorGenKey]*arena.Deadline
 }
 
 // NewPhoenixBehavior constructs a Phoenix tank behavior.
 func NewPhoenixBehavior() arena.TankBehavior {
 	return &PhoenixBehavior{
 		burns:     make(map[arena.ActorGenKey]*phoenixBurn),
-		trailHits: make(map[arena.ActorGenKey]int64),
+		trails:    make(map[uint32]*phoenixTrail),
+		trailHits: make(map[arena.ActorGenKey]*arena.Deadline),
 	}
 }
 
@@ -56,7 +66,36 @@ func (t *PhoenixBehavior) HandlesSlot0Cast() bool {
 	return true
 }
 
+// SetBorrowedMode isolates Kakashi's borrowed E from Phoenix's passive burn and direct slot-1 CD packets.
+func (t *PhoenixBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts active trail deadlines, trail hit throttles, and borrowed recast windows on Arena.ShiftAll.
+// Fields registered via a.RegisterDeadline (eSecondUntil when not borrowed, dash, egg, burns) are shifted by Arena.Deadlines.
+func (t *PhoenixBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if t.borrowed {
+		t.eSecondUntil.Shift(deltaMS)
+	}
+	for _, tr := range t.trails {
+		if tr != nil {
+			tr.end.Shift(deltaMS)
+		}
+	}
+	for _, hit := range t.trailHits {
+		if hit != nil {
+			hit.Shift(deltaMS)
+		}
+	}
+}
+
 func (t *PhoenixBehavior) Init(a *arena.Arena, self *arena.TankActor) {
+	if t.borrowed {
+		return
+	}
 	a.RegisterDeadline(&t.eSecondUntil)
 }
 
@@ -75,7 +114,10 @@ func (t *PhoenixBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 }
 
 func (t *PhoenixBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if t.borrowed {
+		return
+	}
+	if a.ActiveCaster == self && !changed && a.CurrentSlot == slot && a.DamageContextID != 0 {
 		return
 	}
 	second := slot == 1 && t.eSecondUntil.Active && t.eSecondUntil.AtMS > nowMS
@@ -89,9 +131,13 @@ func (t *PhoenixBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 }
 
 func (t *PhoenixBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	a.RegisterDeadline(&t.eSecondUntil)
 	if self.Cooldowns != nil {
-		for s, sk := range phoenixSlots {
+		for _, s := range []int{0, 1, 2, 10} {
+			sk := phoenixSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -119,7 +165,7 @@ func (t *PhoenixBehavior) Blocked(a *arena.Arena, self *arena.TankActor, action 
 }
 
 func (t *PhoenixBehavior) burn(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
-	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{TemplateID: 334111, EffectType: 201, SourceID: self.ID}, nowMS)) {
+	if t.borrowed || !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{TemplateID: 334111, EffectType: 201, SourceID: self.ID}, nowMS)) {
 		return
 	}
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
@@ -184,7 +230,14 @@ func (t *PhoenixBehavior) endDash(a *arena.Arena, self *arena.TankActor, nowMS i
 	self.Position = intPoint(self.PositionAt(nowMS))
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
-	emitMoveScene(a, self, self.Position, 0, 5)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(self.Position.X),
+		Y:         int16(self.Position.Y),
+		Speed:     0,
+		Direction: 8,
+		Kind:      5,
+	})
 	removeBuffIDs(a, self, nowMS, 334210, 334211, 334212, 334252, 334261)
 	self.SyncSpeed(a, nowMS)
 }
@@ -235,6 +288,11 @@ func (t *PhoenixBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 		removeBuffIDs(a, self, nowMS, 334232)
 		t.emitCD(a, self, 1, true, nowMS)
 		t.emitCD(a, self, 1, false, nowMS)
+	}
+	for key, hit := range t.trailHits {
+		if hit == nil || !hit.Active || hit.AtMS <= nowMS {
+			delete(t.trailHits, key)
+		}
 	}
 }
 
@@ -303,7 +361,13 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				pos := cur.PositionAt(dueMS)
 				id := ar.AddObject(334241, cur.Camp, cur.ID, intPoint(pos))
 				emitSkillScene(ar, cur, 334022, pos, pos, cur.ID)
-				t.stepTrail(ar, ownerID, id, pos, dash.power, dueMS+3000, dueMS+1000)
+				tr := &phoenixTrail{id: id, pos: pos, power: dash.power}
+				tr.end.Set(dueMS + 3000)
+				if t.trails == nil {
+					t.trails = make(map[uint32]*phoenixTrail)
+				}
+				t.trails[id] = tr
+				t.stepTrail(ar, ownerID, tr, dueMS+1000)
 			})
 		}
 		t.stepDash(a, ownerID, dash, nowMS+min64(20, dur))
@@ -318,7 +382,15 @@ func (t *PhoenixBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		}
 		if self.Motion != nil {
 			emitSkillScene(a, self, sSkill, start, self.Motion.Dest, 0)
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 600, 3)
+			destInt := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(destInt.X),
+				Y:         int16(destInt.Y),
+				Speed:     600,
+				Direction: 8,
+				Kind:      3,
+			})
 		}
 	case 10:
 		emitSkillScene(a, self, 334041, start, start, self.ID)
@@ -417,29 +489,39 @@ func (t *PhoenixBehavior) stepDash(a *arena.Arena, ownerID int, dash *phoenixDas
 	})
 }
 
-func (t *PhoenixBehavior) stepTrail(a *arena.Arena, ownerID int, id uint32, pos geometry.Point, power *apd.Decimal, endMS, atMS int64) {
+func (t *PhoenixBehavior) stepTrail(a *arena.Arena, ownerID int, tr *phoenixTrail, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
 		if !ok {
-			ar.RemoveObject(id, false)
+			delete(t.trails, tr.id)
+			ar.RemoveObject(tr.id, false)
 			return
 		}
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pos, tgt.PositionAt(dueMS)) > 72 {
+			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(tr.pos, tgt.PositionAt(dueMS)) > 72 {
 				continue
 			}
 			key := arena.ActorGenKey{ID: tgt.ID, Generation: tgt.Generation}
-			if t.trailHits[key] > dueMS {
+			if hit := t.trailHits[key]; hit != nil && hit.Active && hit.AtMS > dueMS {
 				continue
 			}
-			t.trailHits[key] = dueMS + 1000
+			if t.trailHits == nil {
+				t.trailHits = make(map[arena.ActorGenKey]*arena.Deadline)
+			}
+			dl := t.trailHits[key]
+			if dl == nil {
+				dl = &arena.Deadline{}
+				t.trailHits[key] = dl
+			}
+			dl.Set(dueMS + 1000)
 			applyBuffIDs(ar, cur, tgt, dueMS, 334251)
-			t.hurt(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.91"), true, dueMS)
+			t.hurt(ar, cur, tgt, decMulStr(ar.DecCtx, tr.power, "0.91"), true, dueMS)
 		}
-		if dueMS < endMS {
-			t.stepTrail(ar, ownerID, id, pos, power, endMS, dueMS+1000)
+		if dueMS < tr.end.AtMS {
+			t.stepTrail(ar, ownerID, tr, dueMS+1000)
 		} else {
-			ar.RemoveObject(id, false)
+			delete(t.trails, tr.id)
+			ar.RemoveObject(tr.id, false)
 		}
 	})
 }

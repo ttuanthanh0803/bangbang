@@ -903,7 +903,7 @@ func (s *Service) handleGATE(
 		peer.ExternalID = tankExt
 		peer.HaloID = haloID
 		peer.SkinFrameType = skinFrameType
-		guildBuild := buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
+		guildBuild := s.buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
 		playerLoadout := s.buildPlayerLoadout(ctx, boundProfile, snap.Profile.SelectedTankUuid, tankID, int(snap.MilitaryStar))
 		matchID := fmt.Sprintf("wb-%d-%d", boundProfile, s.clk.NowMillis())
 		handle, _, err := s.battleMgr.StartWorldBossMatch(ctx, battle.WorldBossMatchRequest{
@@ -1823,6 +1823,9 @@ func (s *Service) handleGuildFrame(ctx context.Context, cs *session.ClientSessio
 			_ = s.sendFrames(target.conn, res.Events[target.uid])
 		}
 	}
+	if res.ErrorMsg == "" {
+		s.notifyRoomProfileChanged(ctx, cs, profileID, true)
+	}
 	return nil
 }
 
@@ -2070,7 +2073,7 @@ func (s *Service) enterSoloPvE(ctx context.Context, cs *session.ClientSession, b
 	peer.ExternalID = tankExt
 	peer.HaloID = haloID
 	peer.SkinFrameType = skinFrameType
-	guildBuild := buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
+	guildBuild := s.buildGuildBuild(peer.CommandSkill, peer.GuildBuffs)
 	playerLoadout := s.buildPlayerLoadout(ctx, boundProfile, snap.Profile.SelectedTankUuid, tankID, int(snap.MilitaryStar))
 	pb, ob := serializeMemberBriefs(rooms.MemberData{ProfileID: boundProfile, Profile: peer})
 	cb := protocol.SerializeCharBrief(pb, ob, 299001, 0, 1, peer.GuildBuffs)

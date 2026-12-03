@@ -50,11 +50,39 @@ func (t *LacLongQuanBehavior) HandlesSlot0Cast() bool {
 	return true
 }
 
+func isLacStructure(target *arena.TankActor) bool {
+	if target == nil {
+		return false
+	}
+	return target.IsMapTurret || target.IsBase ||
+		target.Name == "map_turret" || target.Name == "base" ||
+		(target.Stats != nil && (target.Stats["map_turret"] == "1" || target.Stats["base"] == "1"))
+}
+
+func isLacNonTank(target *arena.TankActor) bool {
+	if target == nil {
+		return true
+	}
+	return target.NPCTemplateID != 0 || target.IsNPC || target.IsMapObject || target.IsSummon
+}
+
+func emitLacMoveScene(a *arena.Arena, self *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *LacLongQuanBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range lacSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := lacSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -79,12 +107,8 @@ func (t *LacLongQuanBehavior) CooldownPacket(a *arena.Arena, self *arena.TankAct
 	}
 	if slot == 2 && t.form != nil {
 		skill = 387321
-		if self.HasBuff(387313, nowMS) {
-			for _, b := range self.Buffs.Values() {
-				if b.TemplateID == 387313 && b.Stacks >= 4 {
-					skill = 387331
-				}
-			}
+		if b, ok := self.BuffByTemplate(387313, nowMS); ok && b.Stacks >= 4 {
+			skill = 387331
 		}
 		if !t.form.used {
 			endMS = 0
@@ -106,12 +130,8 @@ func (t *LacLongQuanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot
 	}
 	if slot == 2 && t.form != nil {
 		skill = 387321
-		if self.HasBuff(387313, nowMS) {
-			for _, b := range self.Buffs.Values() {
-				if b.TemplateID == 387313 && b.Stacks >= 4 {
-					skill = 387331
-				}
-			}
+		if b, ok := self.BuffByTemplate(387313, nowMS); ok && b.Stacks >= 4 {
+			skill = 387331
 		}
 		if !t.form.used {
 			endMS = 0
@@ -134,14 +154,11 @@ func (t *LacLongQuanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, now
 }
 
 func (t *LacLongQuanBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
-	if attr == 5 && self.HasBuff(387313, nowMS) {
-		st := 1
-		for _, b := range self.Buffs.Values() {
-			if b.TemplateID == 387313 {
-				st = b.Stacks
-			}
+	if attr == 5 {
+		if b, ok := self.BuffByTemplate(387313, nowMS); ok {
+			st := max(1, b.Stacks)
+			return decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(st)), "-0.05")
 		}
-		return decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(st)), "-0.05")
 	}
 	return zeroDecimal()
 }
@@ -156,8 +173,8 @@ func (t *LacLongQuanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _
 		t.dash = nil
 		self.Position = pos
 		self.Motion = nil
-		self.ForcedUntil.Clear()
-		emitMoveScene(a, self, pos, 0, 5)
+		self.ForcedUntil.Set(nowMS)
+		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(self.ID), int16(pos.X), int16(pos.Y)))
 		removeBuffIDs(a, self, nowMS, 387201, 387206)
 	}
 	if !self.Alive && t.form != nil {
@@ -172,7 +189,11 @@ func (t *LacLongQuanBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, 
 		return
 	}
 	if buff.TemplateID == 387313 {
-		removeBuffIDs(a, self, nowMS, 387351, 387352, 387353, 387354)
+		for vis := 387351; vis <= 387354; vis++ {
+			if self.HasBuff(vis, nowMS) {
+				self.RemoveBuffByTemplate(a, vis, nowMS)
+			}
+		}
 	}
 	if buff.TemplateID == 387202 && t.eSecondUntil.Active && nowMS >= t.eSecondUntil.AtMS {
 		t.eSecondUntil.Clear()
@@ -221,7 +242,7 @@ func (t *LacLongQuanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 	piercingStep(a, self, proj, nowMS, false, 48.0, func(tgt *arena.TankActor) {
 		for _, en := range t.targets(a, self, tgt.PositionAt(nowMS), 144, nowMS) {
 			raw := proj.Raw
-			if en.IsNPC {
+			if isLacStructure(en) {
 				raw = decMulStr(a.DecCtx, raw, "0.5")
 			}
 			_, _ = self.Damage(a, en, raw, arena.DamageOptions{
@@ -237,14 +258,14 @@ func (t *LacLongQuanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 			applyBuffIDs(a, self, en, nowMS, 387312, 387316)
 		}
 		if self.Alive && self.Generation == proj.SourceGeneration && t.form != nil {
-			_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, decSub(a.DecCtx, self.MaxHP, self.HP), "0.05"), self, nowMS)
+			missing := decSub(a.DecCtx, self.MaxHP, self.HP)
+			if missing.Sign() < 0 {
+				missing = zeroDecimal()
+			}
+			_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, missing, "0.05"), self, nowMS)
 			cnt := 1
-			if self.HasBuff(387313, nowMS) {
-				for _, b := range self.Buffs.Values() {
-					if b.TemplateID == 387313 {
-						cnt = min(5, b.Stacks+1)
-					}
-				}
+			if b, ok := self.BuffByTemplate(387313, nowMS); ok {
+				cnt = min(5, b.Stacks+1)
 			}
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: 387313, SourceID: self.ID, Stacks: cnt, HasStacks: true}, nowMS)
 			self.ApplyBuff(a, arena.BuffSpec{TemplateID: 387314, SourceID: self.ID, Stacks: cnt, HasStacks: true}, nowMS)
@@ -292,7 +313,7 @@ func (t *LacLongQuanBehavior) stepDash(a *arena.Arena, ownerID int, cast *lacDas
 					dur := tgt.SetMotion(ar, o, ptFromInt(d), cast.speed, 8, 1, dueMS)
 					tgt.ForcedUntil.Set(dueMS + dur)
 					if tgt.Motion != nil {
-						emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), int16(cast.speed), 1)
+						emitLacMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), int16(cast.speed), 1)
 					}
 				}
 			}
@@ -307,25 +328,27 @@ func (t *LacLongQuanBehavior) stepDash(a *arena.Arena, ownerID int, cast *lacDas
 		}
 		cur.Position = cur.StopPosition(ar, dueMS, false)
 		cur.Motion = nil
-		cur.ForcedUntil.Clear()
+		cur.ForcedUntil.Set(dueMS)
 		t.dash = nil
 		removeBuffIDs(ar, cur, dueMS, 387201, 387206)
-		emitMoveScene(ar, cur, cur.Position, 0, 5)
+		ar.EmitPacket(arena.EncodeStopMove(ar.SceneID, uint32(cur.ID), int16(cur.Position.X), int16(cur.Position.Y)))
 		b := 387203
 		mult := "1.23"
+		skillID := 387201
 		if cast.second {
 			b = 387207
 			mult = "1.57"
+			skillID = 387231
 		}
 		applyBuffIDs(ar, cur, cur, dueMS, b)
 		for _, tgt := range t.targets(ar, cur, ptFromInt(cur.Position), 168, dueMS) {
 			raw := decMulStr(ar.DecCtx, cast.power, mult)
-			if tgt.IsNPC {
+			if isLacStructure(tgt) {
 				raw = decMulStr(ar.DecCtx, raw, "0.5")
 			}
 			_, _ = cur.Damage(ar, tgt, raw, arena.DamageOptions{
 				School:           combatmath.SchoolPhysical,
-				SkillID:          387201,
+				SkillID:          skillID,
 				SourceGeneration: cast.generation,
 				HasSourceGen:     true,
 			}, dueMS)
@@ -380,10 +403,11 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			if d > 192 || !a.TeamVisible(self, cand, nowMS) {
 				continue
 			}
-			if rTarget == nil || (!cand.IsNPC && bestNPC) || (cand.IsNPC == bestNPC && (d < bestD || (d == bestD && cand.ID < rTarget.ID))) {
+			candIsNPC := isLacNonTank(cand)
+			if rTarget == nil || (!candIsNPC && bestNPC) || (candIsNPC == bestNPC && (d < bestD || (d == bestD && cand.ID < rTarget.ID))) {
 				rTarget = cand
 				bestD = d
-				bestNPC = cand.IsNPC
+				bestNPC = candIsNPC
 			}
 		}
 		if rTarget == nil {
@@ -393,7 +417,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
 	if slot == 0 {
-		self.SetCooldown(0, 387100, nowMS+self.SkillCooldown(a, self.FireIntervalMS(a, nowMS), 0))
+		self.SetCooldown(0, 387100, nowMS+self.FireIntervalMS(a, nowMS))
 		if a.ActiveCaster != self {
 			t.emitCD(a, self, 0, false, nowMS)
 		}
@@ -422,12 +446,8 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		skill = 387231
 	} else if wave {
 		skill = 387321
-		if self.HasBuff(387313, nowMS) {
-			for _, b := range self.Buffs.Values() {
-				if b.TemplateID == 387313 && b.Stacks >= 4 {
-					skill = 387331
-				}
-			}
+		if b, ok := self.BuffByTemplate(387313, nowMS); ok && b.Stacks >= 4 {
+			skill = 387331
 		}
 	}
 	targetID := 0
@@ -471,7 +491,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			applyBuffIDs(a, self, self, nowMS, 387202)
 			applyBuffDur(a, self, self, 387201, dur, nowMS)
 		}
-		emitMoveScene(a, self, intPoint(end), int16(spd), 1)
+		emitLacMoveScene(a, self, intPoint(end), int16(spd), 1)
 		t.stepDash(a, ownerID, dash, nowMS+min64(20, dur))
 	} else if slot == 2 && !wave {
 		form := &lacForm{generation: self.Generation}
@@ -517,8 +537,11 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			})
 		}
 		gen := self.Generation
-		fireWave := func(idx int, dueMS int64) {
-			cur, ok := a.Actor(ownerID)
+		fireWave := func(ar *arena.Arena, idx int, dueMS int64) {
+			if ar.Finished() {
+				return
+			}
+			cur, ok := ar.Actor(ownerID)
 			if !ok {
 				return
 			}
@@ -532,22 +555,22 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			} else if enh {
 				deb = 387337
 			}
-			for _, tgt := range t.targets(a, cur, dest, 192, dueMS) {
-				_, _ = cur.Damage(a, tgt, decMulStr(a.DecCtx, power, mult), arena.DamageOptions{
+			for _, tgt := range t.targets(ar, cur, dest, 192, dueMS) {
+				_, _ = cur.Damage(ar, tgt, decMulStr(ar.DecCtx, power, mult), arena.DamageOptions{
 					School:           combatmath.SchoolPhysical,
 					SkillID:          skill,
 					SourceGeneration: gen,
 					HasSourceGen:     true,
 				}, dueMS)
-				if a.Finished() {
+				if ar.Finished() {
 					return
 				}
-				applyBuffIDs(a, cur, tgt, dueMS, deb)
+				applyBuffIDs(ar, cur, tgt, dueMS, deb)
 			}
 		}
-		a.Queue(nowMS+1000, func(ar *arena.Arena, dueMS int64) { fireWave(1, dueMS) })
+		a.Queue(nowMS+1000, func(ar *arena.Arena, dueMS int64) { fireWave(ar, 1, dueMS) })
 		if enh {
-			a.Queue(nowMS+2000, func(ar *arena.Arena, dueMS int64) { fireWave(2, dueMS) })
+			a.Queue(nowMS+2000, func(ar *arena.Arena, dueMS int64) { fireWave(ar, 2, dueMS) })
 		}
 		removeBuffIDs(a, self, nowMS, 387304, 387318)
 	} else {
@@ -557,7 +580,7 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		})
 		for _, en := range t.targets(a, self, dest, 168, nowMS) {
 			raw := decMulStr(a.DecCtx, power, "2.04")
-			if en.IsNPC {
+			if isLacStructure(en) {
 				raw = decMulStr(a.DecCtx, raw, "0.5")
 			}
 			dealSchoolDamage(a, self, en, raw, combatmath.SchoolPhysical, 387401, nowMS)
@@ -568,7 +591,9 @@ func (t *LacLongQuanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		}
 		self.AddBuffShield(a, 387405, decMulStr(a.DecCtx, self.MaxHP, "0.15"), self, -1, false, nowMS)
 	}
-	t.emitCD(a, self, slot, true, nowMS)
+	if a.ActiveCaster != self || self.ID == 1 {
+		t.emitCD(a, self, slot, true, nowMS)
+	}
 	self.SyncSpeed(a, nowMS)
 	return true
 }

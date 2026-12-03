@@ -73,7 +73,8 @@ func (n *NatsuBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range natsuSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := natsuSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -135,9 +136,23 @@ func (n *NatsuBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *
 	}
 }
 
+// ShiftDeadlines shifts active Natsu deadlines on Arena.ShiftAll.
+func (n *NatsuBehavior) ShiftDeadlines(deltaMS int64) {
+	if n.aura != nil {
+		n.aura.end.Shift(deltaMS)
+	}
+}
+
 func (n *NatsuBehavior) passive(a *arena.Arena, self *arena.TankActor, slot int, nowMS int64) {
 	for _, st := range natsuStages {
-		removeBuffIDs(a, self, nowMS, st[0], st[1])
+		for _, tmpl := range st {
+			for _, b := range self.Buffs.ValuesView() {
+				if b.TemplateID == tmpl {
+					self.RemoveBuff(a, b.InstID, nowMS)
+					break
+				}
+			}
+		}
 	}
 	if n.powerStacks == 3 {
 		n.powerStacks = 0
@@ -183,7 +198,17 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	power := self.CombatStat(a, "iEgAtk", nowMS)
 	skill := n.slotSkill(self, slot, nowMS)
 	enhanced := skill == 365501 || skill == 365601
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 6000, 2: 25000, 10: 8000}[slot]
+	var baseCD int64
+	switch slot {
+	case 0:
+		baseCD = self.FireIntervalMS(a, nowMS)
+	case 1:
+		baseCD = 6000
+	case 2:
+		baseCD = 25000
+	case 10:
+		baseCD = 8000
+	}
 	self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	if slot != 0 {
 		n.passive(a, self, slot, nowMS)
@@ -262,8 +287,8 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		emitSkillReadyScene(a, self, skill, start, dest, 0)
 		self.SyncSpeed(a, nowMS)
 	case 10:
-		if geometry.Dist(start, dest) > 336 {
-			dest = clampDistDest(start, dest, 336)
+		if d := geometry.Dist(start, dest); d > 336 {
+			dest = geometry.PointAt(start, dest, 336.0/d)
 		}
 		hadMotion := self.Motion != nil
 		stoppedBody := self.PrepareDisplacement(a, nowMS, false, false)
@@ -271,7 +296,7 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		if hadMotion && self.Motion == nil {
 			body = ptFromInt(stoppedBody)
 		}
-		dur := self.SetMotion(a, body, dest, 600, 0, 3, nowMS)
+		dur := self.SetMotion(a, body, dest, 600, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		buffID := 365301
 		if enhanced {
@@ -279,13 +304,6 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 		dash := &natsuDash{power: power, generation: self.Generation, enhanced: enhanced, buff: buffID}
 		n.dash = dash
-		applyBuffDur(a, self, self, buffID, dur, nowMS)
-		finalDest := intPoint(dest)
-		if self.Motion != nil {
-			finalDest = intPoint(self.Motion.Dest)
-		}
-		emitMoveScene(a, self, finalDest, 600, 3)
-		self.SyncSpeed(a, nowMS)
 		ownerID := self.ID
 		a.Queue(nowMS+dur, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
@@ -332,10 +350,23 @@ func (n *NatsuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 				applyBuffIDs(ar, cur, cur, dueMS, 365303, 365304, 365305)
 			}
 		})
+		applyBuffDur(a, self, self, buffID, dur, nowMS)
+		finalDest := intPoint(dest)
+		if self.Motion != nil {
+			finalDest = intPoint(self.Motion.Dest)
+		}
+		a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+			Owner:     uint32(self.ID),
+			X:         int16(finalDest.X),
+			Y:         int16(finalDest.Y),
+			Speed:     600,
+			Direction: 8,
+			Kind:      3,
+		})
+		self.SyncSpeed(a, nowMS)
 	case 2:
 		aura := &natsuAura{power: power, generation: self.Generation}
 		aura.end.Set(nowMS + 8000)
-		a.RegisterDeadline(&aura.end)
 		n.aura = aura
 		applyBuffIDs(a, self, self, nowMS, natsuAuraBuffs...)
 		n.emitSlots(a, self, nowMS)

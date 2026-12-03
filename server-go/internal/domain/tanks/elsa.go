@@ -47,6 +47,20 @@ func (e *ElsaBehavior) HandlesSlot0Cast() bool { return true }
 // IsReady reports whether Elsa is in E ready windup or Space channel.
 func (e *ElsaBehavior) IsReady() bool { return e.ready != nil || e.channel != nil }
 
+// ShiftDeadlines shifts active per-cast deadlines on pause/resume (Arena.ShiftAll)
+// without double-shifting e.rNextCharge (which is registered with a.RegisterDeadline).
+func (e *ElsaBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	if e.ready != nil {
+		e.ready.begin.Shift(deltaMS)
+	}
+	if e.channel != nil {
+		e.channel.begin.Shift(deltaMS)
+	}
+}
+
 func (e *ElsaBehavior) syncRSlot(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
@@ -215,7 +229,9 @@ func (e *ElsaBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string
 		e.channel = nil
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 381301))
 		removeBuffIDs(a, self, nowMS, 381303, 381305, 381306, 381307, 381308)
-		e.emitCD(a, self, 2, true)
+		if a.ActiveCaster != self || a.CurrentSlot != 2 || self.ID == 1 {
+			e.emitCD(a, self, 2, true)
+		}
 	}
 	self.SyncSpeed(a, nowMS)
 }
@@ -251,15 +267,34 @@ func (e *ElsaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 	if e.channel != nil {
 		for _, bk := range self.Buffs.Keys() {
 			b, ok := self.Buffs.Get(bk)
-			if !ok || b.End.AtMS <= nowMS || b.TemplateID == 381305 || b.TemplateID == 381308 {
+			if !ok || !b.End.Active || b.End.AtMS <= nowMS || b.TemplateID == 381305 || b.TemplateID == 381308 {
 				continue
 			}
 			row := buffRow(e.cat, b.TemplateID)
-			eff := rowInt(row, "nEffectType", 0)
+			eff := b.EffectType
+			if eff == 0 {
+				eff = rowInt(row, "nEffectType", 0)
+			}
 			mask := rowInt(row, "fEffectValB", 0)
 			if (eff == 35 || eff == 66) && (mask == 0 || (mask&4) != 0) {
 				e.Interrupt(a, self, "silenced", nowMS)
 				break
+			}
+		}
+	}
+	if len(e.hitCaps) > 0 {
+		projs := a.ActiveProjectiles()
+		if len(projs) == 0 {
+			clear(e.hitCaps)
+		} else {
+			live := make(map[uint32]struct{}, len(projs))
+			for _, p := range projs {
+				live[p.ID] = struct{}{}
+			}
+			for id := range e.hitCaps {
+				if _, ok := live[id]; !ok {
+					delete(e.hitCaps, id)
+				}
 			}
 		}
 	}
@@ -308,7 +343,6 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		generation: self.Generation,
 	}
 	cast.begin.Set(nowMS)
-	a.RegisterDeadline(&cast.begin)
 	ownerID := self.ID
 	if slot == 10 {
 		e.rCount--
@@ -328,7 +362,7 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				ar2.RemoveObject(expID, false)
 			})
 			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) {
 					continue
 				}
 				d := geometry.Dist(cast.pos, tgt.PositionAt(dueMS))
@@ -365,7 +399,7 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, 381201, curStart, cast.dest, 0)
 			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 360, 60) {
+				if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 360, 60) {
 					continue
 				}
 				e.hit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "1.88"), dueMS)
@@ -376,10 +410,18 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 					pos := tgt.PositionAt(dueMS)
 					pushDest := aimedPoint(curStart, pos, geometry.Dist(curStart, pos)+216, true)
 					if !tgt.CCImmune(ar, false, dueMS) {
-						tgt.SetMotion(ar, pos, pushDest, 480, 0, 1, dueMS)
+						tgt.SetMotion(ar, pos, pushDest, 480, 8, 1, dueMS)
 						if tgt.Motion != nil {
 							tgt.ForcedUntil.Set(tgt.Motion.End.AtMS)
-							emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 480, 1)
+							destPt := intPoint(tgt.Motion.Dest)
+							ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+								Owner:     uint32(tgt.ID),
+								X:         int16(destPt.X),
+								Y:         int16(destPt.Y),
+								Speed:     480,
+								Direction: 8,
+								Kind:      1,
+							})
 						}
 					}
 					applyBuffIDs(ar, cur, tgt, dueMS, 381203, 381204)
@@ -392,7 +434,7 @@ func (e *ElsaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		applyBuffIDs(a, self, self, nowMS, 381303, 381305, 381306, 381307, 381308)
 		e.queueWave(a, self, cast, 1, nowMS+750)
 	}
-	if a.ActiveCaster != self || slot == 2 {
+	if a.ActiveCaster != self || (slot == 2 && self.ID == 1) {
 		e.emitCD(a, self, slot, slot == 2)
 	}
 	self.SyncSpeed(a, nowMS)
@@ -411,7 +453,7 @@ func (e *ElsaBehavior) queueWave(a *arena.Arena, self *arena.TankActor, cast *el
 			cast.objID = ar.AddObject(381302, cur.Camp, cur.ID, intPoint(cast.pos))
 		}
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(cast.pos, tgt.PositionAt(dueMS)) > 216 {
+			if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) || geometry.Dist(cast.pos, tgt.PositionAt(dueMS)) > 216 {
 				continue
 			}
 			raw := decMulStr(ar.DecCtx, cast.power, "1.77")

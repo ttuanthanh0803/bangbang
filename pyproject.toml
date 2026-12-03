@@ -16,6 +16,8 @@ dev = [
 target-version = "py311"
 line-length = 100
 src = ["server"]
+force-exclude = true
+extend-exclude = [".scratch"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]

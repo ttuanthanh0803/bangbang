@@ -52,12 +52,13 @@ type spiderPull struct {
 // SpiderBehavior implements tank 10000008 (Spider Man).
 type SpiderBehavior struct {
 	arena.BaseBehavior
-	rCount      int
-	rNextCharge arena.Deadline
-	webs        map[uint32]*spiderWeb
-	fields      map[uint32]*spiderField
-	webDots     map[arena.ActorGenKey]*spiderDot
-	dash        *spiderDash
+	rCount       int
+	rNextCharge  arena.Deadline
+	webs         map[uint32]*spiderWeb
+	fields       map[uint32]*spiderField
+	webDots      map[arena.ActorGenKey]*spiderDot
+	dash         *spiderDash
+	inDealEnergy bool
 }
 
 // NewSpiderBehavior constructs a Spider tank behavior.
@@ -82,7 +83,8 @@ func (t *SpiderBehavior) syncRCharge(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for s, sk := range spiderSlots {
+	for _, s := range []int{0, 1, 2, 10} {
+		sk := spiderSlots[s]
 		cs, ok := self.Cooldowns.Get(s)
 		if !ok {
 			cs = &arena.CooldownSlot{Slot: s, SkillID: sk}
@@ -177,7 +179,7 @@ func (t *SpiderBehavior) stepRegen(a *arena.Arena, ownerID, gen int, atMS int64)
 			return
 		}
 		t.stepRegen(ar, ownerID, gen, dueMS+1000)
-		t.resource(ar, cur, rowInt(cur.Stats, "iMpRecover", 5), dueMS)
+		t.resource(ar, cur, rowInt(cur.Stats, "iMpRecover", 10), dueMS)
 	})
 }
 
@@ -232,11 +234,21 @@ func (t *SpiderBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 }
 
 func (t *SpiderBehavior) dealEnergy(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, periodic bool, nowMS int64) {
+	prev := t.inDealEnergy
+	t.inDealEnergy = true
 	out, _ := self.Damage(a, target, raw, arena.DamageOptions{
 		School:   combatmath.SchoolEnergy,
 		Periodic: periodic,
 	}, nowMS)
+	t.inDealEnergy = prev
 	if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive {
+		applyBuffIDs(a, self, self, nowMS, 303121, 303122)
+	}
+}
+
+// OnDamageDealt grants passive penetration/speed stacks (303121/303122) for non-dealEnergy skill damage (e.g. guild skills).
+func (t *SpiderBehavior) OnDamageDealt(a *arena.Arena, self, _ *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	if !t.inDealEnergy && !opts.Basic && out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && self.Alive {
 		applyBuffIDs(a, self, self, nowMS, 303121, 303122)
 	}
 }
@@ -337,7 +349,7 @@ func (t *SpiderBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankAct
 	}
 	for _, item := range ends {
 		origin := item.actor.PositionAt(nowMS)
-		dur := item.actor.SetMotion(a, origin, item.dest, 720, 0, 3, nowMS)
+		dur := item.actor.SetMotion(a, origin, item.dest, 720, 8, 3, nowMS)
 		item.actor.ForcedUntil.Set(nowMS + dur)
 		if item.actor.Behavior != nil {
 			item.actor.Behavior.Interrupt(a, item.actor, "pull", nowMS)
@@ -384,9 +396,14 @@ func (t *SpiderBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	if proj.SkillTemplate != 303401 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
 	var best *arena.TankActor
 	bestF := math.Inf(1)
@@ -402,7 +419,7 @@ func (t *SpiderBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 	}
 	if best != nil {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -511,7 +528,7 @@ func (t *SpiderBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 	case 1:
 		t.resource(a, self, -25, nowMS)
 		dashDest := t.clipped(a, start, geometry.PointAt(start, dest, 360.0/geometry.Dist(start, dest)))
-		dur := self.SetMotion(a, start, dashDest, 720, 0, 3, nowMS)
+		dur := self.SetMotion(a, start, dashDest, 720, 8, 3, nowMS)
 		finalDest := dashDest
 		if self.Motion != nil {
 			finalDest = self.Motion.Dest
@@ -663,7 +680,7 @@ func (t *SpiderBehavior) fieldClock(a *arena.Arena, self *arena.TankActor, tok u
 			t.rNextCharge.Set(t.rNextCharge.AtMS - extra)
 		}
 		t.syncRCharge(self)
-		t.Update(a, self, nowMS)
+		self.Update(a, nowMS)
 		if (nowMS-fld.begin.AtMS)%500 == 0 {
 			t.emitCD(a, self, 1, false, nowMS)
 			t.emitCD(a, self, 10, false, nowMS)

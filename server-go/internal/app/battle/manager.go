@@ -17,6 +17,7 @@ import (
 	"github.com/bangbang/server-go/internal/domain/bots"
 	"github.com/bangbang/server-go/internal/domain/geometry"
 	"github.com/bangbang/server-go/internal/domain/modes"
+	"github.com/bangbang/server-go/internal/domain/tanks"
 	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/protocol"
 )
@@ -344,6 +345,9 @@ func (m *Manager) StartSoloMatch(ctx context.Context, req SoloMatchRequest) (*So
 	})
 	ar.AddActor(player, nowMS)
 	ar.AddActor(bot, nowMS)
+	ar.SetBehaviorFactory(func(tankID int) arena.TankBehavior {
+		return tanks.NewBehavior(tankID, m.catalog)
+	})
 	arena.InstallMapObjects(ar, nowMS)
 	pk := modes.NewPKState(ar, nowMS)
 	managed.pk = pk

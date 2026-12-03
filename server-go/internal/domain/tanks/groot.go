@@ -14,6 +14,12 @@ import (
 
 var grootSlots = map[int]int{0: 416100, 1: 416201, 2: 416301, 10: 416401}
 
+type grootLoanKey struct {
+	sourceGen int
+	targetID  int
+	targetGen int
+}
+
 type grootLoan struct {
 	sourceGen        int
 	base             [4]*apd.Decimal
@@ -33,8 +39,8 @@ type grootDrain struct {
 }
 
 type grootStep struct {
-	endMS int64
-	dist  float64
+	end  arena.Deadline
+	dist float64
 }
 
 type grootMark struct {
@@ -62,14 +68,34 @@ type GrootBehavior struct {
 	passiveReadyAt arena.Deadline
 	drain          *grootDrain
 	fields         map[uint32]*grootField
-	loans          map[arena.ActorGenKey]*grootLoan
+	loans          map[grootLoanKey]*grootLoan
 }
 
 // NewGrootBehavior constructs a Groot tank behavior.
 func NewGrootBehavior() arena.TankBehavior {
 	return &GrootBehavior{
 		fields: make(map[uint32]*grootField),
-		loans:  make(map[arena.ActorGenKey]*grootLoan),
+		loans:  make(map[grootLoanKey]*grootLoan),
+	}
+}
+
+// ShiftDeadlines shifts unregistered per-step movement mark deadlines during Arena.ShiftAll.
+func (t *GrootBehavior) ShiftDeadlines(deltaMS int64) {
+	for _, f := range t.fields {
+		for _, m := range f.marks {
+			for i := range m.steps {
+				m.steps[i].end.Shift(deltaMS)
+			}
+		}
+	}
+}
+
+// Update prunes expired stat loans matching TankActions.update.
+func (t *GrootBehavior) Update(_ *arena.Arena, _ *arena.TankActor, nowMS int64) {
+	for k, l := range t.loans {
+		if l.end.AtMS <= nowMS {
+			delete(t.loans, k)
+		}
 	}
 }
 
@@ -112,42 +138,57 @@ func (t *GrootBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int
 	applyBuffIDs(a, self, self, nowMS, 416101)
 }
 
-func (t *GrootBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decimal {
-	idx := -1
+func grootLoanIndex(statKey string) int {
 	switch statKey {
 	case "iAttack":
-		idx = 0
+		return 0
 	case "iEgAtk":
-		idx = 1
+		return 1
 	case "iArmor":
-		idx = 2
+		return 2
 	case "iEgArmor":
-		idx = 3
+		return 3
+	default:
+		return -1
 	}
-	if idx < 0 {
-		return pycompat.DecimalFromInt(0)
-	}
-	total := pycompat.DecimalFromInt(0)
-	keys := make([]arena.ActorGenKey, 0, len(t.loans))
+}
+
+func (t *GrootBehavior) sortedLoanKeys() []grootLoanKey {
+	keys := make([]grootLoanKey, 0, len(t.loans))
 	for k := range t.loans {
 		keys = append(keys, k)
 	}
-	slices.SortFunc(keys, func(a, b arena.ActorGenKey) int {
-		if a.ID != b.ID {
-			if a.ID < b.ID {
+	slices.SortFunc(keys, func(a, b grootLoanKey) int {
+		if a.sourceGen != b.sourceGen {
+			if a.sourceGen < b.sourceGen {
 				return -1
 			}
 			return 1
 		}
-		if a.Generation < b.Generation {
+		if a.targetID != b.targetID {
+			if a.targetID < b.targetID {
+				return -1
+			}
+			return 1
+		}
+		if a.targetGen < b.targetGen {
 			return -1
 		}
-		if a.Generation > b.Generation {
+		if a.targetGen > b.targetGen {
 			return 1
 		}
 		return 0
 	})
-	for _, k := range keys {
+	return keys
+}
+
+func (t *GrootBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decimal {
+	idx := grootLoanIndex(statKey)
+	if idx < 0 {
+		return pycompat.DecimalFromInt(0)
+	}
+	total := pycompat.DecimalFromInt(0)
+	for _, k := range t.sortedLoanKeys() {
 		l := t.loans[k]
 		if l.end.AtMS <= nowMS || l.values[idx] == nil {
 			continue
@@ -170,37 +211,35 @@ func (t *GrootBehavior) StatLoanDelta(statKey string, nowMS int64) *apd.Decimal 
 }
 
 func (t *GrootBehavior) TargetStatLoanDelta(target *arena.TankActor, statKey string, nowMS int64) *apd.Decimal {
-	idx := -1
-	switch statKey {
-	case "iAttack":
-		idx = 0
-	case "iEgAtk":
-		idx = 1
-	case "iArmor":
-		idx = 2
-	case "iEgArmor":
-		idx = 3
-	}
+	idx := grootLoanIndex(statKey)
 	if idx < 0 || target == nil {
 		return nil
 	}
-	l := t.loans[arena.ActorGenKey{ID: target.ID, Generation: target.Generation}]
-	if l == nil || l.end.AtMS <= nowMS || l.values[idx] == nil {
-		return nil
+	var total *apd.Decimal
+	for _, k := range t.sortedLoanKeys() {
+		if k.targetID != target.ID || k.targetGen != target.Generation {
+			continue
+		}
+		l := t.loans[k]
+		if l == nil || l.end.AtMS <= nowMS || l.values[idx] == nil {
+			continue
+		}
+		reqBuff := l.targetAttackBuff
+		if idx == 2 || idx == 3 {
+			reqBuff = l.targetArmorBuff
+		}
+		if !target.HasBuff(reqBuff, nowMS) {
+			continue
+		}
+		var neg apd.Decimal
+		neg.Neg(l.values[idx])
+		if total == nil {
+			total = &neg
+		} else {
+			total = decAdd(t.decCtx, total, &neg)
+		}
 	}
-	if t.self != nil && l.sourceGen != t.self.Generation {
-		return nil
-	}
-	reqBuff := l.targetAttackBuff
-	if idx == 2 || idx == 3 {
-		reqBuff = l.targetArmorBuff
-	}
-	if !target.HasBuff(reqBuff, nowMS) {
-		return nil
-	}
-	neg := new(apd.Decimal)
-	neg.Neg(l.values[idx])
-	return neg
+	return total
 }
 
 func (t *GrootBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
@@ -249,9 +288,9 @@ func (t *GrootBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 }
 
 func (t *GrootBehavior) borrow(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
-	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
+	key := grootLoanKey{sourceGen: self.Generation, targetID: target.ID, targetGen: target.Generation}
 	old := t.loans[key]
-	continuing := old != nil && old.end.AtMS > nowMS && old.sourceGen == self.Generation && self.HasBuff(416413, nowMS)
+	continuing := old != nil && old.end.AtMS > nowMS && self.HasBuff(416413, nowMS)
 	var base [4]*apd.Decimal
 	stacks := 1
 	if continuing {
@@ -323,11 +362,13 @@ func (t *GrootBehavior) stepMark(a *arena.Arena, ownerID int, field *grootField,
 			return
 		}
 		pos := tgt.PositionAt(dueMS)
-		mark.steps = append(mark.steps, grootStep{endMS: dueMS, dist: geometry.Dist(mark.pos, pos)})
+		var stepDL arena.Deadline
+		stepDL.Set(dueMS)
+		mark.steps = append(mark.steps, grootStep{end: stepDL, dist: geometry.Dist(mark.pos, pos)})
 		kept := mark.steps[:0]
 		total := 0.0
 		for _, s := range mark.steps {
-			if s.endMS > dueMS-2000 {
+			if s.end.AtMS > dueMS-2000 {
 				kept = append(kept, s)
 				total += s.dist
 			}
@@ -436,7 +477,7 @@ func (t *GrootBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	case 2:
 		cdMS = self.SkillCooldown(a, 30000, 2)
 	case 10:
-		cdMS = self.SkillCooldown(a, 5000, 10)
+		cdMS = 5000
 	}
 	self.SetCooldown(slot, skillID, nowMS+cdMS)
 	ownerID := self.ID
@@ -459,6 +500,7 @@ func (t *GrootBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		id := a.NewObjectID(2)
 		proj := &arena.FlightProjectile{
 			ID:               id,
+			Kind:             "bullet",
 			OwnerID:          self.ID,
 			SkillTemplate:    416201,
 			Start:            start,

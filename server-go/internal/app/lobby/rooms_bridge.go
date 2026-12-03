@@ -276,7 +276,7 @@ func (s *Service) buildPeerProfile(ctx context.Context, profileID int64, snap Lo
 			btBrief = b
 			boosterAtk = b.Score
 		}
-		if grp, lvl, buffs, err := economy.GetActiveGuildBuild(ctx, sqlcdb.New(s.pool), profileID); err == nil {
+		if grp, lvl, buffs, err := economy.GetActiveGuildBuild(ctx, sqlcdb.New(s.pool), s.catalog, profileID); err == nil {
 			guildBuffs = buffs
 			commandSkill = uint32((grp << 4) | lvl)
 		}
@@ -1676,7 +1676,7 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 				TankStrength: m.Profile.TankStrength,
 				TankExt:      m.Profile.ExternalID,
 				Loadout:      s.buildPlayerLoadout(context.Background(), m.ProfileID, tankUUID, m.Profile.TankID, m.Profile.MilitaryStar),
-				Guild:        buildGuildBuild(m.Profile.CommandSkill, m.Profile.GuildBuffs),
+				Guild:        s.buildGuildBuild(m.Profile.CommandSkill, m.Profile.GuildBuffs),
 			})
 		}
 		botSpecs := make([]battle.SharedBotSpec, 0, len(res.Room.Bots))
@@ -1695,7 +1695,7 @@ func (s *Service) handleBarrierOpen(roomID uint32, res rooms.BarrierResult) {
 				TankLevel:      b.TankLevel,
 				TankStrength:   b.TankStrength,
 				TankExt:        b.TankExternal,
-				Guild:          buildGuildBuild(b.CommandSkill, b.GuildBuffs),
+				Guild:          s.buildGuildBuild(b.CommandSkill, b.GuildBuffs),
 			})
 		}
 		botAICamps := map[int]string{}
@@ -2400,15 +2400,27 @@ func (s *Service) buildBriefSlices(rd rooms.RoomData) (charBriefs, roomCharBrief
 	return charBriefs, roomCharBriefs
 }
 
-func buildGuildBuild(commandSkill uint32, guildBuffs []uint32) *arena.GuildBuild {
+func (s *Service) buildGuildBuild(commandSkill uint32, guildBuffs []uint32) *arena.GuildBuild {
 	if commandSkill == 0 && len(guildBuffs) == 0 {
 		return nil
 	}
 	slots := make(map[string]arena.GuildSkillItem, 1+len(guildBuffs))
 	if commandSkill > 0 {
+		group := int(commandSkill >> 4)
+		level := int(commandSkill & 0x0F)
+		skillID := 0
+		if s != nil && s.catalog != nil && group > 0 && level > 0 {
+			if row, err := s.catalog.TableRowRef("GuildSkillTemplate_table.xml", map[string]string{
+				"nGuildSkillId": strconv.Itoa(group),
+				"nLevel":        strconv.Itoa(level),
+			}); err == nil {
+				skillID, _ = strconv.Atoi(row["nSkillTpltPvpId"])
+			}
+		}
 		slots["1"] = arena.GuildSkillItem{
-			Group: int(commandSkill >> 4),
-			Level: int(commandSkill & 0x0F),
+			Group: group,
+			Level: level,
+			Skill: skillID,
 		}
 	}
 	for idx, buffID := range guildBuffs {

@@ -249,7 +249,7 @@ func (t *AngelBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	}
 	start := ptFromInt(req.Start)
 	dest := ptFromInt(req.Dest)
-	if !a.Map.Inside(dest) || ((slot == 0 || slot == 10) && start == dest) || (slot == 1 && t.fallen && start == dest) {
+	if ((slot == 0 || slot == 10) && start == dest) || (slot == 1 && t.fallen && start == dest) {
 		return false
 	}
 	skill := t.skill(slot)

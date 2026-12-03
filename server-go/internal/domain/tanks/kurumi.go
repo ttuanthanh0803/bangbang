@@ -18,6 +18,7 @@ type kurumiReady struct {
 
 type kurumiCloneBehavior struct {
 	arena.BaseBehavior
+	selfID         int
 	ownerID        int
 	ownerGen       int
 	host           *KurumiBehavior
@@ -27,18 +28,35 @@ type kurumiCloneBehavior struct {
 	passiveReadyAt arena.Deadline
 }
 
+func kurumiCloneDec(d *apd.Decimal) *apd.Decimal {
+	if d == nil {
+		return nil
+	}
+	var out apd.Decimal
+	out.Set(d)
+	return &out
+}
+
+func (c *kurumiCloneBehavior) TauntMobile() bool {
+	return true
+}
+
 func (c *kurumiCloneBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	c.selfID = self.ID
+	self.NPCTemplateID = 370402
 	a.RegisterDeadline(&c.passiveReadyAt)
 	if c.stats != nil {
 		self.Stats = c.stats
+		self.LastSpeed = int64(rowInt(c.stats, "iSpeed", 150))
+		self.LastInterval = int64(rowInt(c.stats, "iFireInterv", 1000))
 	}
 	if c.maxHP != nil {
-		self.MaxHP = c.maxHP
+		self.MaxHP = kurumiCloneDec(c.maxHP)
 	}
 	if c.hp != nil {
-		self.HP = c.hp
+		self.HP = kurumiCloneDec(c.hp)
 		if self.HP.Cmp(self.MaxHP) > 0 {
-			self.HP = self.MaxHP
+			self.HP = kurumiCloneDec(self.MaxHP)
 		}
 	}
 	for _, s := range []int{0, 1, 2, 10} {
@@ -79,7 +97,18 @@ func (c *kurumiCloneBehavior) LimitHit(a *arena.Arena, _ *arena.TankActor, amoun
 func (c *kurumiCloneBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, nowMS int64) {
 	pos := self.PositionAt(nowMS)
 	power := self.CombatStat(a, "iAttack", nowMS)
-	emitSkillScene(a, self, 370411, pos, pos, 0)
+	sPos := intPoint(pos)
+	// EffectLayer resolves live caster; emit explosion visual before HP=0 / removal.
+	a.EmitPacket(arena.EncodeSceneUpdate(arena.SceneUpdate{
+		Skills: []arena.SkillEvent{{
+			Owner:   uint32(self.ID),
+			SkillID: 370411,
+			SX:      int16(sPos.X),
+			SY:      int16(sPos.Y),
+			DX:      int16(sPos.X),
+			DY:      int16(sPos.Y),
+		}},
+	}))
 	cloneID := self.ID
 	a.Queue(nowMS, func(ar *arena.Arena, dueMS int64) {
 		cl, ok := ar.Actor(cloneID)
@@ -91,6 +120,59 @@ func (c *kurumiCloneBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, 
 		}
 	})
 	a.QueueSceneUpdate().Removed = append(a.QueueSceneUpdate().Removed, uint32(self.ID))
+}
+
+func kurumiCloneObservable(ar *arena.Arena, cand *arena.TankActor, pos geometry.Point, dist float64, nowMS int64) bool {
+	maxR := 960.0
+	if ar.MapID == 40 {
+		maxR = 600.0
+	}
+	if dist > maxR {
+		return false
+	}
+	types := cand.BuffTypes(ar, nowMS)
+	_, inv := types[26]
+	_, rev := types[32]
+	if inv && !rev {
+		return false
+	}
+	var exclude []geometry.Rect
+	if mr, ok := cand.Behavior.(arena.MapActorRect); ok {
+		if rect, hasRect := mr.CollisionRect(); hasRect {
+			exclude = []geometry.Rect{rect}
+		}
+	}
+	_, blocked := ar.Map.WallContact(pos, cand.PositionAt(nowMS), 0, exclude, false)
+	return !blocked
+}
+
+func (c *kurumiCloneBehavior) TauntAttack(a *arena.Arena, target *arena.TankActor, nowMS int64) {
+	self, ok := a.Actor(c.selfID)
+	if !ok || target == nil || !self.Alive || !target.Alive || target.IsUntargetable(a, nowMS) ||
+		self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, 0, nowMS) ||
+		(c.passiveReadyAt.Active && nowMS < c.passiveReadyAt.AtMS) {
+		return
+	}
+	pos := self.PositionAt(nowMS)
+	dest := target.PositionAt(nowMS)
+	if geometry.Dist(pos, dest) > 432 {
+		return
+	}
+	c.passiveReadyAt.Set(nowMS + self.FireIntervalMS(a, nowMS))
+	if c.host != nil && c.host.basicID(self, nowMS) == 370211 {
+		c.host.beam(a, self, pos, dest, 370211, nowMS)
+		return
+	}
+	if pos != dest {
+		self.Shoot(a, dest, arena.ShootOptions{
+			SkillTemplate:   370100,
+			School:          combatmath.SchoolPhysical,
+			Basic:           true,
+			Raw:             decMulStr(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), "1.5"),
+			Start:           &pos,
+			SpeedMultiplier: 1.5,
+		}, nowMS)
+	}
 }
 
 func (c *kurumiCloneBehavior) stepAI(a *arena.Arena, cloneID int, atMS int64) {
@@ -107,8 +189,11 @@ func (c *kurumiCloneBehavior) stepAI(a *arena.Arena, cloneID int, atMS int64) {
 			if !cand.Alive || cand.Camp == cl.Camp || cand.IsUntargetable(ar, dueMS) {
 				continue
 			}
+			if cand.IsMapObject && !cand.IsMapTurret && !cand.IsBase {
+				continue
+			}
 			d := geometry.Dist(pos, cand.PositionAt(dueMS))
-			if d > 960 || !ar.TeamVisible(cl, cand, dueMS) {
+			if d > 960 || (!kurumiCloneObservable(ar, cand, pos, d, dueMS) && !ar.TeamVisible(cl, cand, dueMS)) {
 				continue
 			}
 			if best == nil || d < bestD || (d == bestD && cand.ID < best.ID) {
@@ -121,32 +206,34 @@ func (c *kurumiCloneBehavior) stepAI(a *arena.Arena, cloneID int, atMS int64) {
 				spd := cl.Speed(ar, dueMS)
 				if spd > 0 {
 					end := aimedPoint(pos, best.PositionAt(dueMS), bestD-432, false)
-					cl.SetMotion(ar, pos, end, spd, 0, 3, dueMS)
+					cl.SetMotion(ar, pos, end, spd, 8, 3, dueMS)
 					if cl.Motion != nil {
-						emitMoveScene(ar, cl, intPoint(cl.Motion.Dest), int16(spd), 3)
+						mDest := intPoint(cl.Motion.Dest)
+						ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+							Owner:     uint32(cl.ID),
+							X:         int16(mDest.X),
+							Y:         int16(mDest.Y),
+							Speed:     int16(spd),
+							Direction: 8,
+							Kind:      3,
+						})
 					}
 				}
 			}
 		} else if cl.Motion != nil && (!cl.ForcedUntil.Active || dueMS >= cl.ForcedUntil.AtMS) {
 			cl.Position = intPoint(pos)
 			cl.Motion = nil
-			emitMoveScene(ar, cl, cl.Position, 0, 5)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(cl.ID),
+				X:         int16(cl.Position.X),
+				Y:         int16(cl.Position.Y),
+				Speed:     0,
+				Direction: 8,
+				Kind:      5,
+			})
 		}
 		if best != nil && bestD <= 432 && !cl.Blocked(ar, "attack", dueMS) && !cl.SkillSealed(ar, 0, dueMS) && (!c.passiveReadyAt.Active || dueMS >= c.passiveReadyAt.AtMS) {
-			c.passiveReadyAt.Set(dueMS + cl.FireIntervalMS(ar, dueMS))
-			dest := best.PositionAt(dueMS)
-			if c.host != nil && c.host.basicID(cl, dueMS) == 370211 {
-				c.host.beam(ar, cl, pos, dest, 370211, dueMS)
-			} else if pos != dest {
-				cl.Shoot(ar, dest, arena.ShootOptions{
-					SkillTemplate:   370100,
-					School:          combatmath.SchoolPhysical,
-					Basic:           true,
-					Raw:             decMulStr(ar.DecCtx, cl.CombatStat(ar, "iAttack", dueMS), "1.5"),
-					Start:           &pos,
-					SpeedMultiplier: 1.5,
-				}, dueMS)
-			}
+			c.TauntAttack(ar, best, dueMS)
 		}
 	})
 }
@@ -196,7 +283,8 @@ func (t *KurumiBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range kurumiSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := kurumiSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -363,16 +451,19 @@ func (t *KurumiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	a.Queue(nowMS+3000, func(ar *arena.Arena, _ int64) {
 		ar.RemoveObject(vis, true)
 	})
-	t.stepField(a, self.ID, id, pos, nowMS+3000, nowMS)
+	fieldEnd := &arena.Deadline{}
+	fieldEnd.Set(nowMS + 3000)
+	a.RegisterDeadline(fieldEnd)
+	t.stepField(a, self.ID, id, pos, fieldEnd, nowMS)
 	for _, tgt := range areaEnemyTargets(a, self, pos, 192, nowMS) {
 		applyBuffIDs(a, self, tgt, nowMS, 370306)
 	}
 	return true
 }
 
-func (t *KurumiBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos geometry.Point, endMS, atMS int64) {
+func (t *KurumiBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos geometry.Point, fieldEnd *arena.Deadline, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
-		if dueMS >= endMS {
+		if dueMS >= fieldEnd.AtMS {
 			ar.RemoveObject(id, false)
 			return
 		}
@@ -382,7 +473,7 @@ func (t *KurumiBehavior) stepField(a *arena.Arena, ownerID int, id uint32, pos g
 				applyBuffIDs(ar, cur, tgt, dueMS, 370302, 370303, 370304, 370308)
 			}
 		}
-		t.stepField(ar, ownerID, id, pos, endMS, min64(dueMS+150, endMS))
+		t.stepField(ar, ownerID, id, pos, fieldEnd, min64(dueMS+150, fieldEnd.AtMS))
 	})
 }
 
@@ -448,10 +539,18 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			applyBuffIDs(a, self, self, nowMS, 370203)
 		}
 		applyBuffIDs(a, self, self, nowMS, 370202, 370231)
-		dur := self.SetMotion(a, body, intended, 960, 0, 4, nowMS)
+		dur := self.SetMotion(a, body, intended, 960, 8, 4, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		if self.Motion != nil {
-			emitMoveScene(a, self, intPoint(self.Motion.Dest), 960, 4)
+			mDest := intPoint(self.Motion.Dest)
+			a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(self.ID),
+				X:         int16(mDest.X),
+				Y:         int16(mDest.Y),
+				Speed:     960,
+				Direction: 8,
+				Kind:      4,
+			})
 		}
 		for _, cl := range a.ActorsInOrder() {
 			if cl.Alive {
@@ -482,8 +581,8 @@ func (t *KurumiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		stats["iSpeed"] = "150"
 		stats["iFireInterv"] = "1000"
 		stats["nFireRange"] = "432"
-		maxHPSnap := self.MaxHP
-		hpSnap := self.HP
+		maxHPSnap := kurumiCloneDec(self.MaxHP)
+		hpSnap := kurumiCloneDec(self.HP)
 		gen := self.Generation
 		a.Queue(nowMS+500, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)

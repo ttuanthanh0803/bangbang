@@ -53,7 +53,8 @@ func (t *HulkBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range hulkSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := hulkSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -69,8 +70,8 @@ func (t *HulkBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 
 func (t *HulkBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	t.syncCooldownSlots(self)
-	applyBuffIDs(a, self, self, nowMS, 308101, 308102)
 	t.stepRegen(a, self.ID, self.Generation, nowMS+3000)
+	applyBuffIDs(a, self, self, nowMS, 308101, 308102)
 }
 
 func (t *HulkBehavior) stepRegen(a *arena.Arena, ownerID, gen int, atMS int64) {
@@ -85,7 +86,7 @@ func (t *HulkBehavior) stepRegen(a *arena.Arena, ownerID, gen int, atMS int64) {
 }
 
 func (t *HulkBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr int, nowMS int64) *apd.Decimal {
-	if attr == 21 && self.HasBuff(308102, nowMS) {
+	if attr == 21 && self.HasBuff(308102, nowMS) && self.MaxHP != nil && self.MaxHP.Sign() > 0 {
 		ratio := new(apd.Decimal)
 		_ = a.DecCtx.Quo(ratio, decSub(a.DecCtx, self.MaxHP, self.HP), self.MaxHP)
 		return decMulStr(a.DecCtx, ratio, "0.5")
@@ -120,7 +121,14 @@ func (t *HulkBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string
 	a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), 308501))
 	a.RemoveObject(cast.warning, false)
 	removeBuffIDs(a, self, nowMS, 308502)
-	emitMoveScene(a, self, self.Position, 0, 5)
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(self.Position.X),
+		Y:         int16(self.Position.Y),
+		Speed:     0,
+		Direction: 8,
+		Kind:      5,
+	})
 	self.SyncSpeed(a, nowMS)
 }
 
@@ -197,13 +205,20 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 			if spd < 1 {
 				spd = 1
 			}
-			dur := cur.SetMotion(ar, curStart, finalDest, spd, 0, 4, dueMS)
+			dur := cur.SetMotion(ar, curStart, finalDest, spd, 8, 4, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
 			if cur.Motion != nil {
 				emitSkillScene(ar, cur, 308501, curStart, cur.Motion.Dest, 0)
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), int16(spd), 4)
+				destPt := intPoint(cur.Motion.Dest)
+				ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+					Owner:     uint32(cur.ID),
+					X:         int16(destPt.X),
+					Y:         int16(destPt.Y),
+					Speed:     int16(spd),
+					Direction: 8,
+					Kind:      4,
+				})
 			}
-			applyBuffDur(ar, cur, cur, 308502, dur, dueMS)
 			ar.Queue(dueMS+dur, func(a2 *arena.Arena, landMS int64) {
 				c2, ok2 := a2.Actor(ownerID)
 				if !ok2 || t.jump != cast || !c2.Alive {
@@ -228,6 +243,7 @@ func (t *HulkBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				removeBuffIDs(a2, c2, landMS, 308502)
 				c2.SyncSpeed(a2, landMS)
 			})
+			applyBuffDur(ar, cur, cur, 308502, dur, dueMS)
 		})
 		emitSkillReadyScene(a, self, 308501, start, jumpDest, 0)
 		self.SyncSpeed(a, nowMS)

@@ -37,6 +37,7 @@ type zoroCast struct {
 // ZoroBehavior implements tank 10000077 (Zoro).
 type ZoroBehavior struct {
 	arena.BaseBehavior
+	borrowed        bool
 	ready           *zoroCast
 	spaceCount      int
 	spaceNextCharge arena.Deadline
@@ -51,6 +52,11 @@ func NewZoroBehavior() arena.TankBehavior {
 		spaceCount: 3,
 		marks:      make(map[int]*zoroMark),
 	}
+}
+
+// SetBorrowedMode isolates Kakashi's borrowed E from Zoro's passive Oni mark (_mark).
+func (t *ZoroBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
 }
 
 func (t *ZoroBehavior) HandlesSlot0Cast() bool { return true }
@@ -105,6 +111,9 @@ func (t *ZoroBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int6
 }
 
 func (t *ZoroBehavior) applyMark(a *arena.Arena, self, target *arena.TankActor, gen int, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	applyBuffIDs(a, self, target, nowMS, 351111, 351112, 351113)
 	if target.HasBuff(351112, nowMS) && target.BuffSource(351112) == self.ID {
 		mk := &zoroMark{
@@ -192,10 +201,24 @@ func (t *ZoroBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj 
 	return false
 }
 
-// AbsorbProjectile implements arena.ProjectileAbsorber for Zoro's Space reflect buff (351401).
+// AbsorbProjectile implements arena.ProjectileAbsorber for Zoro's R reflect buff (351401).
 func (t *ZoroBehavior) AbsorbProjectile(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, start, end geometry.Point, prevMS, nowMS int64) bool {
 	if !self.HasBuff(351401, nowMS) || self.IsUntargetable(a, nowMS) {
 		return false
+	}
+	if proj.TargetID != 0 && proj.TargetID != self.ID {
+		return false
+	}
+	selfKey := arena.ActorGenKey{ID: self.ID, Generation: self.Generation}
+	for _, k := range proj.HitsGen {
+		if k == selfKey {
+			return false
+		}
+	}
+	if proj.SharedHits != nil {
+		if _, ok := proj.SharedHits[selfKey]; ok {
+			return false
+		}
 	}
 	hitFrac, hit := arena.ActorContact(start, end, self, prevMS, nowMS, geometry.TankContactRadius)
 	if !hit {
@@ -295,6 +318,9 @@ func (t *ZoroBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64
 				t.spaceNextCharge.Clear()
 			}
 		}
+		if t.spaceCount >= 3 {
+			t.spaceNextCharge.Clear()
+		}
 		t.syncSpaceCharge(self)
 		t.emitCD(a, self, 2)
 	}
@@ -385,7 +411,7 @@ func (t *ZoroBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 	ownerID := self.ID
 	a.Queue(nowMS+50, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
-		if !ok || t.ready != cast || !cur.Alive {
+		if !ok || t.ready != cast || !cur.Alive || cur.Generation != cast.generation {
 			return
 		}
 		t.ready = nil
@@ -394,7 +420,7 @@ func (t *ZoroBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 		emitMoveScene(ar, cur, cur.Position, 0, 5)
 		emitSkillScene(ar, cur, 351201, cast.start, ptFromInt(cur.Position), 0)
 		maxLen := math.Min(432.0, geometry.Dist(cast.start, ptFromInt(cur.Position)))
-		for _, tgt := range stripEnemyTargets(ar, cur, cast.start, ptFromInt(cur.Position), maxLen, 96, dueMS) {
+		for _, tgt := range inStripEnemyTargets(ar, cur, cast.start, ptFromInt(cur.Position), maxLen, 96, dueMS) {
 			applyBuffIDs(ar, cur, tgt, dueMS, 351202)
 			t.applyMark(ar, cur, tgt, cast.generation, dueMS)
 			dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.07"), combatmath.SchoolPhysical, 351201, dueMS)

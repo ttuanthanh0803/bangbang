@@ -584,13 +584,13 @@ func TestAquamanDeathRespawnShiftAllAndBorrowedE(t *testing.T) {
 	fc.Advance(time.Duration(pauseDelta) * time.Millisecond)
 	shiftedNow := fc.Now().UnixMilli() // t0 + 100 + 10000
 
-	// Advance +750ms after Space start -> early release works at shiftedNow+750 (exact 750ms elapsed!).
+	// Advance +750ms after Space start -> early release works at shiftedNow+750 (exact 750ms elapsed -> ratio=0.25 -> p2.HP=2265.328).
 	aquamanAdvanceTo(ar, fc, shiftedNow+750)
 	ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
 		SceneID: ar.SceneID, Slot: 2, DX: 444, DY: 612,
 	}), shiftedNow+750)
-	if p1.Behavior.(interface{ IsReady() bool }).IsReady() || p2.HP.Cmp(p2.MaxHP) == 0 {
-		t.Fatalf("expected early Space release to fire after ShiftAll(+10s): ready=%v p2HP=%s", p1.Behavior.(interface{ IsReady() bool }).IsReady(), p2.HP.String())
+	if p1.Behavior.(interface{ IsReady() bool }).IsReady() || p2.HP.String() != "2265.328" {
+		t.Fatalf("expected early Space release at shiftedNow+750ms (ratio=0.25): ready=%v p2HP=%s (want 2265.328)", p1.Behavior.(interface{ IsReady() bool }).IsReady(), p2.HP.String())
 	}
 
 	// Start Space charge again and kill Aquaman to test Interrupt on death + Respawn.
@@ -646,5 +646,140 @@ func TestAquamanDeathRespawnShiftAllAndBorrowedE(t *testing.T) {
 	}
 	if !k1.HasBuff(385202, tB+20) {
 		t.Fatal("expected Kakashi borrowed Aquaman E to apply 385202 dash absorb buff")
+	}
+}
+
+func TestAquamanEdgeCasesAndOracleParity(t *testing.T) {
+	// 1. Q dash is NOT interrupted by root (nEffectType=36): Motion stops, but 385202 dash state stays active and aqua_land still fires.
+	ar, fc, p1, p2 := setupAquamanArena(t, geometry.IntPoint{X: 444, Y: 612}, geometry.IntPoint{X: 550, Y: 612}, 10000019)
+	t0 := fc.Now().UnixMilli() + 20
+	aquamanAdvanceTo(ar, fc, t0)
+	ar.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 900, DY: 612,
+	}), t0)
+	aquamanAdvanceTo(ar, fc, t0+100)
+	p1.ApplyBuff(ar, arena.BuffSpec{TemplateID: 385112, SourceID: p2.ID}, t0+100)
+	if !p1.HasBuff(385202, t0+100) {
+		t.Fatal("root (EffectType=36) must not interrupt Aquaman Q dash state (385202)")
+	}
+	aquamanAdvanceTo(ar, fc, t0+500)
+	if p2.HP.Cmp(p2.MaxHP) == 0 {
+		t.Fatalf("rooted Q dash must still execute aqua_land at +500ms, p2.HP=%s", p2.HP.String())
+	}
+
+	// Silence (50349, EffectType=35, harmful) MUST interrupt Q dash and cancel aqua_land.
+	arSil, fcSil, s1, s2 := setupAquamanArena(t, geometry.IntPoint{X: 444, Y: 612}, geometry.IntPoint{X: 900, Y: 612}, 10000019)
+	tSil := fcSil.Now().UnixMilli() + 20
+	aquamanAdvanceTo(arSil, fcSil, tSil)
+	arSil.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arSil.SceneID, Slot: 1, DX: 900, DY: 612,
+	}), tSil)
+	aquamanAdvanceTo(arSil, fcSil, tSil+120)
+	s1.ApplyBuff(arSil, arena.BuffSpec{TemplateID: 50349, SourceID: s2.ID}, tSil+120)
+	if s1.HasBuff(385202, tSil+120) || s1.Motion != nil {
+		t.Fatalf("silence (EffectType=35) must interrupt Aquaman Q dash: has385202=%v motion=%+v", s1.HasBuff(385202, tSil+120), s1.Motion)
+	}
+	aquamanAdvanceTo(arSil, fcSil, tSil+600)
+	if s2.HP.Cmp(s2.MaxHP) != 0 {
+		t.Fatalf("silenced Q dash must not trigger aqua_land damage, s2.HP=%s", s2.HP.String())
+	}
+
+	// 2. Q dash absorbs only bullets that reach Aquaman before hitting an earlier enemy.
+	arAbs, fcAbs, _, shooter := setupAquamanArena(t, geometry.IntPoint{X: 700, Y: 612}, geometry.IntPoint{X: 444, Y: 612}, 10000019)
+	sAlly, _ := loadCatalogForTanks(t).TankStats(10000019, 5, 0)
+	frontTarget := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "AllyTank", TankID: 10000019, TankLevel: 5,
+		Camp: 1, Position: geometry.IntPoint{X: 540, Y: 612},
+		Stats: sAlly, Behavior: tanks.NewBehavior(10000019, loadCatalogForTanks(t)),
+	})
+	arAbs.AddActor(frontTarget, fcAbs.Now().UnixMilli())
+	tAbs := fcAbs.Now().UnixMilli() + 20
+	aquamanAdvanceTo(arAbs, fcAbs, tAbs)
+	// Start Aquaman Q dash near x=700..1180 so dash is active, then enemy shoots from x=444 -> x=700 across AllyTank at x=540.
+	arAbs.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arAbs.SceneID, Slot: 1, DX: 1180, DY: 612,
+	}), tAbs)
+	arAbs.HandleInput(2, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+		SceneID: arAbs.SceneID, SX: 444, SY: 612, DX: 700, DY: 612,
+	}), tAbs)
+	aquamanAdvanceTo(arAbs, fcAbs, tAbs+500)
+	if frontTarget.HP.Cmp(frontTarget.MaxHP) == 0 {
+		t.Fatalf("expected bullet to hit closer AllyTank (x=540) instead of being absorbed by Aquaman behind (x=700+); frontTarget.HP=%s", frontTarget.HP.String())
+	}
+	_ = shooter
+
+	// 3. R miss starts immediate 8000ms cooldown with no rWindow; R multi-target hit heals twice & applies 0.9*0.9 CDR.
+	arR, fcR, r1, r2 := setupAquamanArena(t, geometry.IntPoint{X: 444, Y: 612}, geometry.IntPoint{X: 540, Y: 612}, 10000019)
+	sR3, _ := loadCatalogForTanks(t).TankStats(10000019, 5, 0)
+	r3 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "EnemyCCImmune", TankID: 10000019, TankLevel: 5,
+		Camp: 2, Position: geometry.IntPoint{X: 540, Y: 620},
+		Stats: sR3, Behavior: tanks.NewBehavior(10000019, loadCatalogForTanks(t)),
+	})
+	arR.AddActor(r3, fcR.Now().UnixMilli())
+	tR := fcR.Now().UnixMilli() + 20
+	aquamanAdvanceTo(arR, fcR, tR)
+	// Miss R (aim opposite direction -X).
+	arR.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arR.SceneID, Slot: 10, DX: 300, DY: 612,
+	}), tR)
+	if gotCD := r1.CooldownEnd(10) - tR; gotCD != 8000 {
+		t.Fatalf("missed R cooldown = %d, want 8000", gotCD)
+	}
+	if r1.HasBuff(385402, tR) || r1.HasBuff(385408, tR) {
+		t.Fatal("missed R must not open rWindow buffs 385402/385408")
+	}
+	// Reset for 2-target R stage 1 oracle check.
+	tR2 := tR + 9000
+	aquamanAdvanceTo(arR, fcR, tR2)
+	r1.Position = geometry.IntPoint{X: 444, Y: 612}
+	r1.Motion = nil
+	r1.HP = pycompat.MustDecimal("3000")
+	r1.MP = 50
+	r1.SetCooldown(1, 385201, tR2+8000)
+	r1.SetCooldown(2, 385301, tR2+15000)
+	// Give r3 CC immunity (311313) so r2 is pushed 36px while r3 stays unpushed.
+	r3.ApplyBuff(arR, arena.BuffSpec{TemplateID: 311313, SourceID: r3.ID, DurationMS: 2000, HasDuration: true}, tR2)
+	arR.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arR.SceneID, TargetID: 2, Slot: 10, DX: 540, DY: 612,
+	}), tR2)
+	if r1.HP.String() != "3120.315" || r1.MP != 40 {
+		t.Fatalf("2-target R stage 1: p1.HP=%s (want 3120.315) p1.MP=%d (want 40)", r1.HP.String(), r1.MP)
+	}
+	if r1.CooldownEnd(1)-tR2 != 6480 || r1.CooldownEnd(2)-tR2 != 12150 {
+		t.Fatalf("2-target R stage 1 CDR: cd1=%d (want 6480) cd2=%d (want 12150)", r1.CooldownEnd(1)-tR2, r1.CooldownEnd(2)-tR2)
+	}
+	if r2.Position.X != 576 || r2.Position.Y != 612 {
+		t.Fatalf("R stage 1 push on non-immune target: pos=%+v, want (576,612)", r2.Position)
+	}
+	if r3.Position.X != 540 || r3.Position.Y != 620 {
+		t.Fatalf("R stage 1 must not push CC-immune target: pos=%+v, want (540,620)", r3.Position)
+	}
+
+	// 4. In-flight 385111 bullet when Aquaman dies before impact: applies 385112 root to target, suppresses heal & MP gain.
+	arF, fcF, f1, f2 := setupAquamanArena(t, geometry.IntPoint{X: 444, Y: 612}, geometry.IntPoint{X: 780, Y: 612}, 10000019)
+	tF := fcF.Now().UnixMilli() + 20
+	aquamanAdvanceTo(arF, fcF, tF)
+	for i := 0; i < 2; i++ {
+		tShot := fcF.Now().UnixMilli() + 1000
+		aquamanAdvanceTo(arF, fcF, tShot)
+		arF.HandleInput(1, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+			SceneID: arF.SceneID, SX: 444, SY: 612, DX: 444, DY: 500,
+		}), tShot)
+	}
+	tThird := fcF.Now().UnixMilli() + 1000
+	aquamanAdvanceTo(arF, fcF, tThird)
+	f1.MP = 30
+	arF.HandleInput(1, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+		SceneID: arF.SceneID, SX: 444, SY: 612, DX: 780, DY: 612,
+	}), tThird)
+	// Kill f1 immediately after firing 385111 (bullet reaches f2 around +490ms).
+	f2.Damage(arF, f1, pycompat.MustDecimal("99999"), arena.DamageOptions{School: "true"}, tThird+20)
+	aquamanAdvanceTo(arF, fcF, tThird+560)
+	if !f2.HasBuff(385112, tThird+560) {
+		t.Fatal("expected in-flight 385111 to apply 385112 root even after Aquaman died")
+	}
+	if f1.MP != 30 {
+		t.Fatalf("dead Aquaman must not gain +5 MP from in-flight bullet, got MP=%d", f1.MP)
 	}
 }

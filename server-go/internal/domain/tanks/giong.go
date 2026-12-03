@@ -3,6 +3,7 @@ package tanks
 import (
 	"fmt"
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -13,6 +14,8 @@ import (
 )
 
 var giongSlots = map[int]int{0: 317100, 1: 317201, 2: 317301, 10: 317401}
+
+var giongSlotOrder = [...]int{0, 1, 2, 10}
 
 type giongCast struct {
 	slot             int
@@ -57,7 +60,8 @@ func (t *GiongBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range giongSlots {
+	for _, slot := range giongSlotOrder {
+		skillID := giongSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -74,6 +78,7 @@ func (t *GiongBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) 
 func (t *GiongBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	t.shotCount = 0
 	t.enhancedCount = 0
+	t.ready = nil
 	t.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 317101)
 }
@@ -96,12 +101,12 @@ func (t *GiongBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ strin
 }
 
 func (t *GiongBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
-	if target != nil && t.ready != nil && t.ready.targetID == target.ID {
+	if target != nil && t.ready != nil && t.ready.targetID != 0 && t.ready.targetID == target.ID {
 		t.Interrupt(a, self, "target_death", nowMS)
 	}
 }
 
-func (t *GiongBehavior) bamboo(a *arena.Arena, self *arena.TankActor, pos geometry.Point, power *apd.Decimal, primary *arena.TankActor, nowMS int64) {
+func (t *GiongBehavior) bamboo(a *arena.Arena, self *arena.TankActor, pos geometry.Point, power *apd.Decimal, primary *arena.TankActor, skillID int, nowMS int64) {
 	for _, tgt := range a.ActorsInOrder() {
 		if !tgt.Alive || tgt.Camp == self.Camp {
 			continue
@@ -115,7 +120,7 @@ func (t *GiongBehavior) bamboo(a *arena.Arena, self *arena.TankActor, pos geomet
 			ratio := decSub(a.DecCtx, pycompat.MustDecimal("2.5"), step)
 			_, _ = self.Damage(a, tgt, decMul(a.DecCtx, power, ratio), arena.DamageOptions{
 				School:  combatmath.SchoolPhysical,
-				SkillID: 317102,
+				SkillID: skillID,
 				Basic:   true,
 			}, nowMS)
 		}
@@ -147,6 +152,21 @@ func (t *GiongBehavior) spaceBlast(a *arena.Arena, self *arena.TankActor, proj *
 	}
 }
 
+func giongFlightSegment(proj *arena.FlightProjectile, homingTarget *arena.TankActor, atMS int64) (start, end, dest geometry.Point) {
+	if proj.SkillTemplate == 317301 {
+		start = proj.Pos
+		dest = homingTarget.PositionAt(atMS)
+		dist := math.Max(1, geometry.Dist(start, dest))
+		frac := math.Min(1.0, proj.Speed*float64(atMS-proj.Previous.AtMS)/1000.0/dist)
+		end = geometry.PointAt(start, dest, frac)
+		return start, end, dest
+	}
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
+	start = geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
+	end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(atMS-proj.Begin.AtMS)/total))
+	return start, end, geometry.Point{}
+}
+
 func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) bool {
 	switch proj.SkillTemplate {
 	case 317100, 317102, 317201, 317301, 317401:
@@ -154,7 +174,7 @@ func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		return false
 	}
 	homing := proj.SkillTemplate == 317301
-	var start, end geometry.Point
+	var homingTarget *arena.TankActor
 	if homing {
 		tgt, ok := a.Actor(proj.TargetID)
 		if !ok || !tgt.Alive || tgt.Generation != proj.TargetGeneration {
@@ -162,20 +182,27 @@ func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
-		start = proj.Pos
-		dest := tgt.PositionAt(nowMS)
-		dist := math.Max(1, geometry.Dist(start, dest))
-		frac := math.Min(1.0, proj.Speed*float64(nowMS-proj.Previous.AtMS)/1000.0/dist)
-		end = geometry.PointAt(start, dest, frac)
-		if dest != proj.End {
-			sp, dp := intPoint(start), intPoint(dest)
-			a.EmitPacket(arena.EncodeRetarget(proj.ID, int16(sp.X), int16(sp.Y), int16(dp.X), int16(dp.Y)))
-			proj.End = dest
+		homingTarget = tgt
+	}
+	start, end, dest := giongFlightSegment(proj, homingTarget, nowMS)
+	stepMS := nowMS
+	waterBlocked := false
+	if water := a.WaterWallRects(nowMS); len(water) > 0 {
+		if wh, ok := geometry.RectContact(start, end, water, 0); ok {
+			waterBlocked = true
+			stepMS = max64(proj.Previous.AtMS, min64(proj.Finish.AtMS-1, proj.Previous.AtMS+int64(math.Floor(float64(nowMS-proj.Previous.AtMS)*wh))))
+			start, end, dest = giongFlightSegment(proj, homingTarget, stepMS)
 		}
-	} else {
-		total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
-		start = geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
-		end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	}
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, stepMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
+	if homing && dest != proj.End {
+		sp, dp := intPoint(start), intPoint(dest)
+		a.EmitPacket(arena.EncodeRetarget(proj.ID, int16(sp.X), int16(sp.Y), int16(dp.X), int16(dp.Y)))
+		proj.End = dest
 	}
 	rad := 36.0
 	if proj.SkillTemplate == 317201 {
@@ -187,50 +214,52 @@ func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 	}
 	var contacts []contact
 	for _, tgt := range a.ActorsInOrder() {
-		if tgt.Alive && tgt.Camp != self.Camp && !proj.HasHit(tgt.ID) {
-			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, nowMS, rad); ok {
+		if tgt.Alive && tgt.Camp != self.Camp && !hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
+			if f, ok := arena.ActorContact(start, end, tgt, proj.Previous.AtMS, stepMS, rad); ok {
 				contacts = append(contacts, contact{f: f, a: tgt})
 			}
 		}
 	}
-	// Sort by contact fraction then ID
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].f < contacts[i].f || (contacts[j].f == contacts[i].f && contacts[j].a.ID < contacts[i].a.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].f != contacts[j].f {
+			return contacts[i].f < contacts[j].f
 		}
-	}
+		return contacts[i].a.ID < contacts[j].a.ID
+	})
 	var wallFrac float64
 	var hasWall bool
 	if !proj.ThroughWalls {
-		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, false)
+		wallFrac, hasWall = a.Map.WallContact(start, end, 0, nil, true)
 	}
 	for _, c := range contacts {
 		if hasWall && c.f >= wallFrac {
 			break
 		}
-		if self.ProjectileBlockedInArena(a, c.a, proj.Basic, nowMS) {
+		absorbed := false
+		if ab, ok := c.a.Behavior.(arena.ProjectileAbsorber); ok {
+			absorbed = ab.AbsorbProjectile(a, c.a, proj, start, end, proj.Previous.AtMS, stepMS)
+		}
+		if absorbed || self.ProjectileBlockedInArena(a, c.a, proj.Basic, stepMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
 		}
-		proj.RecordHit(c.a.ID)
+		proj.HitsGen = append(proj.HitsGen, arena.ActorGenKey{ID: c.a.ID, Generation: c.a.Generation})
 		if proj.SkillTemplate == 317100 {
-			_, _ = self.Damage(a, c.a, proj.Raw, arena.DamageOptions{School: combatmath.SchoolPhysical, Basic: true}, nowMS)
+			_, _ = self.Damage(a, c.a, proj.Raw, arena.DamageOptions{School: combatmath.SchoolPhysical, SkillID: 317100, Basic: true}, stepMS)
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 			return true
 		}
 		if proj.SkillTemplate == 317201 {
-			dealSchoolDamage(a, self, c.a, decMulStr(a.DecCtx, proj.Power, "2.15"), combatmath.SchoolPhysical, 317201, nowMS)
-			applyBuffIDs(a, self, c.a, nowMS, 317211)
+			dealSchoolDamage(a, self, c.a, decMulStr(a.DecCtx, proj.Power, "2.15"), combatmath.SchoolPhysical, 317201, stepMS)
+			applyBuffIDs(a, self, c.a, stepMS, 317211)
 		} else {
-			pos := c.a.PositionAt(nowMS)
+			pos := c.a.PositionAt(stepMS)
 			if homing {
-				t.spaceBlast(a, self, proj, pos, nowMS)
+				t.spaceBlast(a, self, proj, pos, stepMS)
 			} else {
-				t.bamboo(a, self, pos, proj.Power, c.a, nowMS)
+				t.bamboo(a, self, pos, proj.Power, c.a, proj.SkillTemplate, stepMS)
 			}
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
@@ -242,13 +271,13 @@ func (t *GiongBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 		a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, proj.ID)
 		return true
 	}
-	if nowMS >= proj.Finish.AtMS {
+	if waterBlocked || stepMS >= proj.Finish.AtMS {
 		a.UnregisterProjectile(proj.ID)
 		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 		return true
 	}
 	proj.Pos = end
-	proj.Previous.Set(nowMS)
+	proj.Previous.Set(stepMS)
 	ownerID := self.ID
 	a.Queue(min64(nowMS+20, proj.Finish.AtMS), func(ar *arena.Arena, dueMS int64) {
 		if owner, ok := ar.Actor(ownerID); ok {
@@ -281,7 +310,17 @@ func (t *GiongBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		}
 	}
 	power := self.CombatStat(a, "iAttack", nowMS)
-	baseCD := map[int]int64{0: self.FireIntervalMS(a, nowMS), 1: 8000, 2: 25000, 10: 6000}[slot]
+	var baseCD int64
+	switch slot {
+	case 0:
+		baseCD = self.FireIntervalMS(a, nowMS)
+	case 1:
+		baseCD = 8000
+	case 2:
+		baseCD = 25000
+	case 10:
+		baseCD = 6000
+	}
 	self.SetCooldown(slot, skillID, nowMS+self.SkillCooldown(a, baseCD, slot))
 	switch slot {
 	case 0:

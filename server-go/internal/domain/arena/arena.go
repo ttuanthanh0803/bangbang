@@ -227,6 +227,7 @@ type Arena struct {
 	ActiveCaster     *TankActor
 	CurrentSlot      int
 	DamageContextID  uint32
+	QueueWrapper     func(func(*Arena, int64)) func(*Arena, int64)
 	damageSeq        uint32
 
 	serial            int
@@ -370,6 +371,9 @@ func (a *Arena) NewObjectID(objectType int) uint32 {
 func (a *Arena) Queue(dueMS int64, fn func(a *Arena, nowMS int64)) {
 	if fn == nil || a.finished {
 		return
+	}
+	if a.QueueWrapper != nil {
+		fn = a.QueueWrapper(fn)
 	}
 	a.eventSeq++
 	heap.Push(&a.pending, scheduledEvent{

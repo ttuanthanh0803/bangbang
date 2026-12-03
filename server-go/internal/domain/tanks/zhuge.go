@@ -1,8 +1,6 @@
 package tanks
 
 import (
-	"strconv"
-
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -26,12 +24,13 @@ type zhugeAssist struct {
 // ZhugeBehavior ports server/domain/actions/zhuge_actions.py (10000084).
 type ZhugeBehavior struct {
 	arena.BaseBehavior
-	cat            *gamedata.Catalog
-	weather        int
-	assists        map[arena.ActorGenKey]*zhugeAssist
-	hitting        arena.ActorGenKey
-	guardVersion   int
-	blockedAttacks []uint32
+	cat              *gamedata.Catalog
+	weather          int
+	assists          map[arena.ActorGenKey]*zhugeAssist
+	hitting          arena.ActorGenKey
+	guardVersion     int
+	blockedAttacks   []uint32
+	landingDeadlines []*arena.Deadline
 }
 
 func newZhugeBehavior(cat *gamedata.Catalog) *ZhugeBehavior {
@@ -49,6 +48,18 @@ func (z *ZhugeBehavior) ShiftDeadlines(deltaMS int64) {
 	}
 	for _, as := range z.assists {
 		as.end.Shift(deltaMS)
+	}
+	for _, dl := range z.landingDeadlines {
+		dl.Shift(deltaMS)
+	}
+}
+
+func (z *ZhugeBehavior) removeLandingDeadline(dl *arena.Deadline) {
+	for i, cur := range z.landingDeadlines {
+		if cur == dl {
+			z.landingDeadlines = append(z.landingDeadlines[:i], z.landingDeadlines[i+1:]...)
+			return
+		}
 	}
 }
 
@@ -122,7 +133,7 @@ func (z *ZhugeBehavior) deal(a *arena.Arena, self, target *arena.TankActor, raw 
 		Periodic: periodic,
 	}, nowMS)
 	z.hitting = arena.ActorGenKey{}
-	if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && current && target.Alive && !target.IsNPC {
+	if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 && current && target.Alive && !target.IsNPC && target.NPCTemplateID == 0 {
 		as := &zhugeAssist{generation: gen}
 		as.end.Set(nowMS + 5000)
 		z.assists[arena.ActorGenKey{ID: target.ID, Generation: target.Generation}] = as
@@ -134,7 +145,7 @@ func (z *ZhugeBehavior) OnTargetDeath(a *arena.Arena, self *arena.TankActor, vic
 	key := arena.ActorGenKey{ID: victim.ID, Generation: victim.Generation}
 	mark, ok := z.assists[key]
 	delete(z.assists, key)
-	if self.Alive && victim.Camp != self.Camp && !victim.IsNPC {
+	if self.Alive && victim.Camp != self.Camp && !victim.IsNPC && victim.NPCTemplateID == 0 {
 		if z.hitting == key || (ok && mark.end.AtMS >= nowMS && mark.generation == self.Generation) {
 			z.addMP(a, self, 30, nowMS)
 		}
@@ -163,11 +174,53 @@ func (z *ZhugeBehavior) recordBlockedKey(key uint32) {
 	}
 }
 
+func zhugeGuardKey(a *arena.Arena) uint32 {
+	if a.DamageContextID != 0 {
+		return a.DamageContextID
+	}
+	if a.CurrentFlight != nil {
+		return a.CurrentFlight.ID
+	}
+	return 0
+}
+
+func zhugeIsBasic(a *arena.Arena) bool {
+	if a.CurrentFlight != nil {
+		return a.CurrentFlight.Basic
+	}
+	return a.ActiveCaster != nil && a.CurrentSlot == 0
+}
+
+func targetEffectBlocked(a *arena.Arena, tgt *arena.TankActor, nowMS int64) bool {
+	if tgt == nil || tgt.InStasis(nowMS) {
+		return true
+	}
+	if eb, ok := tgt.Behavior.(interface {
+		EffectBlocked(*arena.Arena, *arena.TankActor, int64) bool
+	}); ok {
+		return eb.EffectBlocked(a, tgt, nowMS)
+	}
+	return false
+}
+
+func zhugeDefaultSkillCD(skill int) int64 {
+	switch skill {
+	case 358201:
+		return 2000
+	case 358301:
+		return 4000
+	case 358601:
+		return 10000
+	default:
+		return 6000
+	}
+}
+
 func (z *ZhugeBehavior) tryGuard(a *arena.Arena, self, src *arena.TankActor, basic, periodic bool, nowMS int64) bool {
 	if periodic {
 		return false
 	}
-	key := a.DamageContextID
+	key := zhugeGuardKey(a)
 	if z.isBlockedKey(key) {
 		return true
 	}
@@ -194,11 +247,13 @@ func (z *ZhugeBehavior) tryGuard(a *arena.Arena, self, src *arena.TankActor, bas
 		}
 		if tgt, ok2 := ar.Actor(tgtID); ok2 && tgt.Alive && tgt.Generation == tgtGen {
 			emitSkillScene(ar, cur, 358921, cur.PositionAt(dueMS), tgt.PositionAt(dueMS), tgt.ID)
-			if ar.Catalog != nil {
-				for _, b := range tgt.Buffs.Values() {
-					if row, err := ar.Catalog.TableRowRef("BuffTemplate_table.xml", map[string]string{"nBuffId": strconv.Itoa(b.TemplateID)}); err == nil && row != nil && row["nEffectType"] == "54" {
-						tgt.RemoveBuffByTemplate(ar, b.TemplateID, dueMS)
-					}
+			for _, b := range tgt.Buffs.Values() {
+				et := b.EffectType
+				if et == 0 && ar.Catalog != nil {
+					et = rowInt(buffRow(ar.Catalog, b.TemplateID), "nEffectType", 0)
+				}
+				if et == 54 {
+					tgt.RemoveBuffByTemplate(ar, b.TemplateID, dueMS)
 				}
 			}
 			z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.17"), srcGen, false, false, dueMS)
@@ -227,7 +282,7 @@ func (z *ZhugeBehavior) EffectBlocked(a *arena.Arena, self *arena.TankActor, now
 	if self.InStasis(nowMS) {
 		return true
 	}
-	key := a.DamageContextID
+	key := zhugeGuardKey(a)
 	if z.isBlockedKey(key) {
 		return true
 	}
@@ -237,9 +292,10 @@ func (z *ZhugeBehavior) EffectBlocked(a *arena.Arena, self *arena.TankActor, now
 	var src *arena.TankActor
 	if a.ActiveCaster != nil {
 		src = a.ActiveCaster
+	} else if a.CurrentFlight != nil {
+		src, _ = a.Actor(a.CurrentFlight.OwnerID)
 	}
-	basic := a.CurrentSlot == 0
-	return z.tryGuard(a, self, src, basic, false, nowMS)
+	return z.tryGuard(a, self, src, zhugeIsBasic(a), false, nowMS)
 }
 
 func (z *ZhugeBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec arena.BuffSpec, nowMS int64) bool {
@@ -247,7 +303,7 @@ func (z *ZhugeBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec a
 	if hasSrc && src.Camp == self.Camp {
 		return false
 	}
-	key := a.DamageContextID
+	key := zhugeGuardKey(a)
 	if z.isBlockedKey(key) {
 		return true
 	}
@@ -257,8 +313,7 @@ func (z *ZhugeBehavior) RejectBuff(a *arena.Arena, self *arena.TankActor, spec a
 	if key == 0 {
 		return false
 	}
-	basic := a.CurrentSlot == 0
-	return z.tryGuard(a, self, src, basic, false, nowMS)
+	return z.tryGuard(a, self, src, zhugeIsBasic(a), false, nowMS)
 }
 
 func (z *ZhugeBehavior) queueRegen(a *arena.Arena, ownerID, gen, ver, idx int, atMS int64) {
@@ -289,24 +344,31 @@ func (z *ZhugeBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, proj
 			return
 		}
 		applyBuffIDs(a, self, target, nowMS, 358501)
+		if targetEffectBlocked(a, target, nowMS) {
+			return
+		}
 		lifted := target.HasBuff(358501, nowMS)
-		endMS := nowMS + 1000
+		endDL := &arena.Deadline{}
+		endDL.Set(nowMS + 1000)
+		z.landingDeadlines = append(z.landingDeadlines, endDL)
 		tgtID, tgtGen := target.ID, target.Generation
-		z.queueLanding(a, self.ID, tgtID, tgtGen, proj.Power, proj.SourceGeneration, endMS, lifted, nowMS+20)
+		z.queueLanding(a, self.ID, tgtID, tgtGen, proj.Power, proj.SourceGeneration, endDL, lifted, nowMS+20)
 	})
 	return true
 }
 
-func (z *ZhugeBehavior) queueLanding(a *arena.Arena, ownerID, tgtID, tgtGen int, power *apd.Decimal, gen int, endMS int64, lifted bool, atMS int64) {
+func (z *ZhugeBehavior) queueLanding(a *arena.Arena, ownerID, tgtID, tgtGen int, power *apd.Decimal, gen int, endDL *arena.Deadline, lifted bool, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		tgt, ok := ar.Actor(tgtID)
 		if !ok || !tgt.Alive || tgt.Generation != tgtGen {
+			z.removeLandingDeadline(endDL)
 			return
 		}
-		if tgt.HasBuff(358501, dueMS) || (!lifted && dueMS < endMS) {
-			z.queueLanding(ar, ownerID, tgtID, tgtGen, power, gen, endMS, lifted, dueMS+20)
+		if tgt.HasBuff(358501, dueMS) || (!lifted && dueMS < endDL.AtMS) {
+			z.queueLanding(ar, ownerID, tgtID, tgtGen, power, gen, endDL, lifted, dueMS+20)
 			return
 		}
+		z.removeLandingDeadline(endDL)
 		cur, ok2 := ar.Actor(ownerID)
 		if !ok2 {
 			return
@@ -352,7 +414,11 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 	case 10:
 		baseCD = 1000
 	default:
-		baseCD = rowInt64(skillRow(z.cat, skill), "iCoolTime", 6000)
+		cat := z.cat
+		if cat == nil {
+			cat = a.Catalog
+		}
+		baseCD = rowInt64(skillRow(cat, skill), "iCoolTime", zhugeDefaultSkillCD(skill))
 	}
 	self.SetCooldown(slot, skill, nowMS+self.SkillCooldown(a, baseCD, slot))
 	z.addMP(a, self, -cost, nowMS)
@@ -364,7 +430,7 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			Raw:           power,
 			Start:         &start,
 		}, nowMS)
-		if a.ActiveCaster != self {
+		if a.ActiveCaster != self || a.CurrentSlot != slot || a.DamageContextID == 0 {
 			z.emitCD(a, self, 0, false)
 		}
 		return true
@@ -381,9 +447,15 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 		applyBuffIDs(a, self, self, nowMS, buffSets[z.weather]...)
 		self.SetCooldown(1, zhugeSlots[z.weather][1], 0)
 		self.SetCooldown(2, zhugeSlots[z.weather][2], 0)
+		self.SetCooldown(10, zhugeSlots[z.weather][10], self.CooldownEnd(10))
 		for _, sl := range []int{1, 2, 10} {
 			z.emitCD(a, self, sl, true)
+		}
+		for _, sl := range []int{1, 2} {
 			z.emitCD(a, self, sl, false)
+		}
+		if a.ActiveCaster != self || a.CurrentSlot != slot || a.DamageContextID == 0 {
+			z.emitCD(a, self, 10, false)
 		}
 		return true
 	}
@@ -413,7 +485,10 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			if !ok {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, dest, 120, dueMS) {
+			for _, tgt := range areaEnemyTargets(ar, cur, dest, -1, dueMS) {
+				if geometry.Dist(dest, tgt.PositionAt(dueMS)) > 120 {
+					continue
+				}
 				out := z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "1.81"), gen, false, false, dueMS)
 				if !tgt.HasBuff(358205, dueMS) {
 					applyBuffIDs(ar, cur, tgt, dueMS, 358204, 358205)
@@ -432,7 +507,7 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			z.queueWind(ar, ownerID, gen, power, dest, []uint32{id2, id3}, 1, dueMS+1000)
 		})
 	case 358301:
-		id := a.AddObject(skill, self.Camp, self.ID, intPoint(dest))
+		id := a.AddFriendlyObjectWithType(arena.ObjectTypeMapObject, skill, self.Camp, self.ID, intPoint(dest))
 		warn := a.AddObject(358305, self.Camp, self.ID, intPoint(dest))
 		a.Queue(nowMS+1250, func(ar *arena.Arena, dueMS int64) {
 			ar.RemoveObject(id, true)
@@ -441,8 +516,10 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			if !ok {
 				return
 			}
-			for _, tgt := range areaEnemyTargets(ar, cur, dest, 96, dueMS) {
-				z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "4.62"), gen, false, false, dueMS)
+			for _, tgt := range areaEnemyTargets(ar, cur, dest, -1, dueMS) {
+				if geometry.Dist(dest, tgt.PositionAt(dueMS)) <= 96 {
+					z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "4.62"), gen, false, false, dueMS)
+				}
 			}
 			id2 := ar.AddObject(358303, cur.Camp, cur.ID, intPoint(dest))
 			z.queueThunder(ar, ownerID, gen, power, dest, id2, 1, dueMS+1000)
@@ -462,7 +539,7 @@ func (z *ZhugeBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Ca
 			}
 		})
 	}
-	if a.ActiveCaster != self {
+	if a.ActiveCaster != self || a.CurrentSlot != slot || a.DamageContextID == 0 {
 		z.emitCD(a, self, slot, false)
 	}
 	return true
@@ -472,23 +549,28 @@ func (z *ZhugeBehavior) queueWind(a *arena.Arena, ownerID, gen int, power *apd.D
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
 		if ok {
-			for _, tgt := range areaEnemyTargets(ar, cur, pos, 196, dueMS) {
+			for _, tgt := range areaEnemyTargets(ar, cur, pos, -1, dueMS) {
+				if geometry.Dist(pos, tgt.PositionAt(dueMS)) > 196 {
+					continue
+				}
 				applyBuffIDs(ar, cur, tgt, dueMS, 358604, 358607)
 				z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "2.5"), gen, false, true, dueMS)
 				if ar.Finished() {
 					return
 				}
-				if idx == 3 && tgt.Alive && !tgt.CCImmune(ar, false, dueMS) {
-					if eb, okEB := tgt.Behavior.(interface {
-						EffectBlocked(*arena.Arena, *arena.TankActor, int64) bool
-					}); okEB && eb.EffectBlocked(ar, tgt, dueMS) {
-						continue
-					}
+				if idx == 3 && tgt.Alive && !tgt.CCImmune(ar, false, dueMS) && !targetEffectBlocked(ar, tgt, dueMS) {
 					orig := tgt.PrepareDisplacement(ar, dueMS, false, false)
 					dest := tgt.MoveDestination(ar, ptFromInt(orig), pos, dueMS)
 					tgt.Position = dest
 					tgt.Motion = nil
-					emitMoveScene(ar, tgt, dest, 0, 5)
+					ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+						Owner:     uint32(tgt.ID),
+						X:         int16(dest.X),
+						Y:         int16(dest.Y),
+						Speed:     0,
+						Direction: 8,
+						Kind:      5,
+					})
 				}
 			}
 		}
@@ -505,8 +587,10 @@ func (z *ZhugeBehavior) queueWind(a *arena.Arena, ownerID, gen int, power *apd.D
 func (z *ZhugeBehavior) queueThunder(a *arena.Arena, ownerID, gen int, power *apd.Decimal, pos geometry.Point, id uint32, idx int, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		if cur, ok := ar.Actor(ownerID); ok {
-			for _, tgt := range areaEnemyTargets(ar, cur, pos, 96, dueMS) {
-				z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.9"), gen, false, true, dueMS)
+			for _, tgt := range areaEnemyTargets(ar, cur, pos, -1, dueMS) {
+				if geometry.Dist(pos, tgt.PositionAt(dueMS)) <= 96 {
+					z.deal(ar, cur, tgt, decMulStr(ar.DecCtx, power, "0.9"), gen, false, true, dueMS)
+				}
 			}
 		}
 		if idx < 2 {

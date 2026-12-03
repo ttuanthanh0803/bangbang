@@ -773,3 +773,204 @@ func TestAssassinFlightGuardsAndKakashiBorrow(t *testing.T) {
 		t.Fatal("borrowed Assassin E must NOT set UntargetableFlag (borrowed_e_rules.assassin_visibility)")
 	}
 }
+
+func TestAssassinMultiStabStackingExpiryCleanseAndNonP1Packets(t *testing.T) {
+	ar, fc, p1, p2 := setupAssassinArena(t, 1048, nil)
+	now := fc.Now().UnixMilli()
+	assassinAdvanceTo(ar, fc, now+40)
+	now = fc.Now().UnixMilli()
+	ar.FlushPackets()
+
+	// 1. Multi-stab stacking: stab 1 -> 2208.678 (stack 1), stab 2 -> 1449.526 (stack 2), stab 3 -> 538.543 (capped at stack 2).
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.Position = geometry.IntPoint{X: 564, Y: 612}
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 400, DY: 612,
+	}), now)
+	assassinAdvanceTo(ar, fc, now+400)
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 564, DY: 612,
+	}), fc.Now().UnixMilli())
+	assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+700)
+	if p2.HP.String() != "2208.678" {
+		t.Fatalf("stab1 p2.HP = %s, want 2208.678", p2.HP.String())
+	}
+
+	// Second roll + stab within 3000ms of 322322 -> +25% amp (2208.678 -> 1449.526) and stack 2.
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.Position = geometry.IntPoint{X: 564, Y: 612}
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 400, DY: 612,
+	}), fc.Now().UnixMilli())
+	assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+400)
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 564, DY: 612,
+	}), fc.Now().UnixMilli())
+	assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+700)
+	if p2.HP.String() != "1449.526" {
+		t.Fatalf("stab2 p2.HP = %s, want 1449.526", p2.HP.String())
+	}
+	if b322, ok := p2.BuffByTemplate(322322, fc.Now().UnixMilli()); !ok || b322.Stacks != 2 {
+		t.Fatalf("expected 322322 stack=2 after stab2, got %+v ok=%v", b322, ok)
+	}
+
+	// Third roll + stab within 3000ms -> +50% amp (1449.526 -> 538.543), stacks remain capped at 2.
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.Position = geometry.IntPoint{X: 564, Y: 612}
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 400, DY: 612,
+	}), fc.Now().UnixMilli())
+	assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+400)
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	// Verify stabTarget rejects exact overlap (dist == 0), invisible target (26 without 32), and accepts dest == start recast!
+	p1.Position = p2.Position
+	if pkts := ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: int16(p1.Position.X), DY: int16(p1.Position.Y),
+	}), fc.Now().UnixMilli()); len(pkts) != 0 {
+		t.Fatalf("stabTarget with dist==0 should emit 0 packets, got %d", len(pkts))
+	}
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.ApplyBuff(ar, arena.BuffSpec{TemplateID: 358902, SourceID: p2.ID, DurationMS: 200, HasDuration: true}, fc.Now().UnixMilli())
+	ar.FlushPackets()
+	if pkts := ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 564, DY: 612,
+	}), fc.Now().UnixMilli()); len(pkts) != 0 {
+		t.Fatalf("stabTarget against stealth target should emit 0 packets, got %d", len(pkts))
+	}
+	p2.RemoveBuffByTemplate(ar, 358902, fc.Now().UnixMilli())
+	ar.FlushPackets()
+	// Recast with dest == start still succeeds when target is in 300px!
+	stab3Pkts := ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: int16(p1.Position.X), DY: int16(p1.Position.Y),
+	}), fc.Now().UnixMilli())
+	if len(stab3Pkts) == 0 {
+		t.Fatal("expected Space recast with dest == start to succeed when target in range")
+	}
+	stab3RunPkts := assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+700)
+	if p2.HP.String() != "538.543" {
+		t.Fatalf("stab3 p2.HP = %s, want 538.543", p2.HP.String())
+	}
+	if b322, ok := p2.BuffByTemplate(322322, fc.Now().UnixMilli()); !ok || b322.Stacks != 2 {
+		t.Fatalf("expected 322322 capped at stack=2 after stab3, got %+v ok=%v", b322, ok)
+	}
+	saw322321 := false
+	for _, pkt := range stab3RunPkts {
+		if pkt.MsgID == protocol.MsgSBattleScene {
+			su, _ := arena.DecodeSceneUpdate(pkt.Payload)
+			for _, sk := range su.Skills {
+				if sk.SkillID == 322321 && sk.Target == uint32(p2.ID) {
+					saw322321 = true
+				}
+			}
+		}
+	}
+	if !saw322321 {
+		t.Fatal("expected 322321 SkillEvent on stab hit")
+	}
+
+	// 2. Natural 322302 expiry at T+3000ms emits both S1579 and S1572 reverting slot 2 to 322301.
+	assassinAdvanceTo(ar, fc, fc.Now().UnixMilli()+6500)
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.Position = geometry.IntPoint{X: 1200, Y: 612}
+	tRollExp := fc.Now().UnixMilli()
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, DX: 564, DY: 612,
+	}), tRollExp)
+	ar.FlushPackets()
+	expPkts := assassinAdvanceTo(ar, fc, tRollExp+3020)
+	var expS1579, expS1572 int
+	for _, pkt := range expPkts {
+		if pkt.MsgID == protocol.MsgSBattleCooldownChg {
+			sk, sl, _, _, _ := decodeAssassinCooldownChg(t, pkt.Payload)
+			if sl == 2 && sk == 322301 {
+				expS1579++
+			}
+		} else if pkt.MsgID == protocol.MsgSBattleCooldown {
+			if dec, err := arena.DecodeCooldown(pkt.Payload); err == nil && dec.Slot == 2 && dec.SkillID == 322301 {
+				expS1572++
+			}
+		}
+	}
+	if expS1579 != 1 || expS1572 != 1 {
+		t.Fatalf("natural 322302 expiry packets: s1579=%d s1572=%d, want 1 & 1", expS1579, expS1572)
+	}
+
+	// 3. E stealth natural expiry at T+12000ms grants Frenzy 322211..322214 and stops 305221 warn ticks.
+	tE := fc.Now().UnixMilli()
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 444, DY: 612,
+	}), tE)
+	assassinAdvanceTo(ar, fc, tE+12000)
+	if p1.HasBuff(322201, fc.Now().UnixMilli()) || p1.IsUntargetable(ar, fc.Now().UnixMilli()) {
+		t.Fatal("expected E stealth 322201 to expire at T+12000ms")
+	}
+	for _, tmpl := range []int{322211, 322212, 322213, 322214} {
+		if !p1.HasBuff(tmpl, fc.Now().UnixMilli()) {
+			t.Fatalf("expected Frenzy buff %d after E natural expiry", tmpl)
+		}
+	}
+	assassinAdvanceTo(ar, fc, tE+13100)
+	if p2.HasBuff(305221, fc.Now().UnixMilli()) {
+		t.Fatal("warn buff 305221 should not refresh after E expired")
+	}
+
+	// 4. R mark decaying slow (322402: 85 -> 94 -> 102) and cleansed 322404 cancels detonation.
+	p1.Position = geometry.IntPoint{X: 444, Y: 612}
+	p2.Position = geometry.IntPoint{X: 564, Y: 612}
+	p2.HP = pycompat.MustDecimal("2816")
+	tR := fc.Now().UnixMilli()
+	ar.HandleInput(p1.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 564, DY: 612,
+	}), tR)
+	assassinAdvanceTo(ar, fc, tR+300)
+	tMarked := fc.Now().UnixMilli()
+	if spd := pycompat.Round(p2.Speed(ar, tMarked)); spd != 85 {
+		t.Fatalf("322402 initial slow speed = %d, want 85", spd)
+	}
+	assassinAdvanceTo(ar, fc, tMarked+1000)
+	if spd := pycompat.Round(p2.Speed(ar, fc.Now().UnixMilli())); spd != 94 {
+		t.Fatalf("322402 t+1s speed = %d, want 94", spd)
+	}
+	assassinAdvanceTo(ar, fc, tMarked+2000)
+	if spd := pycompat.Round(p2.Speed(ar, fc.Now().UnixMilli())); spd != 102 {
+		t.Fatalf("322402 t+2s speed = %d, want 102", spd)
+	}
+	// Cleanse 322404 -> mark detonation at T+3000ms must NOT fire.
+	p2.RemoveBuffByTemplate(ar, 322404, fc.Now().UnixMilli())
+	hpBeforeDet := p2.HP.String()
+	assassinAdvanceTo(ar, fc, tMarked+3200)
+	if p2.HP.String() != hpBeforeDet || p2.HasBuff(322412, fc.Now().UnixMilli()) {
+		t.Fatalf("cleansed 322404 should cancel detonation: HP %s->%s", hpBeforeDet, p2.HP.String())
+	}
+
+	// 5. Non-player-1 (ID != 1) Assassin emits S1572 (never S1579) on OnSpawn and Space roll.
+	cat := loadCatalogForTanks(t)
+	bm, _ := geometry.LoadBattleMap(cat, 101)
+	fc2 := clock.NewFake(time.UnixMilli(1_000_000))
+	arNP1, _ := arena.NewArena(arena.ArenaConfig{
+		MatchID: "assassin-non-p1", SceneID: 1002, MapID: 101, Map: bm, Catalog: cat, Clock: fc2,
+		RNG: pycompat.NewPythonRandom(1048, nil),
+	})
+	sAssa, _ := cat.TankStats(10000048, 5, 0)
+	aNonP1 := arena.NewTankActor(arena.TankActorConfig{
+		ID: 2, AcctID: 30000795, Name: "AssassinP2", TankID: 10000048, TankLevel: 5,
+		Camp: 2, Human: true, Position: geometry.IntPoint{X: 600, Y: 612},
+		Stats: sAssa, Behavior: tanks.NewBehavior(10000048, cat),
+	})
+	arNP1.AddActor(aNonP1, fc2.Now().UnixMilli())
+	np1Spawn := arNP1.FlushPackets()
+	s1572Cnt := 0
+	for _, pkt := range np1Spawn {
+		if pkt.MsgID == protocol.MsgSBattleCooldownChg {
+			t.Fatal("non-ID-1 Assassin must not emit S1579")
+		}
+		if pkt.MsgID == protocol.MsgSBattleCooldown {
+			s1572Cnt++
+		}
+	}
+	if s1572Cnt != 4 {
+		t.Fatalf("non-ID-1 OnSpawn emitted %d S1572 packets, want 4", s1572Cnt)
+	}
+}

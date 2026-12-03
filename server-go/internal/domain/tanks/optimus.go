@@ -28,13 +28,20 @@ type optimusDash struct {
 	power    *apd.Decimal
 }
 
+var optimusRoundHalfEvenCtx = apd.Context{
+	Precision:   pycompat.DefaultDecimalPrecision,
+	MaxExponent: apd.MaxExponent,
+	MinExponent: apd.MinExponent,
+	Rounding:    apd.RoundHalfEven,
+}
+
 // OptimusBehavior implements tank 10000062 (Optimus).
 type OptimusBehavior struct {
 	arena.BaseBehavior
 	form      *arena.Deadline
 	swing     int
 	swords    []*optimusSword
-	procLocks map[arena.ActorGenKey]int64
+	procLocks map[arena.ActorGenKey]arena.Deadline
 	dash      *optimusDash
 }
 
@@ -42,7 +49,15 @@ type OptimusBehavior struct {
 func NewOptimusBehavior() arena.TankBehavior {
 	return &OptimusBehavior{
 		swing:     819012,
-		procLocks: make(map[arena.ActorGenKey]int64),
+		procLocks: make(map[arena.ActorGenKey]arena.Deadline),
+	}
+}
+
+// ShiftDeadlines shifts unregistered dynamic proc-lock deadlines during Arena.ShiftAll.
+func (t *OptimusBehavior) ShiftDeadlines(deltaMS int64) {
+	for key, dl := range t.procLocks {
+		dl.Shift(deltaMS)
+		t.procLocks[key] = dl
 	}
 }
 
@@ -63,18 +78,18 @@ func (t *OptimusBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 }
 
 func (t *OptimusBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot && a.DamageContextID != 0 {
 		return
 	}
 	skill := optimusSlots[slot]
 	if slot == 0 && t.form != nil {
 		skill = t.swing
 	}
-	emitCooldownSlot(a, self, skill, slot, -1, self.CooldownEnd(slot), 0, changed)
+	emitCooldownSlot(a, self, skill, slot, -1, max64(0, self.CooldownEnd(slot)), 0, changed)
 }
 
 func (t *OptimusBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+	if self.NoelBoxID != 0 {
 		return
 	}
 	old := self.MP
@@ -103,9 +118,15 @@ func (t *OptimusBehavior) AttrBonus(a *arena.Arena, self *arena.TankActor, attr 
 func (t *OptimusBehavior) Speed(a *arena.Arena, self *arena.TankActor, base float64, nowMS int64) float64 {
 	_, ok36 := self.BuffTypes(a, nowMS)[36]
 	if !ok36 && self.HasBuff(8190102, nowMS) {
-		statSpeed := float64(rowInt(self.Stats, "iSpeed", 180))
-		bonus := float64(pycompat.Round(statSpeed * 0.5 * float64(self.MP) / 200.0))
-		return base + bonus
+		statSpeed := rowInt(self.Stats, "iSpeed", 180)
+		num := decMulStr(a.DecCtx, pycompat.DecimalFromInt(int64(statSpeed)), "0.5")
+		num = decMul(a.DecCtx, num, pycompat.DecimalFromInt(int64(self.MP)))
+		var val, rounded apd.Decimal
+		_ = a.DecCtx.Quo(&val, num, pycompat.DecimalFromInt(200))
+		_, _ = optimusRoundHalfEvenCtx.Quantize(&rounded, &val, 0)
+		if bonus, err := rounded.Int64(); err == nil {
+			return base + float64(bonus)
+		}
 	}
 	return base
 }
@@ -115,7 +136,7 @@ func (t *OptimusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 	t.form = nil
 	t.dash = nil
 	t.swing = 819012
-	t.procLocks = make(map[arena.ActorGenKey]int64)
+	t.procLocks = make(map[arena.ActorGenKey]arena.Deadline)
 	if self.Cooldowns != nil {
 		for s, sk := range optimusSlots {
 			cs, ok := self.Cooldowns.Get(s)
@@ -152,9 +173,10 @@ func (t *OptimusBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor
 }
 
 func (t *OptimusBehavior) hit(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, basic bool, school combatmath.School, current bool, nowMS int64) {
-	before := target.HP
+	before := pycompat.CloneDecimal(target.HP)
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
-	proc := basic && t.procLocks[key] <= nowMS
+	lockDL, hasLock := t.procLocks[key]
+	proc := basic && (!hasLock || !lockDL.Active || lockDL.AtMS <= nowMS)
 	out, _ := self.Damage(a, target, power, arena.DamageOptions{
 		School: school,
 		Basic:  basic,
@@ -168,7 +190,9 @@ func (t *OptimusBehavior) hit(a *arena.Arena, self, target *arena.TankActor, pow
 		t.resource(a, self, delta, nowMS)
 	}
 	if proc && lost {
-		t.procLocks[key] = nowMS + 6000
+		var nextLock arena.Deadline
+		nextLock.Set(nowMS + 6000)
+		t.procLocks[key] = nextLock
 		_, _ = self.Damage(a, target, decMulStr(a.DecCtx, before, "0.1"), arena.DamageOptions{
 			School: combatmath.SchoolTrue,
 			Basic:  true,
@@ -259,7 +283,7 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		skill := t.swing
 		emitSkillScene(a, self, skill, start, dest, 0)
 		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
 				continue
 			}
 			if geometry.InCone(tgt.PositionAt(nowMS), start, dest, 216, 180) {
@@ -297,7 +321,7 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			}
 		}
 		if chosen != nil && !a.Finished() {
-			dur := self.SetMotion(a, start, chosen.pos, 960, 0, 3, nowMS)
+			dur := self.SetMotion(a, start, chosen.pos, 960, 8, 3, nowMS)
 			self.ForcedUntil.Set(nowMS + dur)
 			dash := &optimusDash{hits: make(map[arena.ActorGenKey]bool), power: power}
 			dash.previous.Set(nowMS)
@@ -322,7 +346,7 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			cur, ok := ar.Actor(ownerID)
 			if ok {
 				for _, tgt := range ar.ActorsInOrder() {
-					if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
+					if !tgt.Alive || tgt.Camp == cur.Camp || !tgt.IsAreaTargetable(ar, dueMS) {
 						continue
 					}
 					if geometry.Dist(sw.pos, tgt.PositionAt(dueMS)) <= 192 {
@@ -342,7 +366,7 @@ func (t *OptimusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 		t.swing = 819012
 		emitSkillScene(a, self, 819031, start, start, self.ID)
 		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) {
+			if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) {
 				continue
 			}
 			dist := geometry.Dist(start, tgt.PositionAt(nowMS))

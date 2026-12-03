@@ -27,6 +27,43 @@ type pegasusCombat struct {
 	generation int
 }
 
+type pegasusAssist struct {
+	endMS      int64
+	generation int
+}
+
+type pegasusBlockKind uint8
+
+const (
+	pegasusBlockBullet pegasusBlockKind = iota + 1
+	pegasusBlockVolley
+	pegasusBlockContext
+	pegasusBlockTag
+)
+
+type pegasusBlockKey struct {
+	kind     pegasusBlockKind
+	ownerID  int
+	gen      int
+	template int
+	beginMS  int64
+	id       uint32
+	tag      string
+}
+
+func shiftPegasusTS(ts, deltaMS int64) int64 {
+	if ts == math.MaxInt64 || deltaMS == 0 {
+		return ts
+	}
+	if deltaMS > 0 && ts > math.MaxInt64-deltaMS {
+		return math.MaxInt64
+	}
+	if deltaMS < 0 && ts < math.MinInt64-deltaMS {
+		return math.MinInt64
+	}
+	return ts + deltaMS
+}
+
 // PegasusBehavior implements tank 10000035 (Pegasus).
 type PegasusBehavior struct {
 	arena.BaseBehavior
@@ -34,20 +71,52 @@ type PegasusBehavior struct {
 	ready         *pegasusCast
 	combat        *pegasusCombat
 	wardCount     int
-	shieldBlocked map[string]bool
+	shieldBlocked map[pegasusBlockKey]struct{}
 	rCount        int
 	rNextCharge   arena.Deadline
-	assists       map[arena.ActorGenKey]int64
+	assists       map[arena.ActorGenKey]pegasusAssist
 	rewarded      map[arena.ActorGenKey]bool
+	borrowed      bool
+	removingWard  bool
 }
 
 // NewPegasusBehavior constructs a Pegasus tank behavior.
 func NewPegasusBehavior() arena.TankBehavior {
 	return &PegasusBehavior{
-		shieldBlocked: make(map[string]bool),
+		shieldBlocked: make(map[pegasusBlockKey]struct{}),
 		rCount:        2,
-		assists:       make(map[arena.ActorGenKey]int64),
+		assists:       make(map[arena.ActorGenKey]pegasusAssist),
 		rewarded:      make(map[arena.ActorGenKey]bool),
+	}
+}
+
+// SetBorrowedMode isolates Kakashi borrowed-E execution by disabling Pegasus's _ward passive.
+func (t *PegasusBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
+}
+
+// ShiftDeadlines shifts raw assist and volley block timestamps on Arena.ShiftAll without double-shifting registered Deadlines.
+func (t *PegasusBehavior) ShiftDeadlines(deltaMS int64) {
+	if deltaMS == 0 {
+		return
+	}
+	for k, v := range t.assists {
+		v.endMS = shiftPegasusTS(v.endMS, deltaMS)
+		t.assists[k] = v
+	}
+	if len(t.shieldBlocked) > 0 {
+		var shiftedVolleys []pegasusBlockKey
+		for k := range t.shieldBlocked {
+			if k.kind == pegasusBlockVolley {
+				shiftedVolleys = append(shiftedVolleys, k)
+			}
+		}
+		for _, oldKey := range shiftedVolleys {
+			delete(t.shieldBlocked, oldKey)
+			newKey := oldKey
+			newKey.beginMS = shiftPegasusTS(oldKey.beginMS, deltaMS)
+			t.shieldBlocked[newKey] = struct{}{}
+		}
 	}
 }
 
@@ -112,7 +181,7 @@ func (t *PegasusBehavior) syncRCharge(self *arena.TankActor) {
 }
 
 func (t *PegasusBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
-	if a.ActiveCaster == self {
+	if t.borrowed || (a.ActiveCaster == self && a.CurrentSlot == slot && a.DamageContextID != 0) {
 		return
 	}
 	skill := pegasusSlots[slot]
@@ -131,8 +200,13 @@ func (t *PegasusBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int
 }
 
 func (t *PegasusBehavior) ward(a *arena.Arena, self *arena.TankActor, skill bool, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	t.wardCount = 3
+	t.removingWard = true
 	removeBuffIDs(a, self, nowMS, 309111, 309131)
+	t.removingWard = false
 	if skill {
 		applyBuffIDs(a, self, self, nowMS, 309131)
 	} else {
@@ -141,16 +215,16 @@ func (t *PegasusBehavior) ward(a *arena.Arena, self *arena.TankActor, skill bool
 }
 
 func (t *PegasusBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, buff *arena.BuffInstance, nowMS int64) {
-	if buff != nil && buff.TemplateID == 309131 && buff.End.Active && nowMS >= buff.End.AtMS && self.Alive && t.combat == nil {
+	if !t.removingWard && !t.borrowed && buff != nil && buff.TemplateID == 309131 && buff.End.Active && nowMS >= buff.End.AtMS && self.Alive && t.combat == nil {
 		t.ward(a, self, false, nowMS)
 	}
 }
 
 func (t *PegasusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.rNextCharge)
-	t.assists = make(map[arena.ActorGenKey]int64)
+	t.assists = make(map[arena.ActorGenKey]pegasusAssist)
 	t.rewarded = make(map[arena.ActorGenKey]bool)
-	t.shieldBlocked = make(map[string]bool)
+	t.shieldBlocked = make(map[pegasusBlockKey]struct{})
 	t.combat = nil
 	t.syncRCharge(self)
 	applyBuffIDs(a, self, self, nowMS, 309101, 309102, 309103, 309104, 309105)
@@ -159,6 +233,9 @@ func (t *PegasusBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (t *PegasusBehavior) engage(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if t.borrowed {
+		return
+	}
 	c := &pegasusCombat{generation: self.Generation}
 	c.end.Set(nowMS + 5000)
 	a.RegisterDeadline(&c.end)
@@ -174,13 +251,13 @@ func (t *PegasusBehavior) engage(a *arena.Arena, self *arena.TankActor, nowMS in
 }
 
 func (t *PegasusBehavior) OnCombat(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if self.Alive {
+	if !t.borrowed && self.Alive {
 		t.engage(a, self, nowMS)
 	}
 }
 
 func (t *PegasusBehavior) OnDamageDealt(a *arena.Arena, self, target *arena.TankActor, out arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
-	if !self.Alive {
+	if t.borrowed || !self.Alive {
 		return
 	}
 	if opts.HasSourceGen && opts.SourceGeneration != self.Generation {
@@ -194,21 +271,56 @@ func (t *PegasusBehavior) OnDamageDealt(a *arena.Arena, self, target *arena.Tank
 	}
 }
 
+func pegasusHitKey(a *arena.Arena, source *arena.TankActor, opts arena.DamageOptions) (pegasusBlockKey, bool) {
+	if !opts.Reflected && a != nil && a.CurrentFlight != nil && source != nil && a.CurrentFlight.OwnerID == source.ID {
+		f := a.CurrentFlight
+		if !f.Proc && !f.Reflected && f.SkillTemplate != 309301 && (opts.BulletID == 0 || opts.BulletID == f.ID) {
+			return pegasusBlockKey{
+				kind:     pegasusBlockVolley,
+				ownerID:  f.OwnerID,
+				gen:      f.SourceGeneration,
+				template: f.SkillTemplate,
+				beginMS:  f.Begin.AtMS,
+			}, true
+		}
+		bid := f.ID
+		if opts.BulletID != 0 {
+			bid = opts.BulletID
+		}
+		return pegasusBlockKey{kind: pegasusBlockBullet, ownerID: f.OwnerID, id: bid}, true
+	}
+	if !opts.Reflected && opts.BulletID != 0 && source != nil {
+		return pegasusBlockKey{kind: pegasusBlockBullet, ownerID: source.ID, id: opts.BulletID}, true
+	}
+	if !opts.Reflected && a != nil && a.DamageContextID != 0 && source != nil && a.ActiveCaster == source {
+		return pegasusBlockKey{kind: pegasusBlockContext, ownerID: source.ID, id: a.DamageContextID}, true
+	}
+	if opts.Tag != "" {
+		return pegasusBlockKey{kind: pegasusBlockTag, tag: opts.Tag}, true
+	}
+	return pegasusBlockKey{}, false
+}
+
 func (t *PegasusBehavior) BlockHit(a *arena.Arena, self, source *arena.TankActor, amount *apd.Decimal, opts arena.DamageOptions, nowMS int64) bool {
-	if amount == nil || amount.Sign() <= 0 {
+	if t.borrowed || opts.ResolvedDamage != nil || amount == nil || amount.Sign() <= 0 {
 		return false
 	}
 	t.engage(a, self, nowMS)
-	if opts.Tag != "" && t.shieldBlocked[opts.Tag] {
-		return true
+	key, keyed := pegasusHitKey(a, source, opts)
+	if keyed {
+		if _, seen := t.shieldBlocked[key]; seen {
+			return true
+		}
 	}
 	if t.wardCount > 0 && (self.HasBuff(309111, nowMS) || self.HasBuff(309131, nowMS)) {
 		t.wardCount--
-		if opts.Tag != "" {
-			t.shieldBlocked[opts.Tag] = true
+		if keyed {
+			t.shieldBlocked[key] = struct{}{}
 		}
 		if t.wardCount == 0 {
+			t.removingWard = true
 			removeBuffIDs(a, self, nowMS, 309111, 309131)
+			t.removingWard = false
 		}
 		return true
 	}
@@ -276,8 +388,10 @@ func (t *PegasusBehavior) appear(a *arena.Arena, self *arena.TankActor, dead boo
 		t.ward(a, self, true, nowMS)
 		emitSkillScene(a, self, 309211, cast.pos, cast.pos, self.ID)
 	}
-	emitCooldownSlot(a, self, 309201, 1, -1, self.CooldownEnd(1), 0, true)
-	t.emitCD(a, self, 1)
+	if !t.borrowed {
+		emitCooldownSlot(a, self, 309201, 1, -1, self.CooldownEnd(1), 0, true)
+		t.emitCD(a, self, 1)
+	}
 	self.SyncSpeed(a, nowMS)
 }
 
@@ -296,28 +410,58 @@ func (t *PegasusBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS in
 	if t.ready != nil && self.SkillSealed(a, 2, nowMS) {
 		t.Interrupt(a, self, "sealed", nowMS)
 	}
-	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
-		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
+	for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+		if t.rCount < 2 {
 			t.rCount++
-			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
-			} else {
-				t.rNextCharge.Clear()
-			}
+		}
+		if t.rCount < 2 {
+			t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 6000, -1))
+		} else {
+			t.rNextCharge.Clear()
 		}
 		t.syncRCharge(self)
 		t.emitCD(a, self, 10)
+	}
+	if len(t.shieldBlocked) > 0 {
+		projs := a.ActiveProjectiles()
+		if len(projs) == 0 {
+			clear(t.shieldBlocked)
+		} else {
+			live := make(map[pegasusBlockKey]struct{}, len(projs))
+			for _, f := range projs {
+				if !f.Proc && !f.Reflected && f.SkillTemplate != 309301 {
+					live[pegasusBlockKey{
+						kind:     pegasusBlockVolley,
+						ownerID:  f.OwnerID,
+						gen:      f.SourceGeneration,
+						template: f.SkillTemplate,
+						beginMS:  f.Begin.AtMS,
+					}] = struct{}{}
+				} else {
+					live[pegasusBlockKey{
+						kind:    pegasusBlockBullet,
+						ownerID: f.OwnerID,
+						id:      f.ID,
+					}] = struct{}{}
+				}
+			}
+			for k := range t.shieldBlocked {
+				if _, ok := live[k]; !ok {
+					delete(t.shieldBlocked, k)
+				}
+			}
+		}
 	}
 }
 
 func (t *PegasusBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
 	key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
-	endMS, ok := t.assists[key]
+	mark, ok := t.assists[key]
 	if !ok {
 		return
 	}
 	delete(t.assists, key)
-	if !self.Alive || endMS < nowMS || t.rewarded[key] {
+	if !self.Alive || mark.generation != self.Generation || mark.endMS < nowMS || t.rewarded[key] {
 		return
 	}
 	t.rewarded[key] = true
@@ -347,13 +491,14 @@ func (t *PegasusBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 				}
 				cast.counts[key] = cnt + 1
 				if proj.SourceGeneration == self.Generation && self.Alive {
-					t.assists[key] = nowMS + 5000
+					t.assists[key] = pegasusAssist{endMS: nowMS + 5000, generation: self.Generation}
 				}
 			}
 		}
 		_, _ = self.Damage(a, target, raw, arena.DamageOptions{
 			School:           combatmath.SchoolEnergy,
 			SkillID:          proj.SkillTemplate,
+			BulletID:         proj.ID,
 			HasSourceGen:     true,
 			SourceGeneration: proj.SourceGeneration,
 		}, nowMS)
@@ -417,7 +562,9 @@ func (t *PegasusBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			applyBuffIDs(a, self, self, nowMS, tmpl)
 		}
 		emitSkillScene(a, self, 309201, start, start, self.ID)
-		emitCooldownSlot(a, self, 309211, 1, -1, nowMS+1000, 0, true)
+		if !t.borrowed {
+			emitCooldownSlot(a, self, 309211, 1, -1, nowMS+1000, 0, true)
+		}
 	case 10:
 		t.rCount--
 		if !t.rNextCharge.Active {

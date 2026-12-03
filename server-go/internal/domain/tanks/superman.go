@@ -37,12 +37,20 @@ func NewSupermanBehavior() arena.TankBehavior {
 
 func (t *SupermanBehavior) HandlesSlot0Cast() bool { return true }
 
+// ShiftDeadlines shifts unregistered active dash timestamps during Arena.ShiftAll.
+func (t *SupermanBehavior) ShiftDeadlines(deltaMS int64) {
+	if t.dash != nil {
+		t.dash.previous.Shift(deltaMS)
+	}
+}
+
 func (t *SupermanBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
 	emitCooldownSlot(a, self, supermanSlots[slot], slot, -1, self.CooldownEnd(slot), 0, false)
 }
 
 func (t *SupermanBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	self.Cooldowns.Delete(10)
+	t.dash = nil
 	t.nearby = 0
 	applyBuffIDs(a, self, self, nowMS, 328131)
 	t.stepAura(a, self.ID, self.Generation, nowMS)
@@ -54,11 +62,10 @@ func (t *SupermanBehavior) stepAura(a *arena.Arena, ownerID, gen int, atMS int64
 		if !ok || !cur.Alive || cur.Generation != gen {
 			return
 		}
-		t.stepAura(ar, ownerID, gen, dueMS+1000)
 		pos := cur.PositionAt(dueMS)
 		cnt := 0
 		for _, ac := range ar.ActorsInOrder() {
-			if ac.Alive && ac.Camp != cur.Camp && !ac.IsNPC && geometry.Dist(pos, ac.PositionAt(dueMS)) <= 408 {
+			if ac.Alive && ac.Camp != cur.Camp && !ac.IsNPC && ac.NPCTemplateID == 0 && geometry.Dist(pos, ac.PositionAt(dueMS)) <= 408 {
 				cnt++
 				if cnt == 5 {
 					break
@@ -74,6 +81,7 @@ func (t *SupermanBehavior) stepAura(a *arena.Arena, ownerID, gen int, atMS int64
 		if cnt > 0 {
 			applyBuffIDs(ar, cur, cur, dueMS, 328100+cnt, 328110+cnt, 328120+cnt)
 		}
+		t.stepAura(ar, ownerID, gen, dueMS+1000)
 	})
 }
 
@@ -104,7 +112,7 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	if slot == 2 {
 		bestD := math.Inf(1)
 		for _, ac := range a.ActorsInOrder() {
-			if !ac.Alive || ac.Camp == self.Camp || ac.IsUntargetable(a, nowMS) || !a.TeamVisible(self, ac, nowMS) {
+			if !ac.Alive || ac.Camp == self.Camp || isNonTankActor(ac) || ac.IsUntargetable(a, nowMS) || !a.TeamVisible(self, ac, nowMS) {
 				continue
 			}
 			d := geometry.Dist(start, ac.PositionAt(nowMS))
@@ -137,8 +145,13 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		d := geometry.Dist(start, dest)
 		dir := geometry.Point{X: (dest.X - start.X) / d, Y: (dest.Y - start.Y) / d}
 		endpoint := geometry.PointAt(start, dest, math.Min(1.0, 480.0/d))
-		origin := ptFromInt(self.PrepareDisplacement(a, nowMS, false, false))
-		dur := self.SetMotion(a, origin, endpoint, 600, 0, 3, nowMS)
+		before := intPoint(self.PositionAt(nowMS))
+		disp := self.PrepareDisplacement(a, nowMS, false, false)
+		origin := start
+		if disp != before {
+			origin = ptFromInt(disp)
+		}
+		dur := self.SetMotion(a, origin, endpoint, 600, 8, 3, nowMS)
 		self.ForcedUntil.Set(nowMS + dur)
 		dash := &supermanDash{
 			generation: self.Generation,
@@ -147,7 +160,6 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			direction:  dir,
 		}
 		dash.previous.Set(nowMS)
-		a.RegisterDeadline(&dash.previous)
 		t.dash = dash
 		applyBuffDur(a, self, self, 328212, dur, nowMS)
 		if self.Motion != nil {
@@ -171,7 +183,7 @@ func (t *SupermanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 	emitSkillScene(a, self, 328301, start, landing, target.ID)
 	if !immune {
 		spd := math.Max(1.0, geometry.Dist(origin, landing)*1000.0/900.0)
-		dur := target.SetMotion(a, origin, landing, spd, 0, 4, nowMS)
+		dur := target.SetMotion(a, origin, landing, spd, 8, 4, nowMS)
 		target.ForcedUntil.Set(nowMS + dur)
 		if target.Motion != nil {
 			emitForceMove1578(a, target.ID, origin, target.Motion.Dest, dur)
@@ -239,13 +251,13 @@ func (t *SupermanBehavior) stepDash(a *arena.Arena, ownerID int, dash *supermanD
 			if tgt.Alive && !immune {
 				origin := tgt.PositionAt(dueMS)
 				pDest := geometry.Point{X: origin.X + dash.direction.X*72, Y: origin.Y + dash.direction.Y*72}
-				dur := tgt.SetMotion(ar, origin, pDest, 480, 0, 1, dueMS)
+				dur := tgt.SetMotion(ar, origin, pDest, 480, 8, 1, dueMS)
 				tgt.ForcedUntil.Set(dueMS + dur)
 				if tgt.Motion != nil {
 					emitMoveScene(ar, tgt, intPoint(tgt.Motion.Dest), 480, 1)
 				}
 			}
-			if !tgt.IsNPC {
+			if !tgt.IsNPC && tgt.NPCTemplateID == 0 {
 				dash.count++
 				if dash.count > 4 {
 					dash.count = 4

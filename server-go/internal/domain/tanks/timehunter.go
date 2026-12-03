@@ -1,6 +1,7 @@
 package tanks
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -63,6 +64,8 @@ func NewTimeHunterBehavior() arena.TankBehavior {
 func (t *TimeHunterBehavior) HandlesSlot0Cast() bool { return true }
 
 func (t *TimeHunterBehavior) IsReady() bool { return t.ready != nil }
+
+func (t *TimeHunterBehavior) IsChanneling() bool { return t.channel != nil }
 
 // CooldownPacket returns the active cooldown packet for slot, overriding slot 10
 // with 325701 and worm.begin+300 while the wormhole warp window is active.
@@ -155,6 +158,17 @@ func (t *TimeHunterBehavior) endRewind(a *arena.Arena, self *arena.TankActor, no
 	removeBuffIDs(a, self, nowMS, 325201, 325202, 325211, 325212, 325213)
 }
 
+func emitTHMoveScene(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *TimeHunterBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ string, nowMS int64) {
 	cast := t.channel
 	if cast == nil {
@@ -181,7 +195,7 @@ func (t *TimeHunterBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ 
 						tgt.Position = intPoint(tgt.PositionAt(nowMS))
 						tgt.Motion = nil
 						tgt.ForcedUntil.Set(nowMS)
-						emitMoveScene(a, tgt, tgt.Position, 0, 5)
+						emitTHMoveScene(a, tgt, tgt.Position, 0, 5)
 					}
 				}
 				for _, tmpl := range []int{325601, 325603, 325604, 325607} {
@@ -260,14 +274,14 @@ func (t *TimeHunterBehavior) pulse(a *arena.Arena, self *arena.TankActor, cast *
 			rem := geometry.Dist(start, pos)
 			frac := math.Min(27.0, math.Max(0, rem-72.0)) / math.Max(1.0, rem)
 			dest := geometry.PointAt(start, pos, frac)
-			dur := tgt.SetMotion(a, start, dest, 90, 0, 1, nowMS)
+			dur := tgt.SetMotion(a, start, dest, 90, 8, 1, nowMS)
 			tgt.ForcedUntil.Set(nowMS + dur)
 			if cast.pulls == nil {
 				cast.pulls = make(map[int]thPull)
 			}
 			cast.pulls[tgt.ID] = thPull{generation: tgt.Generation, motion: tgt.Motion}
 			if tgt.Motion != nil {
-				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 90, 1)
+				emitTHMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 90, 1)
 			}
 		}
 	}
@@ -322,7 +336,7 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 			cur.Motion = nil
 			cur.ForcedUntil.Set(dueMS)
 			emitSkillScene(ar, cur, 325701, curStart, ptFromInt(bDest), 0)
-			emitMoveScene(ar, cur, bDest, 0, 5)
+			emitTHMoveScene(ar, cur, bDest, 0, 5)
 			cur.SyncSpeed(ar, dueMS)
 		})
 		t.emitCD(a, self, 10, true, nowMS)
@@ -350,11 +364,12 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 	switch slot {
 	case 1:
 		id := a.AddObject(325221, self.Camp, self.ID, intPoint(start))
-		rw := &thRewind{id: id, pos: start, hp: self.HP}
+		hpSnap := new(apd.Decimal)
+		hpSnap.Set(self.HP)
+		rw := &thRewind{id: id, pos: start, hp: hpSnap}
 		rw.begin.Set(nowMS)
 		a.RegisterDeadline(&rw.begin)
 		t.rewind = rw
-		applyBuffIDs(a, self, self, nowMS, 325201, 325202, 325211, 325212)
 		a.Queue(nowMS+2000, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
 			if !ok || t.rewind != rw || !cur.Alive {
@@ -383,9 +398,10 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 				hp = cur.MaxHP
 			}
 			cur.CommitHP(ar, hp, cur, false, dueMS)
-			emitMoveScene(ar, cur, cur.Position, 0, 5)
+			emitTHMoveScene(ar, cur, cur.Position, 0, 5)
 			t.endRewind(ar, cur, dueMS)
 		})
+		applyBuffIDs(a, self, self, nowMS, 325201, 325202, 325211, 325212)
 	case 10:
 		warnID := a.AddObject(325501, self.Camp, self.ID, intPoint(dest))
 		id := a.AddObject(325504, self.Camp, self.ID, intPoint(dest))
@@ -399,7 +415,23 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 				return
 			}
 			ar.RemoveObject(worm.warning, false)
-			worm.npc = ar.AddObjectWithType(5, 325511, cur.Camp, cur.ID, intPoint(worm.pos))
+			worm.npc = ar.NewObjectID(arena.ObjectTypeRobo)
+			ar.TrackSceneObject(worm.npc)
+			wp := intPoint(worm.pos)
+			pkt := arena.EncodeSpawnObject(ar.SceneID, worm.npc, 325511, int16(wp.X), int16(wp.Y), 1, uint8(cur.Camp), 1, uint32(cur.ID))
+			binary.LittleEndian.PutUint16(pkt.Payload[33:35], 2)
+			buf := make([]byte, len(pkt.Payload)+26)
+			copy(buf, pkt.Payload)
+			off := 35
+			for _, bTpl := range []uint32{325511, 325512} {
+				binary.LittleEndian.PutUint32(buf[off:off+4], bTpl)
+				binary.LittleEndian.PutUint32(buf[off+4:off+8], ar.NewObjectID(arena.ObjectTypeBuff))
+				buf[off+8] = 1
+				binary.LittleEndian.PutUint32(buf[off+9:off+13], uint32(cur.ID))
+				off += 13
+			}
+			pkt.Payload = buf
+			ar.EmitPacket(pkt)
 		})
 		a.Queue(nowMS+3500, func(ar *arena.Arena, dueMS int64) {
 			cur, ok := ar.Actor(ownerID)
@@ -413,7 +445,10 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		})
 		a.Queue(nowMS+3800, func(ar *arena.Arena, dueMS int64) {
 			ar.RemoveObject(worm.id, false)
-			ar.RemoveObject(worm.npc, true)
+			if worm.npc != 0 {
+				ar.QueueSceneUpdate().Removed = append(ar.QueueSceneUpdate().Removed, worm.npc)
+				ar.UntrackSceneObject(worm.npc)
+			}
 			if t.worm == worm {
 				t.worm = nil
 			}
@@ -435,12 +470,12 @@ func (t *TimeHunterBehavior) Cast(a *arena.Arena, self *arena.TankActor, req are
 		id := a.AddObject(325614, self.Camp, self.ID, intPoint(start))
 		cast := &thCast{id: id, slot: 2, skill: 325601, dest: start, power: power}
 		t.ready = cast
+		t.stepChannel(a, ownerID, cast, 0, nowMS+200)
 		self.Position = intPoint(start)
 		self.Motion = nil
 		for _, tmpl := range []int{325611, 325612, 325613} {
 			applyBuffDur(a, self, self, tmpl, 3200, nowMS)
 		}
-		t.stepChannel(a, ownerID, cast, 0, nowMS+200)
 	}
 	self.SyncSpeed(a, nowMS)
 	return true

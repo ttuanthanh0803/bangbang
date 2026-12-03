@@ -58,12 +58,6 @@ func (t *SonTinhBehavior) HandlesSlot0Cast() bool { return true }
 
 func (t *SonTinhBehavior) IsReady() bool { return t.ready != nil }
 
-// ShiftDeadlines shifts active form and rage deadlines when Arena.ShiftAll runs on pause/resume.
-func (t *SonTinhBehavior) ShiftDeadlines(deltaMS int64) {
-	t.rageUntil.Shift(deltaMS)
-	t.formEnd.Shift(deltaMS)
-}
-
 // CooldownPacket returns the active cooldown packet for slot, overriding slot 0
 // with 326331 during active form and slot 2 with 326371 while in form.
 func (t *SonTinhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
@@ -83,7 +77,7 @@ func (t *SonTinhBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, 
 }
 
 func (t *SonTinhBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot && a.DamageContextID != 0 {
 		return
 	}
 	active := t.form != nil && t.form.phase == "active"
@@ -106,7 +100,8 @@ func (t *SonTinhBehavior) emitSlots(a *arena.Arena, self *arena.TankActor) {
 func (t *SonTinhBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.formEnd, &t.rageUntil)
 	if self.Cooldowns != nil {
-		for s, sk := range sontinhSlots {
+		for _, s := range []int{0, 1, 2, 10} {
+			sk := sontinhSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -170,6 +165,7 @@ func (t *SonTinhBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS i
 		return
 	}
 	pos := self.PrepareDisplacement(a, nowMS, false, false)
+	self.DeathFloor = 0
 	self.Position = pos
 	self.Motion = nil
 	self.ForcedUntil.Set(nowMS)
@@ -183,9 +179,6 @@ func (t *SonTinhBehavior) endForm(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (t *SonTinhBehavior) OnBeforeCommitHP(a *arena.Arena, self *arena.TankActor, hp *apd.Decimal, nowMS int64) (*apd.Decimal, bool) {
-	if t.form != nil && t.form.phase == "gathering" && hp.Sign() <= 0 {
-		return pycompat.DecimalFromInt(1), true
-	}
 	if t.form != nil && t.form.phase == "active" && hp.Sign() <= 0 {
 		t.endForm(a, self, nowMS)
 		return self.HP, true
@@ -215,11 +208,11 @@ func (t *SonTinhBehavior) fire(a *arena.Arena, self *arena.TankActor, start, des
 	}
 	rage := t.rageUntil.Active && t.rageUntil.AtMS > nowMS
 	ls := pycompat.MustDecimal("0.25")
-	var shared map[arena.ActorGenKey]bool
+	var shared map[arena.ActorGenKey]struct{}
 	angles := []float64{0}
 	if rage {
 		ls = pycompat.MustDecimal("0.5")
-		shared = make(map[arena.ActorGenKey]bool)
+		shared = make(map[arena.ActorGenKey]struct{})
 		angles = []float64{0, -15, 15}
 	}
 	for _, off := range angles {
@@ -233,7 +226,7 @@ func (t *SonTinhBehavior) fire(a *arena.Arena, self *arena.TankActor, start, des
 			Power:           power,
 			SpeedMultiplier: 1.5,
 			Lifesteal:       ls,
-			Context:         shared,
+			SharedHits:      shared,
 		}, nowMS)
 	}
 }
@@ -242,30 +235,47 @@ func (t *SonTinhBehavior) hitTarget(a *arena.Arena, self, target *arena.TankActo
 	if !target.Alive {
 		return
 	}
-	if shared, ok := proj.Context.(map[arena.ActorGenKey]bool); ok && shared != nil {
+	if proj.SharedHits != nil {
 		key := arena.ActorGenKey{ID: target.ID, Generation: target.Generation}
-		if shared[key] {
+		if _, hit := proj.SharedHits[key]; hit {
 			return
 		}
-		shared[key] = true
+		proj.SharedHits[key] = struct{}{}
+	} else {
+		if proj.HasHit(target.ID) {
+			return
+		}
+		proj.RecordHit(target.ID)
 	}
 	var ls *apd.Decimal
 	if proj.SourceGeneration == self.Generation {
 		ls = proj.Lifesteal
 	}
 	_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
-		School:      combatmath.SchoolPhysical,
-		Basic:       true,
-		IgnoreArmor: proj.SkillTemplate == 326331,
-		Lifesteal:   ls,
+		School:           combatmath.SchoolPhysical,
+		SkillID:          proj.SkillTemplate,
+		Basic:            true,
+		BulletID:         proj.ID,
+		Reflected:        proj.Reflected,
+		IgnoreArmor:      proj.SkillTemplate == 326331,
+		Lifesteal:        ls,
+		AttackerAP:       proj.AttackerAP,
+		SourceGeneration: proj.SourceGeneration,
+		HasSourceGen:     true,
 	}, nowMS)
 	if target.Alive {
 		bonus := decMulStr(a.DecCtx, decSub(a.DecCtx, target.MaxHP, target.HP), "0.03")
 		_, _ = self.Damage(a, target, bonus, arena.DamageOptions{
-			School:      combatmath.SchoolPhysical,
-			Basic:       true,
-			IgnoreArmor: true,
-			Lifesteal:   ls,
+			School:           combatmath.SchoolPhysical,
+			SkillID:          proj.SkillTemplate,
+			Basic:            true,
+			BulletID:         proj.ID,
+			Reflected:        proj.Reflected,
+			IgnoreArmor:      true,
+			Lifesteal:        ls,
+			AttackerAP:       proj.AttackerAP,
+			SourceGeneration: proj.SourceGeneration,
+			HasSourceGen:     true,
 		}, nowMS)
 		applyBuffIDs(a, self, target, nowMS, 326112)
 		if proj.SkillTemplate == 326331 {
@@ -278,9 +288,14 @@ func (t *SonTinhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	if proj.SkillTemplate != 326100 && proj.SkillTemplate != 326331 {
 		return false
 	}
-	total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+	total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 	start := geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 	end := geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, tgt := range a.ActorsInOrder() {
@@ -296,7 +311,7 @@ func (t *SonTinhBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pr
 	}
 	wallFrac, hasWall := a.Map.WallContact(start, end, 0, nil, false)
 	if best != nil && (!hasWall || bestF < wallFrac) {
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		if self.ProjectileBlockedInArena(a, best, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -411,10 +426,18 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			t.formEnd.Set(dueMS + 14600)
 			t.form = form
 			cur.CommitHP(ar, cur.MaxHP, cur, false, dueMS)
+			cur.DeathFloor = 1
 			curDest := ptFromInt(cur.BlinkDestination(ar, cur.PositionAt(dueMS), ready.dest, dueMS))
 			cur.Position = intPoint(curDest)
 			cur.Motion = nil
-			emitMoveScene(ar, cur, cur.Position, 0, 5)
+			ar.QueueSceneUpdate().Moves = append(ar.QueueSceneUpdate().Moves, arena.MoveEvent{
+				Owner:     uint32(cur.ID),
+				X:         int16(cur.Position.X),
+				Y:         int16(cur.Position.Y),
+				Speed:     0,
+				Direction: 8,
+				Kind:      5,
+			})
 			applyBuffIDs(ar, cur, cur, dueMS, 326301, 326304, 326305, 326306, 326307, 326308, 326316)
 			objID := ar.AddObject(326309, cur.Camp, cur.ID, cur.Position)
 			ar.Queue(dueMS+1000, func(a2 *arena.Arena, lMS int64) {
@@ -438,6 +461,7 @@ func (t *SonTinhBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 						return
 					}
 					form.phase = "active"
+					c3.DeathFloor = 0
 					removeBuffIDs(a3, c3, fMS, 326304, 326305)
 					for _, tmpl := range []int{326309, 326310, 326316, 326321, 326322} {
 						applyBuffDur(a3, c3, c3, tmpl, 12000, fMS)

@@ -2,6 +2,7 @@ package tanks
 
 import (
 	"math"
+	"sort"
 
 	"github.com/cockroachdb/apd/v3"
 
@@ -38,10 +39,27 @@ type DiaoChanBehavior struct {
 	dash            *diaoChanCast
 	spaceCount      int
 	spaceNextCharge arena.Deadline
+	borrowed        bool
 }
 
 func newDiaoChanBehavior(_ *gamedata.Catalog) *DiaoChanBehavior {
 	return &DiaoChanBehavior{spaceCount: 3}
+}
+
+// SetBorrowedMode suppresses DiaoChan's independent mark and skill lifesteal passives when piloted by Kakashi.
+func (d *DiaoChanBehavior) SetBorrowedMode(borrowed bool) {
+	d.borrowed = borrowed
+}
+
+func diaoChanMoveScene(a *arena.Arena, self *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(self.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
 }
 
 // HandlesSlot0Cast prevents TankActor.executeCast from falling back to generic physical shots on rejected slot-0 casts.
@@ -78,7 +96,8 @@ func (d *DiaoChanBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range diaoChanSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := diaoChanSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -146,7 +165,7 @@ func (d *DiaoChanBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ st
 		self.Position = pos
 		self.Motion = nil
 		self.ForcedUntil.Set(nowMS)
-		emitMoveScene(a, self, pos, 0, 5)
+		diaoChanMoveScene(a, self, pos, 0, 5)
 	}
 	self.SyncSpeed(a, nowMS)
 }
@@ -168,7 +187,7 @@ func (d *DiaoChanBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS i
 }
 
 func (d *DiaoChanBehavior) applyMark(a *arena.Arena, self, target *arena.TankActor, power *apd.Decimal, gen int, nowMS int64) {
-	if !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 49}, nowMS)) {
+	if d.borrowed || !target.Alive || (target.Behavior != nil && target.Behavior.RejectBuff(a, target, arena.BuffSpec{EffectType: 49}, nowMS)) {
 		return
 	}
 	count := 0
@@ -177,20 +196,24 @@ func (d *DiaoChanBehavior) applyMark(a *arena.Arena, self, target *arena.TankAct
 			count = i + 1
 		}
 	}
-	removeBuffIDs(a, target, nowMS, diaoChanMarks...)
+	for _, tmpl := range diaoChanMarks {
+		if target.HasBuff(tmpl, nowMS) {
+			target.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 	if count < 4 {
 		applyBuffIDs(a, self, target, nowMS, diaoChanMarks[count])
 		return
 	}
 	pos := target.PositionAt(nowMS)
 	applyBuffIDs(a, self, target, nowMS, 348122)
-	var steal *apd.Decimal
-	if self.Alive && gen == self.Generation {
-		steal = pycompat.MustDecimal("0.25")
-	}
 	for _, v := range a.ActorsInOrder() {
 		if !v.Alive || v.Camp == self.Camp || geometry.Dist(pos, v.PositionAt(nowMS)) > 192 {
 			continue
+		}
+		var steal *apd.Decimal
+		if self.Alive && gen == self.Generation {
+			steal = pycompat.MustDecimal("0.25")
 		}
 		_, _ = self.Damage(a, v, power, arena.DamageOptions{
 			School:    combatmath.SchoolTrue,
@@ -202,7 +225,7 @@ func (d *DiaoChanBehavior) applyMark(a *arena.Arena, self, target *arena.TankAct
 
 func (d *DiaoChanBehavior) impact(a *arena.Arena, self, target *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) {
 	var steal *apd.Decimal
-	if self.Alive && proj.SourceGeneration == self.Generation {
+	if !d.borrowed && self.Alive && proj.SourceGeneration == self.Generation {
 		steal = pycompat.MustDecimal("0.25")
 	}
 	_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
@@ -255,10 +278,10 @@ func (d *DiaoChanBehavior) stepCharm(a *arena.Arena, ownerID int, ch *diaoChanCh
 		rem := geometry.Dist(origin, center)
 		moveDist := math.Min(spd*float64(step)/1000.0, math.Max(0, rem-72))
 		dest := geometry.PointAt(origin, center, moveDist/math.Max(1, rem))
-		dur := tgt.SetMotion(a, origin, dest, spd, 0, 1, nowMS)
+		dur := tgt.SetMotion(a, origin, dest, spd, 8, 1, nowMS)
 		tgt.ForcedUntil.Set(nowMS + dur)
 		if tgt.Motion != nil {
-			emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
+			diaoChanMoveScene(a, tgt, intPoint(tgt.Motion.Dest), int16(spd), 1)
 		}
 	}
 	if nowMS+step < ch.end.AtMS {
@@ -311,6 +334,11 @@ func (d *DiaoChanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 		end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/denom))
 		reached = nowMS >= proj.Finish.AtMS
 	}
+	if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
+	}
 	rad := 36.0
 	if fan {
 		rad = 84.0
@@ -335,15 +363,14 @@ func (d *DiaoChanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			}
 		}
 	}
-	for i := 0; i < len(contacts); i++ {
-		for j := i + 1; j < len(contacts); j++ {
-			if contacts[j].frac < contacts[i].frac || (contacts[j].frac == contacts[i].frac && contacts[j].target.ID < contacts[i].target.ID) {
-				contacts[i], contacts[j] = contacts[j], contacts[i]
-			}
+	sort.SliceStable(contacts, func(i, j int) bool {
+		if contacts[i].frac != contacts[j].frac {
+			return contacts[i].frac < contacts[j].frac
 		}
-	}
+		return contacts[i].target.ID < contacts[j].target.ID
+	})
 	for _, c := range contacts {
-		if a.CheckAbsorbed(self, proj, start, end, prevMS, nowMS) || self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, c.target, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true
@@ -378,8 +405,15 @@ func (d *DiaoChanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 				OwnerID:          self.ID,
 				SkillTemplate:    348311,
 				School:           combatmath.SchoolEnergy,
+				Basic:            proj.Basic,
 				Raw:              decMulStr(a.DecCtx, proj.Power, "1.8"),
+				AttackerAP:       proj.AttackerAP,
 				Power:            proj.Power,
+				Lifesteal:        proj.Lifesteal,
+				Reflected:        proj.Reflected,
+				Proc:             proj.Proc,
+				InverseArmor:     proj.InverseArmor,
+				CriticalDisplay:  proj.CriticalDisplay,
 				Start:            pos,
 				End:              dest,
 				Pos:              pos,
@@ -392,7 +426,6 @@ func (d *DiaoChanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			ret.Begin.Set(nowMS)
 			ret.Previous.Set(nowMS)
 			ret.Finish.Set(nowMS + dur)
-			a.RegisterDeadline(&ret.Begin, &ret.Previous, &ret.Finish)
 			a.RegisterProjectile(ret)
 			emitFireScene(a, retID, self, pos, dest, int16(spd), 348311)
 			ownerID := self.ID
@@ -451,7 +484,7 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		return true
 	}
 	if slot == 1 {
-		dest = ptFromInt(self.MoveDestination(a, start, aimedPoint(start, dest, 360, true), nowMS))
+		dest = ptFromInt(self.MoveDestination(a, start, geometry.PointAt(start, dest, 360.0/geometry.Dist(start, dest)), nowMS))
 	}
 	cast := &diaoChanCast{slot: slot, dest: dest, power: power, generation: self.Generation}
 	d.ready = cast
@@ -473,7 +506,7 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 		emitSkillScene(ar, cur, diaoChanSlots[cast.slot], curStart, cast.dest, 0)
 		switch cast.slot {
 		case 1:
-			dur := cur.SetMotion(ar, curStart, cast.dest, 960, 0, 3, dueMS)
+			dur := cur.SetMotion(ar, curStart, cast.dest, 960, 8, 3, dueMS)
 			cur.ForcedUntil.Set(dueMS + dur)
 			d.dash = cast
 			ar.Queue(dueMS+dur, func(ar2 *arena.Arena, endMS int64) {
@@ -492,7 +525,7 @@ func (d *DiaoChanBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena
 			applyBuffDur(ar, cur, cur, 348202, 1000, dueMS)
 			applyBuffIDs(ar, cur, cur, dueMS, 348203, 348204, 348205, 348211)
 			if cur.Motion != nil {
-				emitMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
+				diaoChanMoveScene(ar, cur, intPoint(cur.Motion.Dest), 960, 3)
 			}
 		case 10:
 			cur.Shoot(ar, cast.dest, arena.ShootOptions{

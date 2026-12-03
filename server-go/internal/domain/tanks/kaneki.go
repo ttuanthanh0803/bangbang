@@ -11,20 +11,38 @@ import (
 
 var kanekiSlots = map[int]int{0: 350100, 1: 350201, 2: 350301, 10: 350401}
 
+type kanekiCapKind uint8
+
+const (
+	kanekiCapBullet kanekiCapKind = iota + 1
+	kanekiCapContext
+)
+
+type kanekiCapKey struct {
+	kind kanekiCapKind
+	id   uint32
+}
+
 // KanekiBehavior ports server/domain/actions/kaneki_actions.py (10000076).
 type KanekiBehavior struct {
 	arena.BaseBehavior
+	borrowed       bool
 	rCount         int
 	rNextCharge    arena.Deadline
 	passiveReadyAt arena.Deadline
-	hitCaps        map[uint32]*apd.Decimal
+	hitCaps        map[kanekiCapKey]*apd.Decimal
 }
 
 func newKanekiBehavior(_ *gamedata.Catalog) *KanekiBehavior {
 	return &KanekiBehavior{
 		rCount:  2,
-		hitCaps: make(map[uint32]*apd.Decimal),
+		hitCaps: make(map[kanekiCapKey]*apd.Decimal),
 	}
+}
+
+// SetBorrowedMode suppresses independent passive procs and slot overwrites when piloted by Kakashi's borrowed E.
+func (k *KanekiBehavior) SetBorrowedMode(borrowed bool) {
+	k.borrowed = borrowed
 }
 
 func (k *KanekiBehavior) HandlesSlot0Cast() bool {
@@ -32,7 +50,7 @@ func (k *KanekiBehavior) HandlesSlot0Cast() bool {
 }
 
 func (k *KanekiBehavior) syncRCharge(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if k.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(10)
@@ -53,10 +71,11 @@ func (k *KanekiBehavior) syncRCharge(self *arena.TankActor) {
 }
 
 func (k *KanekiBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if k.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range kanekiSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := kanekiSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -68,6 +87,9 @@ func (k *KanekiBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (k *KanekiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if k.borrowed {
+		return
+	}
 	cnt := int8(-1)
 	var nextCharge int64
 	if slot == 10 {
@@ -80,6 +102,9 @@ func (k *KanekiBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int)
 }
 
 func (k *KanekiBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, slot int, _ int64) *arena.Packet {
+	if k.borrowed {
+		return nil
+	}
 	sid, ok := kanekiSlots[slot]
 	if !ok {
 		return nil
@@ -97,15 +122,18 @@ func (k *KanekiBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, s
 }
 
 func (k *KanekiBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if k.borrowed {
+		return
+	}
 	a.RegisterDeadline(&k.rNextCharge, &k.passiveReadyAt)
-	k.hitCaps = make(map[uint32]*apd.Decimal)
+	k.hitCaps = make(map[kanekiCapKey]*apd.Decimal)
 	k.passiveReadyAt.Clear()
 	k.syncCooldownSlots(self)
 	self.ApplyBuff(a, arena.BuffSpec{TemplateID: 350101, SourceID: self.ID}, nowMS)
 }
 
-func (k *KanekiBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, _ *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
-	if !self.HasBuff(350302, nowMS) {
+func (k *KanekiBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount *apd.Decimal, src *arena.TankActor, opts arena.DamageOptions, nowMS int64) *apd.Decimal {
+	if opts.ResolvedDamage != nil || !self.HasBuff(350302, nowMS) {
 		return amount
 	}
 	cap := decMulStr(a.DecCtx, self.MaxHP, "0.05")
@@ -113,13 +141,21 @@ func (k *KanekiBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount 
 	if err := a.DecCtx.QuantizeMilli(&q, cap); err == nil {
 		cap = &q
 	}
-	if opts.BulletID == 0 {
+	var key kanekiCapKey
+	switch {
+	case !opts.Reflected && opts.BulletID != 0:
+		key = kanekiCapKey{kind: kanekiCapBullet, id: opts.BulletID}
+	case !opts.Reflected && opts.BulletID == 0 && a.CurrentFlight != nil && src != nil && a.CurrentFlight.OwnerID == src.ID:
+		key = kanekiCapKey{kind: kanekiCapBullet, id: a.CurrentFlight.ID}
+	case !opts.Reflected && a.DamageContextID != 0 && src != nil && a.ActiveCaster == src:
+		key = kanekiCapKey{kind: kanekiCapContext, id: a.DamageContextID}
+	default:
 		if cap.Cmp(amount) < 0 {
 			return cap
 		}
 		return amount
 	}
-	rem, ok := k.hitCaps[opts.BulletID]
+	rem, ok := k.hitCaps[key]
 	if !ok {
 		rem = cap
 	}
@@ -127,12 +163,12 @@ func (k *KanekiBehavior) LimitHit(a *arena.Arena, self *arena.TankActor, amount 
 	if rem.Cmp(allowed) < 0 {
 		allowed = rem
 	}
-	k.hitCaps[opts.BulletID] = decSub(a.DecCtx, rem, allowed)
+	k.hitCaps[key] = decSub(a.DecCtx, rem, allowed)
 	return allowed
 }
 
 func (k *KanekiBehavior) proc(a *arena.Arena, self *arena.TankActor, gen int, nowMS int64) {
-	if !self.Alive || gen != self.Generation || (k.passiveReadyAt.Active && nowMS < k.passiveReadyAt.AtMS) {
+	if k.borrowed || !self.Alive || gen != self.Generation || (k.passiveReadyAt.Active && nowMS < k.passiveReadyAt.AtMS) {
 		return
 	}
 	k.passiveReadyAt.Set(nowMS + 100)
@@ -140,6 +176,9 @@ func (k *KanekiBehavior) proc(a *arena.Arena, self *arena.TankActor, gen int, no
 }
 
 func (k *KanekiBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if k.borrowed {
+		return
+	}
 	for k.rNextCharge.Active && k.rNextCharge.AtMS <= nowMS {
 		k.rCount = min(2, k.rCount+1)
 		if k.rCount < 2 {
@@ -149,6 +188,21 @@ func (k *KanekiBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		}
 		k.syncRCharge(self)
 		k.emitCD(a, self, 10)
+	}
+	if len(k.hitCaps) > 0 {
+		live := make(map[uint32]struct{})
+		for _, proj := range a.ActiveProjectiles() {
+			live[proj.ID] = struct{}{}
+		}
+		for key := range k.hitCaps {
+			if key.kind != kanekiCapBullet {
+				delete(k.hitCaps, key)
+				continue
+			}
+			if _, ok := live[key.id]; !ok {
+				delete(k.hitCaps, key)
+			}
+		}
 	}
 }
 
@@ -165,13 +219,25 @@ func (k *KanekiBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		current := self.Alive && self.Generation == proj.SourceGeneration
 		missing := decSub(a.DecCtx, self.MaxHP, self.HP)
 		raw := decAdd(a.DecCtx, decMulStr(a.DecCtx, proj.Power, "1.47"), decMulStr(a.DecCtx, missing, "0.1"))
-		out := dealSchoolDamage(a, self, target, raw, combatmath.SchoolPhysical, 350211, nowMS)
+		out, _ := self.Damage(a, target, raw, arena.DamageOptions{
+			School:           combatmath.SchoolPhysical,
+			SkillID:          350211,
+			BulletID:         proj.ID,
+			SourceGeneration: proj.SourceGeneration,
+			HasSourceGen:     true,
+		}, nowMS)
 		if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
 			k.proc(a, self, proj.SourceGeneration, nowMS)
 		}
 		if current {
 			_, _ = self.RestoreHP(a, decMulStr(a.DecCtx, self.MaxHP, "0.1"), self, nowMS)
-			self.SetCooldown(1, 350201, nowMS+self.SkillCooldown(a, 1500, 1))
+			cdSkill := 350201
+			if k.borrowed {
+				if cs, ok := self.Cooldowns.Get(1); ok && cs.SkillID != 0 {
+					cdSkill = cs.SkillID
+				}
+			}
+			self.SetCooldown(1, cdSkill, nowMS+self.SkillCooldown(a, 1500, 1))
 			k.emitCD(a, self, 1)
 		}
 		applyBuffIDs(a, self, target, nowMS, 350215)
@@ -258,7 +324,10 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		k.syncRCharge(self)
 		missing := decSub(a.DecCtx, self.MaxHP, self.HP)
 		raw := decAdd(a.DecCtx, decMulStr(a.DecCtx, power, "1.64"), decMulStr(a.DecCtx, missing, "0.1"))
-		for _, tgt := range coneEnemyTargets(a, self, start, dest, 408, 60, nowMS) {
+		for _, tgt := range areaEnemyTargets(a, self, start, -1, nowMS) {
+			if !inCone(tgt.PositionAt(nowMS), start, dest, 408, 60) {
+				continue
+			}
 			out := dealSchoolDamage(a, self, tgt, raw, combatmath.SchoolPhysical, 350401, nowMS)
 			if out.Applied && out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0 {
 				k.proc(a, self, self.Generation, nowMS)
@@ -267,7 +336,7 @@ func (k *KanekiBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			applyBuffIDs(a, self, tgt, nowMS, 350405)
 		}
 	case 2:
-		k.hitCaps = make(map[uint32]*apd.Decimal)
+		k.hitCaps = make(map[kanekiCapKey]*apd.Decimal)
 		applyBuffIDs(a, self, self, nowMS, 350301, 350302, 350303)
 		k.queueRegen(a, self, self.Generation, self.BuffVersion(350301), 1, nowMS+500)
 	}

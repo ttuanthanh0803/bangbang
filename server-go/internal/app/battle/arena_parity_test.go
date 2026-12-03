@@ -573,3 +573,311 @@ func TestSoloMatchStreamingForViewerAndMapObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestDeathModeRoundTransitionCleansUpMinionTurretsAndMapObjects(t *testing.T) {
+	t.Parallel()
+	cat := loadCatalog(t)
+	clk := clock.NewFake(time.Unix(1700000000, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mgr := battle.NewManager(battle.ManagerConfig{
+		Catalog: cat,
+		Clock:   clk,
+	})
+	defer mgr.Close()
+
+	sh, err := mgr.StartSharedMatch(ctx, battle.SharedBattleRequest{
+		MatchUUID:    "death-round-cleanup",
+		RoomID:       505001,
+		SceneID:      505001,
+		MapID:        40,
+		RoomType:     2,
+		Mode:         "pk_robo",
+		TickInterval: 10 * time.Millisecond,
+		SkipDBCommit: true,
+		Humans: []battle.SharedHumanSpec{
+			{ProfileID: 5001, AcctID: 5001, ActorID: 1, Name: "MinionP1", Camp: 1, TankID: 10000060, TankLevel: 5},
+			{ProfileID: 5002, AcctID: 5002, ActorID: 2, Name: "ThuyTinhP2", Camp: 2, TankID: 10000079, TankLevel: 5},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSharedMatch(40): %v", err)
+	}
+
+	// 1. Advance past 3s intro lock, plus 75s inside safe zone so total match time across 3 rounds will exceed 150s.
+	clk.Advance(3100 * time.Millisecond)
+	if !sh.Arena.Do(func(a *arena.Arena) {
+		a.Step(clk.NowMillis())
+		p1, _ := a.Actor(1)
+		p2, _ := a.Actor(2)
+		p1.Position = modes.DeathCenter(40)
+		p2.Position = modes.DeathCenter(40)
+		clk.Advance(75000 * time.Millisecond)
+		a.Step(clk.NowMillis())
+		p1.Position = p1.Spawn
+		p2.Position = p2.Spawn
+	}) {
+		t.Fatal("Arena.Do(intro) returned false")
+	}
+
+	// 2. Round 1: Minion places 2 turrets (slot 1) + W device (slot 2); ThuyTinh places water wall (slot 1);
+	// destroy a destructible brick and spawn a ground drop, then end Round 1 while turrets/device are still alive.
+	var turretIDs []uint32
+	var deviceID uint32
+	var trapID uint32
+	var destroyedBrickID int
+	var dropID uint32
+	if !sh.Arena.Do(func(a *arena.Arena) {
+		p1, _ := a.Actor(1)
+		p2, _ := a.Actor(2)
+
+		// Place 2 Minion turrets near p1.
+		for _, dx := range []int{72, -72} {
+			dest := geometry.IntPoint{X: p1.Position.X + dx, Y: p1.Position.Y}
+			if !a.Map.CanWalkTo(geometry.Point{X: float64(dest.X), Y: float64(dest.Y)}) {
+				dest = p1.Position
+			}
+			a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+				SceneID: sh.SceneID,
+				Slot:    1,
+				DX:      int16(dest.X),
+				DY:      int16(dest.Y),
+			}), clk.NowMillis())
+			clk.Advance(1100 * time.Millisecond)
+			a.Step(clk.NowMillis())
+		}
+
+		// Place Minion W device (slot 2 -> spawns 20007 at +1000ms).
+		a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+			SceneID: sh.SceneID,
+			Slot:    2,
+			DX:      int16(p1.Position.X),
+			DY:      int16(p1.Position.Y),
+		}), clk.NowMillis())
+		clk.Advance(1050 * time.Millisecond)
+		pkts := a.Step(clk.NowMillis())
+		for _, p := range pkts {
+			if p.MsgID == protocol.MsgSBattleSpawnObj {
+				if ev, err := arena.DecodeSpawnObject(p.Payload); err == nil && ev.TemplateID == 20007 {
+					deviceID = ev.ObjectID
+				}
+			}
+		}
+
+		// Place ThuyTinh water wall (slot 1) with non-zero direction and also add a persistent dynamic map object.
+		a.HandleInput(2, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+			SceneID: sh.SceneID,
+			Slot:    1,
+			DX:      int16(p2.Position.X - 120),
+			DY:      int16(p2.Position.Y),
+		}), clk.NowMillis())
+		trapID = a.AddObject(303301, p2.Camp, p2.ID, p2.Position)
+
+		// Destroy a destructible brick and trigger a pickup drop.
+		for _, act := range a.ActorsInOrder() {
+			if act.IsMapObject && act.Alive && !act.IsBase && !act.IsMapTurret {
+				if mb, ok := act.Behavior.(*arena.MapObjectBehavior); ok && !mb.RepairBox {
+					destroyedBrickID = act.ID
+					_, _ = p1.Damage(a, act, pycompat.DecimalFromInt(999999), arena.DamageOptions{
+						School: combatmath.SchoolTrue,
+					}, clk.NowMillis())
+					break
+				}
+			}
+		}
+		if len(sh.PKRuntime.Drops) == 0 && len(a.MapObjects.Drops.Keys()) == 0 {
+			dropID = a.NewObjectID(arena.ObjectTypeMapObject)
+			sh.PKRuntime.Drops[dropID] = modes.DropItem{ID: dropID, Template: 412, Pos: p1.Position}
+			sh.PKRuntime.DropOrder = append(sh.PKRuntime.DropOrder, dropID)
+		} else if len(sh.PKRuntime.DropOrder) > 0 {
+			dropID = sh.PKRuntime.DropOrder[0]
+		} else {
+			dropID = a.MapObjects.Drops.Keys()[0]
+		}
+
+		for _, act := range a.ActorsInOrder() {
+			if act.IsSummon && act.Alive {
+				turretIDs = append(turretIDs, uint32(act.ID))
+			}
+		}
+		if len(turretIDs) < 2 {
+			t.Fatalf("expected 2 Minion turrets in Round 1, got %d", len(turretIDs))
+		}
+		if deviceID == 0 {
+			t.Fatal("expected Minion W device (20007) in Round 1")
+		}
+		if len(a.WaterWallRects(clk.NowMillis())) == 0 {
+			t.Fatal("expected ThuyTinh water walls in Round 1")
+		}
+
+		// Put a Map 40 portal on cooldown.
+		if sh.PKRuntime.Portals != nil && len(sh.PKRuntime.Portals.PortalOrder) > 0 {
+			p := sh.PKRuntime.Portals.Portals[sh.PKRuntime.Portals.PortalOrder[0]]
+			p.State = 2
+			p.ReadyAt.Set(clk.NowMillis() + 10000)
+		}
+
+		// Kill P2 to end Round 1 (first hit triggers ThuyTinh's 2s ice stasis passive; second hit after 2050ms finishes P2).
+		p2.CommitHP(a, pycompat.DecimalFromInt(0), p1, false, clk.NowMillis())
+		clk.Advance(2050 * time.Millisecond)
+		a.Step(clk.NowMillis())
+		p2.CommitHP(a, pycompat.DecimalFromInt(0), p1, false, clk.NowMillis())
+		a.Step(clk.NowMillis())
+		if sh.PKRuntime.Death.RoundPhase != "result" || sh.PKRuntime.Death.Scores[1] != 1 {
+			t.Fatalf("expected Round 1 result phase with camp 1 score=1, got phase=%s scores=%v",
+				sh.PKRuntime.Death.RoundPhase, sh.PKRuntime.Death.Scores)
+		}
+	}) {
+		t.Fatal("Arena.Do(round1) returned false")
+	}
+
+	// 3. Advance 5050ms to start Round 2 -> verify full cleanup & reset.
+	clk.Advance(5050 * time.Millisecond)
+	if !sh.Arena.Do(func(a *arena.Arena) {
+		pkts := a.Step(clk.NowMillis())
+		if sh.PKRuntime.Death.RoundNumber != 2 || sh.PKRuntime.Death.RoundPhase != "playing" {
+			t.Fatalf("expected Round 2 playing, got round=%d phase=%s",
+				sh.PKRuntime.Death.RoundNumber, sh.PKRuntime.Death.RoundPhase)
+		}
+
+		// No summons or leftover water walls or drops.
+		for _, act := range a.ActorsInOrder() {
+			if act.IsSummon {
+				t.Fatalf("unexpected summon actor %d (%s) left over in Round 2", act.ID, act.Name)
+			}
+		}
+		if len(a.WaterWallRects(clk.NowMillis())) != 0 {
+			t.Fatalf("expected 0 water wall rects in Round 2, got %d", len(a.WaterWallRects(clk.NowMillis())))
+		}
+		if len(sh.PKRuntime.Drops) != 0 || a.MapObjects.Drops.Len() != 0 {
+			t.Fatalf("expected all drops cleared in Round 2, got rt=%d mapObj=%d",
+				len(sh.PKRuntime.Drops), a.MapObjects.Drops.Len())
+		}
+		if destroyedBrickID != 0 {
+			brick, ok := a.Actor(destroyedBrickID)
+			if !ok || !brick.Alive {
+				t.Fatalf("expected destroyed brick %d to be restored alive in Round 2", destroyedBrickID)
+			}
+		}
+		if sh.PKRuntime.Portals != nil && len(sh.PKRuntime.Portals.PortalOrder) > 0 {
+			p := sh.PKRuntime.Portals.Portals[sh.PKRuntime.Portals.PortalOrder[0]]
+			if p.State != 1 {
+				t.Fatalf("expected portal state reset to 1 in Round 2, got %d", p.State)
+			}
+		}
+
+		// Verify SceneUpdate.Removed included Minion turrets, device 20007, and dropID, and S1734 Round 2 was emitted.
+		removedSet := make(map[uint32]bool)
+		sawRound2 := false
+		for _, p := range pkts {
+			if p.MsgID == protocol.MsgSBattleScene {
+				if sc, err := arena.DecodeSceneUpdate(p.Payload); err == nil {
+					for _, id := range sc.Removed {
+						removedSet[id] = true
+					}
+				}
+			}
+			if p.MsgID == 1734 && len(p.Payload) >= 8 {
+				if rn := binary.LittleEndian.Uint32(p.Payload[4:8]); rn == 2 {
+					sawRound2 = true
+				}
+			}
+		}
+		for _, tid := range turretIDs {
+			if !removedSet[tid] {
+				t.Fatalf("expected Minion turret %d in SceneUpdate.Removed on Round 2 start", tid)
+			}
+		}
+		if !removedSet[deviceID] {
+			t.Fatalf("expected Minion device %d in SceneUpdate.Removed on Round 2 start", deviceID)
+		}
+		if !removedSet[trapID] {
+			t.Fatalf("expected dynamic object %d in SceneUpdate.Removed on Round 2 start", trapID)
+		}
+		if dropID != 0 && !removedSet[dropID] {
+			t.Fatalf("expected drop %d in SceneUpdate.Removed on Round 2 start", dropID)
+		}
+		if !sawRound2 {
+			t.Fatal("expected S1734 round 2 packet on Round 2 start")
+		}
+
+		// Minion's kit/cooldowns/charges/MP must be completely reset in Round 2: placing 2 turrets must succeed immediately.
+		p1, _ := a.Actor(1)
+		p2, _ := a.Actor(2)
+		p1.PKSafeUntil.Clear()
+		p2.PKSafeUntil.Clear()
+		if p1.MP != 100 {
+			t.Fatalf("expected Minion MP reset to 100 in Round 2, got %d", p1.MP)
+		}
+		for _, dx := range []int{72, -72} {
+			dest := geometry.IntPoint{X: p1.Position.X + dx, Y: p1.Position.Y}
+			if !a.Map.CanWalkTo(geometry.Point{X: float64(dest.X), Y: float64(dest.Y)}) {
+				dest = p1.Position
+			}
+			a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+				SceneID: sh.SceneID,
+				Slot:    1,
+				DX:      int16(dest.X),
+				DY:      int16(dest.Y),
+			}), clk.NowMillis())
+			clk.Advance(1100 * time.Millisecond)
+			a.Step(clk.NowMillis())
+		}
+		r2Turrets := 0
+		for _, act := range a.ActorsInOrder() {
+			if act.IsSummon && act.Alive {
+				r2Turrets++
+			}
+		}
+		if r2Turrets != 2 {
+			t.Fatalf("expected Minion to be able to place 2 fresh turrets in Round 2, got %d", r2Turrets)
+		}
+
+		// Advance 80s inside safe zone (total match elapsed > 160s > 150s), place turrets again, and kill P1 so Camp 2 wins Round 2.
+		p1.Position = modes.DeathCenter(40)
+		p2.Position = modes.DeathCenter(40)
+		clk.Advance(80000 * time.Millisecond)
+		a.Step(clk.NowMillis())
+		if a.Finished() {
+			t.Fatal("Death mode match must not prematurely finish at >150s total when Round 2 is still in progress")
+		}
+		p1.Position = p1.Spawn
+		p2.Position = p2.Spawn
+		// Place a fresh turret in Round 2 right before Round 2 ends so Round 3 cleanup is exercised on live turrets.
+		a.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+			SceneID: sh.SceneID,
+			Slot:    1,
+			DX:      int16(p1.Position.X),
+			DY:      int16(p1.Position.Y),
+		}), clk.NowMillis())
+		p1.CommitHP(a, pycompat.DecimalFromInt(0), p2, false, clk.NowMillis())
+		a.Step(clk.NowMillis())
+		if sh.PKRuntime.Death.RoundPhase != "result" || sh.PKRuntime.Death.Scores[2] != 1 {
+			t.Fatalf("expected Round 2 result phase with scores=[0,1,1], got phase=%s scores=%v",
+				sh.PKRuntime.Death.RoundPhase, sh.PKRuntime.Death.Scores)
+		}
+	}) {
+		t.Fatal("Arena.Do(round2) returned false")
+	}
+
+	// 4. Advance 5050ms to start Round 3 -> verify Round 2 turrets are cleaned up too!
+	clk.Advance(5050 * time.Millisecond)
+	if !sh.Arena.Do(func(a *arena.Arena) {
+		a.Step(clk.NowMillis())
+		if a.Finished() {
+			t.Fatal("Round 3 must remain active and not prematurely end")
+		}
+		if sh.PKRuntime.Death.RoundNumber != 3 || sh.PKRuntime.Death.RoundPhase != "playing" {
+			t.Fatalf("expected Round 3 playing, got round=%d phase=%s",
+				sh.PKRuntime.Death.RoundNumber, sh.PKRuntime.Death.RoundPhase)
+		}
+		for _, act := range a.ActorsInOrder() {
+			if act.IsSummon {
+				t.Fatalf("unexpected summon actor %d left over in Round 3", act.ID)
+			}
+		}
+	}) {
+		t.Fatal("Arena.Do(round3) returned false")
+	}
+}

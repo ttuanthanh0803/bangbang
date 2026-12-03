@@ -206,15 +206,12 @@ func (aq *AquamanBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, p
 			ls = nil
 		}
 		_, _ = self.Damage(a, target, proj.Raw, arena.DamageOptions{
-			School:           combatmath.SchoolPhysical,
-			SkillID:          proj.SkillTemplate,
-			Basic:            true,
-			BulletID:         proj.ID,
-			Reflected:        proj.Reflected,
-			Lifesteal:        ls,
-			AttackerAP:       proj.AttackerAP,
-			SourceGeneration: proj.SourceGeneration,
-			HasSourceGen:     true,
+			School:    combatmath.SchoolPhysical,
+			SkillID:   proj.SkillTemplate,
+			Basic:     true,
+			BulletID:  proj.ID,
+			Reflected: proj.Reflected,
+			Lifesteal: ls,
 		}, nowMS)
 		current := self.Alive && self.Generation == proj.SourceGeneration
 		if proj.SkillTemplate == 385111 {

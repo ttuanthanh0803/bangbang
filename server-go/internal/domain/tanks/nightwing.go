@@ -13,6 +13,12 @@ import (
 )
 
 var nightWingSlots = map[int]int{0: 390100, 1: 390201, 2: 390301, 10: 390401}
+var nightWingSlotOrder = []int{0, 1, 2, 10}
+
+type nwDodgeKey struct {
+	sourceID int
+	ctxID    uint32
+}
 
 type nwMark struct {
 	count      int
@@ -50,22 +56,30 @@ type nwCast struct {
 // NightWingBehavior implements tank 10000114 (NightWing).
 type NightWingBehavior struct {
 	arena.BaseBehavior
+	borrowed       bool
 	rCount         int
 	rNextCharge    arena.Deadline
 	ready          *nwCast
 	channel        *nwCast
 	marks          map[arena.ActorGenKey]*nwMark
 	wounds         map[arena.ActorGenKey]*nwWound
+	dodgeRolls     *pycompat.OrderedMap[nwDodgeKey, bool]
 	passiveReadyAt arena.Deadline
 }
 
 // NewNightWingBehavior constructs a NightWing tank behavior.
 func NewNightWingBehavior() arena.TankBehavior {
 	return &NightWingBehavior{
-		rCount: 2,
-		marks:  make(map[arena.ActorGenKey]*nwMark),
-		wounds: make(map[arena.ActorGenKey]*nwWound),
+		rCount:     2,
+		marks:      make(map[arena.ActorGenKey]*nwMark),
+		wounds:     make(map[arena.ActorGenKey]*nwWound),
+		dodgeRolls: pycompat.NewOrderedMap[nwDodgeKey, bool](16),
 	}
+}
+
+// SetBorrowedMode isolates Kakashi's borrowed E from NightWing's passive marks, distance scaling, and +5 MP.
+func (t *NightWingBehavior) SetBorrowedMode(borrowed bool) {
+	t.borrowed = borrowed
 }
 
 func (t *NightWingBehavior) HandlesSlot0Cast() bool {
@@ -119,7 +133,7 @@ func (t *NightWingBehavior) syncRCharge(self *arena.TankActor) {
 }
 
 func (t *NightWingBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if t.borrowed || (a.ActiveCaster == self && !changed && a.CurrentSlot == slot) {
 		return
 	}
 	sk := nightWingSlots[slot]
@@ -135,8 +149,17 @@ func (t *NightWingBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot i
 	emitCooldownSlot(a, self, sk, slot, int8(cnt), self.CooldownEnd(slot), next, changed)
 }
 
+// AddResource implements arena.ResourceProvider matching NightWingActions._resource.
+func (t *NightWingBehavior) AddResource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
+	t.resource(a, self, delta, nowMS)
+}
+
 func (t *NightWingBehavior) resource(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+	if t.borrowed {
+		self.AddMP(a, delta, false)
+		return
+	}
+	if self.NoelBoxID != 0 {
 		return
 	}
 	next := self.MP + delta
@@ -153,12 +176,17 @@ func (t *NightWingBehavior) resource(a *arena.Arena, self *arena.TankActor, delt
 
 func (t *NightWingBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.rNextCharge, &t.passiveReadyAt)
+	if !t.borrowed {
+		self.MaxMP = 100
+	}
 	self.MP = 100
 	t.ready, t.channel = nil, nil
 	t.marks = make(map[arena.ActorGenKey]*nwMark)
+	t.dodgeRolls = pycompat.NewOrderedMap[nwDodgeKey, bool](16)
 	t.passiveReadyAt.Clear()
 	if self.Cooldowns != nil {
-		for s, sk := range nightWingSlots {
+		for _, s := range nightWingSlotOrder {
+			sk := nightWingSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -214,7 +242,11 @@ func (t *NightWingBehavior) RemoveBuff(a *arena.Arena, self *arena.TankActor, bu
 }
 
 func (t *NightWingBehavior) breakStealth(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	removeBuffIDs(a, self, nowMS, 390201, 390304)
+	for _, tmpl := range []int{390201, 390304} {
+		if self.HasBuff(tmpl, nowMS) {
+			self.RemoveBuffByTemplate(a, tmpl, nowMS)
+		}
+	}
 }
 
 func (t *NightWingBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
@@ -227,23 +259,43 @@ func (t *NightWingBehavior) BlockHit(a *arena.Arena, self, source *arena.TankAct
 	if amount == nil || amount.Sign() <= 0 || opts.Periodic {
 		return false
 	}
-	if nowMS >= t.passiveReadyAt.AtMS && a.RNG.Float64() < 0.25 {
-		t.passiveReadyAt.Set(nowMS + 500)
-		applyBuffIDs(a, self, self, nowMS, 390131)
-		return true
+	sharedCtx := a.DamageContextID != 0 && !opts.Reflected && source != nil && a.ActiveCaster == source
+	var key nwDodgeKey
+	if sharedCtx {
+		key = nwDodgeKey{sourceID: source.ID, ctxID: a.DamageContextID}
+		if t.dodgeRolls != nil {
+			if cached, ok := t.dodgeRolls.Get(key); ok {
+				return cached
+			}
+		}
 	}
-	return false
+	dodged := (!t.passiveReadyAt.Active || nowMS >= t.passiveReadyAt.AtMS) && a.RNG.Float64() < 0.25
+	if sharedCtx {
+		if t.dodgeRolls == nil {
+			t.dodgeRolls = pycompat.NewOrderedMap[nwDodgeKey, bool](16)
+		}
+		t.dodgeRolls.Set(key, dodged)
+		if t.dodgeRolls.Len() > 256 {
+			t.dodgeRolls.Delete(t.dodgeRolls.Keys()[0])
+		}
+	}
+	if !dodged {
+		return false
+	}
+	t.passiveReadyAt.Set(nowMS + 500)
+	applyBuffIDs(a, self, self, nowMS, 390131)
+	return true
 }
 
 func (t *NightWingBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
-		for t.rCount < 2 && nowMS >= t.rNextCharge.AtMS {
+	for t.rNextCharge.Active && nowMS >= t.rNextCharge.AtMS {
+		if t.rCount < 2 {
 			t.rCount++
-			if t.rCount < 2 {
-				t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
-			} else {
-				t.rNextCharge.Clear()
-			}
+		}
+		if t.rCount < 2 {
+			t.rNextCharge.Set(t.rNextCharge.AtMS + self.SkillCooldown(a, 8000, -1))
+		} else {
+			t.rNextCharge.Clear()
 		}
 		t.syncRCharge(self)
 		t.emitCD(a, self, 10, false, nowMS)
@@ -372,6 +424,20 @@ func (t *NightWingBehavior) stepWound(a *arena.Arena, ownerID int, w *nwWound, a
 }
 
 func (t *NightWingBehavior) hit(a *arena.Arena, self, tgt *arena.TankActor, proj *arena.FlightProjectile, nowMS int64) {
+	if t.borrowed {
+		_, _ = self.Damage(a, tgt, proj.Raw, arena.DamageOptions{
+			School:  combatmath.SchoolPhysical,
+			Basic:   proj.Basic,
+			SkillID: proj.SkillTemplate,
+		}, nowMS)
+		if proj.SkillTemplate == 390221 {
+			applyBuffIDs(a, self, tgt, nowMS, 390222, 390223)
+			if self.Alive {
+				t.resource(a, self, 25, nowMS)
+			}
+		}
+		return
+	}
 	cast, _ := proj.Context.(*nwCast)
 	current := self.Alive && self.Generation == proj.SourceGeneration
 	origin := proj.Start
@@ -462,10 +528,15 @@ func (t *NightWingBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 		proj.Pos = end
 		reached = returning && geometry.Dist(end, dest) <= 1.0
 	} else {
-		total := float64(proj.Finish.AtMS - proj.Begin.AtMS)
+		total := float64(max64(1, proj.Finish.AtMS-proj.Begin.AtMS))
 		start = geometry.PointAt(proj.Start, proj.End, float64(proj.Previous.AtMS-proj.Begin.AtMS)/total)
 		end = geometry.PointAt(proj.Start, proj.End, math.Min(1.0, float64(nowMS-proj.Begin.AtMS)/total))
 		reached = nowMS >= proj.Finish.AtMS
+	}
+	if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) {
+		a.UnregisterProjectile(proj.ID)
+		a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
+		return true
 	}
 	type nwContact struct {
 		frac float64
@@ -489,7 +560,7 @@ func (t *NightWingBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	}
 	for _, c := range contacts {
 		tgt := c.tgt
-		if a.CheckAbsorbed(self, proj, start, end, proj.Previous.AtMS, nowMS) || self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
+		if self.ProjectileBlockedInArena(a, tgt, proj.Basic, nowMS) {
 			a.UnregisterProjectile(proj.ID)
 			a.QueueSceneUpdate().ExpiredBullets = append(a.QueueSceneUpdate().ExpiredBullets, proj.ID)
 			return true

@@ -25,6 +25,7 @@ type HikariBehavior struct {
 	eNextCharge arena.Deadline
 	ready       *hikariTemple
 	temple      *hikariTemple
+	borrowed    bool
 }
 
 func newHikariBehavior(_ *gamedata.Catalog) *HikariBehavior {
@@ -39,8 +40,25 @@ func (h *HikariBehavior) IsReady() bool {
 	return h.ready != nil
 }
 
+// SetBorrowedMode suppresses independent passives and slot overwrites when piloted by Kakashi's borrowed E.
+func (h *HikariBehavior) SetBorrowedMode(borrowed bool) {
+	h.borrowed = borrowed
+}
+
+// ReduceENextCharge implements arena.ENextChargeReducer for Guild skill 3300.
+func (h *HikariBehavior) ReduceENextCharge(_ *arena.Arena, self *arena.TankActor, deltaMS, nowMS int64) bool {
+	if h.borrowed {
+		return false
+	}
+	if h.eNextCharge.Active {
+		h.eNextCharge.Set(max64(nowMS, h.eNextCharge.AtMS-deltaMS))
+	}
+	h.syncECharge(self)
+	return true
+}
+
 func (h *HikariBehavior) syncECharge(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if h.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
 	cs, ok := self.Cooldowns.Get(1)
@@ -61,10 +79,11 @@ func (h *HikariBehavior) syncECharge(self *arena.TankActor) {
 }
 
 func (h *HikariBehavior) syncCooldownSlots(self *arena.TankActor) {
-	if self == nil || self.Cooldowns == nil {
+	if h.borrowed || self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range hikariSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := hikariSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -76,6 +95,9 @@ func (h *HikariBehavior) syncCooldownSlots(self *arena.TankActor) {
 }
 
 func (h *HikariBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int) {
+	if h.borrowed {
+		return
+	}
 	end := self.CooldownEnd(slot)
 	if slot == 2 && h.temple != nil {
 		end = 0
@@ -113,6 +135,9 @@ func (h *HikariBehavior) CooldownPacket(_ *arena.Arena, self *arena.TankActor, s
 }
 
 func (h *HikariBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if h.borrowed {
+		return
+	}
 	a.RegisterDeadline(&h.eNextCharge)
 	h.syncCooldownSlots(self)
 	applyBuffIDs(a, self, self, nowMS, 382101, 382102)
@@ -130,6 +155,9 @@ func (h *HikariBehavior) Blocked(_ *arena.Arena, _ *arena.TankActor, _ string, _
 }
 
 func (h *HikariBehavior) inspire(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if h.borrowed {
+		return
+	}
 	applyBuffIDs(a, self, self, nowMS, 382122, 382123)
 	for _, tgt := range areaAllyTargets(a, self, self.PositionAt(nowMS), 432, true, nowMS) {
 		applyBuffIDs(a, self, tgt, nowMS, 382121)
@@ -146,7 +174,7 @@ func (h *HikariBehavior) impact(a *arena.Arena, self, target *arena.TankActor, p
 			lost = true
 		}
 	}
-	if lost {
+	if lost && !h.borrowed {
 		applyBuffIDs(a, self, target, nowMS, 382111, 382112, 382113)
 	}
 }
@@ -166,6 +194,9 @@ func (h *HikariBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 }
 
 func (h *HikariBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	if h.borrowed {
+		return
+	}
 	if h.ready != nil && self.SkillSealed(a, 2, nowMS) {
 		h.Interrupt(a, self, "sealed", nowMS)
 	}
@@ -197,7 +228,7 @@ func (h *HikariBehavior) pullTarget(a *arena.Arena, target *arena.TankActor, cen
 	if cur == center || target.CCImmune(a, false, nowMS) {
 		return
 	}
-	start := ptFromInt(target.StopPosition(a, nowMS, false))
+	start := ptFromInt(target.PeekStopPosition(a, nowMS))
 	dist := geometry.Dist(start, center)
 	dest := start
 	if dist > 0 {
@@ -387,7 +418,7 @@ func (h *HikariBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		})
 	case 2:
 		body := self.PrepareDisplacement(a, nowMS, false, false)
-		cast := &hikariTemple{generation: self.Generation, maxHP: self.MaxHP}
+		cast := &hikariTemple{generation: self.Generation, maxHP: cloneDec(self.MaxHP)}
 		h.ready = cast
 		self.Position = body
 		self.Motion = nil

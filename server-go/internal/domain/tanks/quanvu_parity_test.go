@@ -524,3 +524,158 @@ func TestQuanVuSpaceExecuteEmitsResetPackets(t *testing.T) {
 		t.Fatalf("expected Space execute kill to emit E reset (1579+1572), R refill (1572), and Space 1.5s CD (1572)")
 	}
 }
+
+func TestQuanVuSpaceKnockbackZeroDistPreservesMotion(t *testing.T) {
+	ar, fc, qv, victim := setupQuanVuArena(t, nil)
+	now := fc.Now().UnixMilli()
+
+	// Place QuanVu and victim at the exact same coordinates while victim is actively moving.
+	victim.Position = qv.Position
+	victim.SetMotion(ar, geometry.Point{X: 444, Y: 612}, geometry.Point{X: 500, Y: 612}, 180, 2, 0, now)
+	if victim.Motion == nil {
+		t.Fatalf("expected victim.Motion to be active before Space cast")
+	}
+
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, TargetID: uint32(victim.ID), DX: int16(victim.Position.X), DY: int16(victim.Position.Y),
+	}), now)
+
+	if victim.Motion == nil || victim.Motion.Kind != 0 {
+		t.Fatalf("expected zero-distance Space knockback to leave victim.Motion intact, got %+v", victim.Motion)
+	}
+}
+
+type testQuanVuOnDamageCallbackBehavior struct {
+	arena.BaseBehavior
+	onHit func(a *arena.Arena, attacker *arena.TankActor, nowMS int64)
+}
+
+func (b *testQuanVuOnDamageCallbackBehavior) OnDamage(a *arena.Arena, _ *arena.TankActor, attacker *arena.TankActor, _ arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
+	if b.onHit != nil {
+		b.onHit(a, attacker, nowMS)
+	}
+}
+
+func TestQuanVuRReevaluatesAttackInsideAoELoop(t *testing.T) {
+	ar, fc, qv, first := setupQuanVuArena(t, nil)
+	cat := loadCatalogForTanks(t)
+	sEnemy, _ := cat.TankStats(10000019, 5, 0)
+	// First victim boosts QuanVu's iAttack stat on hit so second victim (same stats) takes higher damage.
+	first.Behavior = &testQuanVuOnDamageCallbackBehavior{
+		onHit: func(_ *arena.Arena, attacker *arena.TankActor, _ int64) {
+			attacker.Stats["iAttack"] = "5000"
+		},
+	}
+	second := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "Second", TankID: 10000019, TankLevel: 5,
+		Camp: 2, Human: true, Position: geometry.IntPoint{X: 520, Y: 612},
+		Stats: sEnemy, Behavior: tanks.NewBehavior(10000019, cat),
+	})
+	now := fc.Now().UnixMilli()
+	ar.AddActor(second, now)
+
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 520, DY: 612,
+	}), now)
+
+	if second.HP.Cmp(first.HP) >= 0 {
+		t.Fatalf("expected second victim to take re-evaluated iAttack damage (< %s), got %s", first.HP.String(), second.HP.String())
+	}
+}
+
+func TestQuanVuNPCTemplateIDExcludedWithoutIsNPC(t *testing.T) {
+	ar, fc, qv, fakeNPC := setupQuanVuArena(t, nil)
+	fakeNPC.NPCTemplateID = 9001
+	fakeNPC.IsNPC = false
+
+	now := fc.Now().UnixMilli()
+	// Put E on cooldown via cast away from enemy.
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 444, DY: 500,
+	}), now)
+	eEnd := qv.CooldownEnd(1)
+
+	// R hitting NPCTemplateID != 0 must NOT reduce E cooldown.
+	now += 3100
+	advanceQuanVuArena(ar, fc, now)
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 520, DY: 612,
+	}), now)
+	if qv.CooldownEnd(1) != eEnd {
+		t.Fatalf("expected R hitting NPCTemplateID!=0 not to reduce E CD (%d), got %d", eEnd, qv.CooldownEnd(1))
+	}
+
+	// Space on NPCTemplateID != 0 at 10% HP must NOT execute-reset cooldowns.
+	_ = ar.DecCtx.Mul(fakeNPC.HP, fakeNPC.MaxHP, pycompat.MustDecimal("0.10"))
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 2, TargetID: uint32(fakeNPC.ID), DX: int16(fakeNPC.Position.X), DY: int16(fakeNPC.Position.Y),
+	}), now)
+	if qv.CooldownEnd(2) != now+25000 {
+		t.Fatalf("expected full 25000ms Space CD on NPCTemplateID!=0 target, got %d", qv.CooldownEnd(2)-now)
+	}
+}
+
+func TestQuanVuShiftAllAndRespawnLifecycle(t *testing.T) {
+	ar, fc, qv, victim := setupQuanVuArena(t, nil)
+	now := fc.Now().UnixMilli()
+
+	// Spend 1 R charge and cast E1 toward (500, 612) (misses victim moved to (540, 612)).
+	victim.Position = geometry.IntPoint{X: 540, Y: 612}
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 10, DX: 444, DY: 612,
+	}), now)
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 470, DY: 612,
+	}), now)
+
+	// ShiftAll +10000ms (pause/resume).
+	const pauseMS = int64(10_000)
+	ar.ShiftAll(pauseMS)
+	fc.Advance(time.Duration(pauseMS) * time.Millisecond)
+	now += pauseMS
+
+	// E2 window (3000ms) must STILL be active immediately after ShiftAll!
+	beh := qv.Behavior.(*tanks.QuanVuBehavior)
+	if pkt := beh.CooldownPacket(ar, qv, 1, now); pkt == nil {
+		t.Fatalf("expected CooldownPacket for slot 1")
+	} else {
+		cd, err := arena.DecodeCooldown(pkt.Payload)
+		if err != nil || cd.SkillID != 331211 {
+			t.Fatalf("expected shifted E2 window (331211) active after ShiftAll, got %+v (err=%v)", cd, err)
+		}
+	}
+
+	// Advance 2000ms -> E2 window still active; cast E2 on victim to queue DoT, then shift again!
+	now += 2000
+	advanceQuanVuArena(ar, fc, now)
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, TargetID: uint32(victim.ID), DX: int16(victim.Position.X), DY: int16(victim.Position.Y),
+	}), now)
+	hpAfterE2 := victim.HP.String()
+
+	ar.ShiftAll(pauseMS)
+	fc.Advance(time.Duration(pauseMS) * time.Millisecond)
+	now += pauseMS
+	advanceQuanVuArena(ar, fc, now+900)
+	if victim.HP.Cmp(pycompat.MustDecimal(hpAfterE2)) >= 0 {
+		t.Fatalf("expected shifted E2 DoT ticks to apply after ShiftAll")
+	}
+
+	// Kill QuanVu while E2 window is active -> OnDeath clears E2 window, Respawn preserves E1/R cooldowns.
+	now = fc.Now().UnixMilli()
+	ar.HandleInput(qv.ID, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: ar.SceneID, Slot: 1, DX: 444, DY: 500,
+	}), now)
+	qv.CommitHP(ar, pycompat.DecimalFromInt(0), victim, false, now)
+	if qv.Alive {
+		t.Fatalf("expected QuanVu dead")
+	}
+	cdDead, _ := arena.DecodeCooldown(beh.CooldownPacket(ar, qv, 1, now).Payload)
+	if cdDead.SkillID != 331201 {
+		t.Fatalf("expected OnDeath to clear E2 window back to 331201, got %d", cdDead.SkillID)
+	}
+	advanceQuanVuArena(ar, fc, now+2100)
+	if !qv.Alive {
+		t.Fatalf("expected QuanVu to respawn after 2000ms")
+	}
+}

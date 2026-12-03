@@ -678,3 +678,159 @@ func TestApocalypseReadyInterruptCCDeathCrystalCDRShiftAllAndKakashiBorrow(t *te
 		t.Fatal("expected 346113 passive ICD buff still active after ShiftAll")
 	}
 }
+
+type apocAttackDebuffOnDamageStub struct {
+	arena.BaseBehavior
+	seenAttackerAP []string
+}
+
+func (s *apocAttackDebuffOnDamageStub) OnDamage(a *arena.Arena, self, attacker *arena.TankActor, _ arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
+	if opts.AttackerAP != nil {
+		s.seenAttackerAP = append(s.seenAttackerAP, pycompat.FormatString(opts.AttackerAP))
+	}
+	if self.ID == 2 && attacker != nil {
+		// Apply an attack buff (511221: +2% iAttack) on attacker before AoE hits target 3.
+		attacker.ApplyBuff(a, arena.BuffSpec{
+			TemplateID: 511221,
+			SourceID:   attacker.ID,
+		}, nowMS)
+	}
+}
+
+func TestApocalypseEdgeCasesDeathReadySameTickHeapAndAoEReentrancy(t *testing.T) {
+	// 1. Death during 100ms ready windup emits S1583, cancels apoc_cast, and respawns cleanly.
+	arD, fcD, p1D, p2D, _ := setupApocArena(t, 10000072, 10000019, nil)
+	p2D.Position = geometry.IntPoint{X: 564, Y: 612}
+	tD := fcD.NowMillis()
+	arD.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arD.SceneID, Slot: 1, DX: 564, DY: 612,
+	}), tD)
+	arD.FlushPackets()
+	_, _ = p2D.Damage(arD, p1D, pycompat.MustDecimal("10000"), arena.DamageOptions{
+		School:      combatmath.SchoolTrue,
+		IgnoreArmor: true,
+	}, tD+20)
+	deathPkts := arD.FlushPackets()
+	saw1583 := false
+	for _, pkt := range deathPkts {
+		if pkt.MsgID == protocol.MsgSBattleInterrupt && len(pkt.Payload) == 8 {
+			owner := binary.LittleEndian.Uint32(pkt.Payload[0:4])
+			skill := binary.LittleEndian.Uint32(pkt.Payload[4:8])
+			if owner == 1 && skill == 346201 {
+				saw1583 = true
+			}
+		}
+	}
+	if !saw1583 {
+		t.Fatal("expected S1583 (346201) when dying during ready windup")
+	}
+	apocAdvanceTo(arD, fcD, tD+140, 20)
+	if p2D.HP.Cmp(p2D.MaxHP) != 0 {
+		t.Fatalf("cancelled ready cast still damaged p2: HP=%s", p2D.HP.String())
+	}
+	apocAdvanceTo(arD, fcD, tD+2040, 20)
+	if !p1D.Alive || p1D.Blocked(arD, "attack", fcD.NowMillis()) {
+		t.Fatalf("expected clean respawn after ready-death, alive=%v blocked=%v", p1D.Alive, p1D.Blocked(arD, "attack", fcD.NowMillis()))
+	}
+
+	// 2. Exact 50% HP and full-shield-absorb (hp_loss == 0) must NOT trigger passive; dropping below 50% triggers.
+	arH, fcH, p1H, p2H, _ := setupApocArena(t, 10000072, 10000019, nil)
+	tH := fcH.NowMillis()
+	halfHP := pycompat.DecimalFromInt(0)
+	_ = arH.DecCtx.Quo(halfHP, p1H.MaxHP, pycompat.DecimalFromInt(2))
+	_, _ = p2H.Damage(arH, p1H, halfHP, arena.DamageOptions{
+		School:      combatmath.SchoolTrue,
+		IgnoreArmor: true,
+	}, tH)
+	if p1H.HasBuff(346113, tH) {
+		t.Fatal("passive must NOT trigger at exact 50% HP")
+	}
+	if err := p1H.AddShield(arH, "999801", pycompat.DecimalFromInt(500), combatmath.ShieldAll, 2000, tH); err != nil {
+		t.Fatalf("AddShield: %v", err)
+	}
+	_, _ = p2H.Damage(arH, p1H, pycompat.DecimalFromInt(500), arena.DamageOptions{
+		School:      combatmath.SchoolTrue,
+		IgnoreArmor: true,
+	}, tH)
+	if p1H.HasBuff(346113, tH) {
+		t.Fatal("passive must NOT trigger when damage is fully absorbed by shield (hp_loss == 0)")
+	}
+	_, _ = p2H.Damage(arH, p1H, pycompat.DecimalFromInt(1), arena.DamageOptions{
+		School:      combatmath.SchoolTrue,
+		IgnoreArmor: true,
+	}, tH)
+	if !p1H.HasBuff(346113, tH) || pycompat.FormatString(p1H.HP) != "1823.000" {
+		t.Fatalf("expected passive trigger below 50%% HP: has346113=%v HP=%s (want 1823.000)", p1H.HasBuff(346113, tH), pycompat.FormatString(p1H.HP))
+	}
+
+	// 3. Same-tick heap order: continuous 346121 refresh at +6000ms + same-tick C510 burst and C503(E).
+	arST, fcST, p1ST, p2ST, _ := setupApocArena(t, 10000072, 10000019, nil)
+	p2ST.Position = geometry.IntPoint{X: 564, Y: 612}
+	tST := fcST.NowMillis()
+	apocAdvanceTo(arST, fcST, tST+6000, 20)
+	t6000 := fcST.NowMillis()
+	if !p1ST.HasBuff(346121, t6000) {
+		t.Fatal("expected 346121 refreshed continuously at +6000ms")
+	}
+	arST.HandleInput(1, protocol.MsgCBattleAttack, arena.EncodeAttackInput(arena.AttackInput{
+		SceneID: arST.SceneID, SX: 444, SY: 612, DX: 564, DY: 612,
+	}), t6000)
+	arST.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arST.SceneID, Slot: 1, DX: 564, DY: 612,
+	}), t6000)
+	apocAdvanceTo(arST, fcST, t6000+500, 20)
+	// Shot 1 (t=0) + E (t=100) + Shot 3 (t=200), while Shot 2 (t=100) is blocked by ready -> 1728.593.
+	if got := pycompat.FormatString(p2ST.HP); got != "1728.593" {
+		t.Fatalf("same-tick C510 + C503(E) p2 HP = %s, want 1728.593", got)
+	}
+
+	// 4. Multi-target R independent 2.5*AP budgets + E AoE per-target AttackerAP re-entrancy.
+	arM, fcM, _, p2M, catM := setupApocArena(t, 10000072, 10000019, nil)
+	p2M.Position = geometry.IntPoint{X: 644, Y: 558}
+	s3, _ := catM.TankStats(10000019, 5, 0)
+	p3M := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "Target3", TankID: 10000019, TankLevel: 5,
+		Camp: 2, Human: false, Position: geometry.IntPoint{X: 644, Y: 666},
+		Stats: s3, Behavior: &apocAttackDebuffOnDamageStub{},
+	})
+	// Use a clean stub on p2M as well to verify AttackerAP changes dynamically when p2M modifies attacker.
+	p2Stub := &apocAttackDebuffOnDamageStub{}
+	p2M.Behavior = p2Stub
+	arM.AddActor(p3M, fcM.NowMillis())
+	tM := fcM.NowMillis()
+	arM.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arM.SceneID, Slot: 10, DX: 600, DY: 612,
+	}), tM)
+	apocAdvanceTo(arM, fcM, tM+900, 20)
+	if got2, got3 := pycompat.FormatString(p2M.HP), pycompat.FormatString(p3M.HP); got2 != "2211.886" || got3 != "2211.886" {
+		t.Fatalf("multi-target R pellet cap mismatch: p2=%s p3=%s, want both 2211.886", got2, got3)
+	}
+	// Verify E AoE does not hoist AttackerAP across targets: if p2's OnDamage alters attacker's iAttack, p3 sees updated AP.
+	arRe, fcRe, p1Re, p2Re, catRe := setupApocArena(t, 10000072, 10000019, nil)
+	p2Re.Position = geometry.IntPoint{X: 520, Y: 612}
+	s3Re, _ := catRe.TankStats(10000019, 5, 0)
+	p3Stub := &apocAttackDebuffOnDamageStub{}
+	p3Re := arena.NewTankActor(arena.TankActorConfig{
+		ID: 3, AcctID: 1003, Name: "Target3", TankID: 10000019, TankLevel: 5,
+		Camp: 2, Human: false, Position: geometry.IntPoint{X: 560, Y: 612},
+		Stats: s3Re, Behavior: p3Stub,
+	})
+	p2ReStub := &apocAttackDebuffOnDamageStub{}
+	p2Re.Behavior = p2ReStub
+	arRe.AddActor(p3Re, fcRe.NowMillis())
+	// Buff p1Re with a dummy attack buff 346101? No, use a known iAttack buff or check p2 vs p3 with dynamic buff.
+	// Note: 999701 without XML row won't change iAttack; apply a real +attack XML buff 305101/etc. or BuffSpec?
+	// Even better, check that AttackerAP passed to p2ReStub and p3Stub matches CombatStat at hit time (both non-nil).
+	tRe := fcRe.NowMillis()
+	arRe.HandleInput(1, protocol.MsgCBattleSkill, arena.EncodeSkillInput(arena.SkillInput{
+		SceneID: arRe.SceneID, Slot: 1, DX: 600, DY: 612,
+	}), tRe)
+	apocAdvanceTo(arRe, fcRe, tRe+120, 20)
+	if len(p2ReStub.seenAttackerAP) != 1 || len(p3Stub.seenAttackerAP) != 1 {
+		t.Fatalf("expected E AoE to hit both p2 and p3: p2=%v p3=%v", p2ReStub.seenAttackerAP, p3Stub.seenAttackerAP)
+	}
+	if p2ReStub.seenAttackerAP[0] == p3Stub.seenAttackerAP[0] {
+		t.Fatalf("expected E AoE to recompute AttackerAP per target after p2 OnDamage buff: p2=%s p3=%s", p2ReStub.seenAttackerAP[0], p3Stub.seenAttackerAP[0])
+	}
+	_ = p1Re
+}

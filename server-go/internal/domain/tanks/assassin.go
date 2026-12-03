@@ -460,7 +460,7 @@ func (as *AssassinBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, 
 	}
 	var contacts []contactItem
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) {
+		if !tgt.Alive || tgt.Camp == self.Camp || hasGenKey(proj.HitsGen, tgt.ID, tgt.Generation) || tgt.IsUntargetable(a, nowMS) {
 			continue
 		}
 		if frac, hit := arena.ActorContact(start, end, tgt, prevMS, nowMS, geometry.TankContactRadius); hit {

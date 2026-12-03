@@ -53,7 +53,9 @@ func (t *SongokuBehavior) countNearby(a *arena.Arena, self *arena.TankActor, now
 	cnt := 0
 	pos := self.PositionAt(nowMS)
 	for _, ac := range a.ActorsInOrder() {
-		if ac.Alive && ac.Camp != self.Camp && !ac.IsNPC && geometry.Dist(pos, ac.PositionAt(nowMS)) <= 432 {
+		if ac.Alive && ac.Camp != self.Camp &&
+			!ac.IsNPC && !ac.IsSummon && !ac.IsMapObject && !ac.IsBase && !ac.IsRobo && ac.NPCTemplateID == 0 &&
+			geometry.Dist(pos, ac.PositionAt(nowMS)) <= 432 {
 			cnt++
 			if cnt == 3 {
 				break
@@ -91,10 +93,22 @@ func (t *SongokuBehavior) power(a *arena.Arena, self *arena.TankActor, nowMS int
 	return en
 }
 
+func emitSongokuMove(a *arena.Arena, actor *arena.TankActor, dest geometry.IntPoint, speed int16, kind uint8) {
+	a.QueueSceneUpdate().Moves = append(a.QueueSceneUpdate().Moves, arena.MoveEvent{
+		Owner:     uint32(actor.ID),
+		X:         int16(dest.X),
+		Y:         int16(dest.Y),
+		Speed:     speed,
+		Direction: 8,
+		Kind:      kind,
+	})
+}
+
 func (t *SongokuBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	self.Cooldowns.Delete(10)
 	if self.Cooldowns != nil {
-		for s, sk := range songokuSlots {
+		self.Cooldowns.Delete(10)
+		for _, s := range []int{0, 1, 2} {
+			sk := songokuSlots[s]
 			cs, ok := self.Cooldowns.Get(s)
 			if !ok {
 				self.Cooldowns.Set(s, &arena.CooldownSlot{Slot: s, SkillID: sk})
@@ -208,7 +222,7 @@ func (t *SongokuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 			cur.Position = bDest
 			cur.Motion = nil
 			cur.ForcedUntil.Set(dueMS)
-			emitMoveScene(ar, cur, bDest, 0, 5)
+			emitSongokuMove(ar, cur, bDest, 0, 5)
 			if tgt.Camp != cur.Camp {
 				dealSchoolDamage(ar, cur, tgt, decMulStr(ar.DecCtx, tp.power, "2"), combatmath.SchoolEnergy, 316201, dueMS)
 				applyBuffIDs(ar, cur, tgt, dueMS, 316213)
@@ -218,7 +232,7 @@ func (t *SongokuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 	}
 	cnt := t.countNearby(a, self, nowMS)
 	for _, tgt := range a.ActorsInOrder() {
-		if !tgt.Alive || tgt.Camp == self.Camp || tgt.IsUntargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 144 {
+		if !tgt.Alive || tgt.Camp == self.Camp || !tgt.IsAreaTargetable(a, nowMS) || geometry.Dist(start, tgt.PositionAt(nowMS)) > 144 {
 			continue
 		}
 		dealSchoolDamage(a, self, tgt, decMulStr(a.DecCtx, pwr, "2"), combatmath.SchoolEnergy, 316301, nowMS)
@@ -233,10 +247,10 @@ func (t *SongokuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.
 				aimTarget = geometry.Point{X: start.X + 1, Y: start.Y}
 			}
 			pushDest := aimedPoint(start, aimTarget, geometry.Dist(start, origin)+144, true)
-			dur := tgt.SetMotion(a, origin, pushDest, 720, 0, 1, nowMS)
+			dur := tgt.SetMotion(a, origin, pushDest, 720, 8, 1, nowMS)
 			tgt.ForcedUntil.Set(nowMS + dur)
 			if tgt.Motion != nil {
-				emitMoveScene(a, tgt, intPoint(tgt.Motion.Dest), 720, 1)
+				emitSongokuMove(a, tgt, intPoint(tgt.Motion.Dest), 720, 1)
 			}
 		}
 	}

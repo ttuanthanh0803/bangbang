@@ -1,6 +1,8 @@
 package tanks
 
 import (
+	"math"
+
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -11,13 +13,25 @@ import (
 
 var huluSlots = map[int]int{0: 311100, 1: 311201, 2: 311301, 10: 311401}
 
+type huluAreaState struct {
+	id  uint32
+	end arena.Deadline
+}
+
 // HuluBehavior ports server/domain/actions/hulu_actions.py (10000037).
 type HuluBehavior struct {
 	arena.BaseBehavior
+	areas []*huluAreaState
 }
 
 func newHuluBehavior(_ *gamedata.Catalog) *HuluBehavior {
 	return &HuluBehavior{}
+}
+
+func (h *HuluBehavior) ShiftDeadlines(deltaMS int64) {
+	for _, area := range h.areas {
+		area.end.Shift(deltaMS)
+	}
 }
 
 func (h *HuluBehavior) HandlesSlot0Cast() bool {
@@ -28,7 +42,8 @@ func (h *HuluBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range huluSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := huluSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -64,7 +79,7 @@ func (h *HuluBehavior) queuePassive(a *arena.Arena, self *arena.TankActor, gen i
 		power := cur.CombatStat(ar, "iEgAtk", dueMS)
 		emitSkillScene(ar, cur, 311111, pos, pos, cur.ID)
 		for _, tgt := range areaAllyTargets(ar, cur, pos, 360, true, dueMS) {
-			_, _ = tgt.RestoreHP(ar, decMulStr(ar.DecCtx, power, "0.5"), cur, dueMS)
+			_, _ = tgt.RestoreHP(ar, decMulStr(ar.DecCtx, power, "0.5"), tgt, dueMS)
 		}
 	})
 }
@@ -156,50 +171,55 @@ func (h *HuluBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cas
 				}
 				_, _ = tgt.RestoreHP(ar, conv, tgt, dueMS)
 				if conv.Cmp(origRem) == 0 {
+					// RemoveBuffByTemplate already emits SceneUpdate.Shields when removing an active shield.
 					tgt.RemoveBuffByTemplate(ar, 311201, dueMS)
+				} else {
+					ar.QueueSceneUpdate().Shields = append(ar.QueueSceneUpdate().Shields, arena.ValueEvent{
+						Owner: uint32(tgt.ID),
+						Value: tgt.ActiveShieldCeil(dueMS),
+					})
 				}
-				ar.QueueSceneUpdate().Shields = append(ar.QueueSceneUpdate().Shields, arena.ValueEvent{
-					Owner: uint32(tgt.ID),
-					Value: tgt.ActiveShieldCeil(dueMS),
-				})
 			})
 		}
-		target.AddBuffShield(a, 311201, decMulStr(a.DecCtx, power, "2.25"), self, 0, false, nowMS)
+		target.AddBuffShield(a, 311201, decMulStr(a.DecCtx, power, "2.25"), self, 6000, false, nowMS)
 		if target.HasBuff(311201, nowMS) && target.BuffVersion(311201) == ver {
 			applyBuffIDs(a, self, target, nowMS, 311202, 311203, 311204)
 		}
 	case 2:
 		ident := a.AddObject(311301, self.Camp, self.ID, intPoint(dest))
-		endMS := nowMS + 4000
-		h.applyArea(a, self, dest, power, endMS, false, nowMS)
-		h.queueArea(a, self, ident, dest, power, endMS, nowMS+500)
+		var endDL arena.Deadline
+		endDL.Set(nowMS + 4000)
+		area := &huluAreaState{id: ident, end: endDL}
+		h.areas = append(h.areas, area)
+		h.applyArea(a, self, dest, power, area.end.AtMS, false, nowMS)
+		h.queueArea(a, self, area, dest, power, nowMS+500)
 	case 10:
-		summon, err := a.SpawnSummon(self, arena.SummonConfig{
+		stats := make(gamedata.Row, len(self.Stats)+4)
+		for k, v := range self.Stats {
+			stats[k] = v
+		}
+		for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+			stats[k] = self.CombatStat(a, k, nowMS).String()
+		}
+		hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
+		stats["iHp"] = hp.String()
+		stats["iSpeed"] = "0"
+		stats["iFireInterv"] = "1000"
+		stats["nFireRange"] = "360"
+		sp := intPoint(dest)
+		_, _ = a.SpawnSummon(self, arena.SummonConfig{
 			TankID:   10000037,
 			Level:    self.TankLevel,
 			Camp:     self.Camp,
 			Name:     "Hồ Lô",
-			Position: intPoint(dest),
+			Position: sp,
 			IsNPC:    true,
-			Behavior: &huluTurretBehavior{},
+			Behavior: &huluTurretBehavior{
+				spawn: ptFromInt(sp),
+				stats: stats,
+				hp:    hp,
+			},
 		}, nowMS)
-		if err == nil && summon != nil {
-			hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
-			summon.MaxHP = hp
-			summon.HP = hp
-			summon.LastSpeed = 0
-			summon.LastInterval = 1000
-			for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
-				summon.Stats[k] = self.CombatStat(a, k, nowMS).String()
-			}
-			summon.Stats["iHp"] = hp.String()
-			summon.Stats["iSpeed"] = "0"
-			summon.Stats["iFireInterv"] = "1000"
-			summon.Stats["nFireRange"] = "360"
-			sp := intPoint(dest)
-			hpCeil, _ := a.DecCtx.CeilInt64(hp)
-			a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(summon.ID), 20017, int16(sp.X), int16(sp.Y), int32(hpCeil), uint8(summon.Camp), int32(hpCeil), uint32(self.ID)))
-		}
 	}
 	return true
 }
@@ -211,7 +231,7 @@ func (h *HuluBehavior) applyArea(a *arena.Arena, self *arena.TankActor, pos geom
 	}
 	for _, tgt := range areaAllyTargets(a, self, pos, 264, true, nowMS) {
 		if healing {
-			_, _ = tgt.RestoreHP(a, decMulStr(a.DecCtx, power, "0.5"), self, nowMS)
+			_, _ = tgt.RestoreHP(a, decMulStr(a.DecCtx, power, "0.5"), tgt, nowMS)
 		}
 		if dur > 0 {
 			applyBuffDur(a, self, tgt, 311312, dur, nowMS)
@@ -220,25 +240,46 @@ func (h *HuluBehavior) applyArea(a *arena.Arena, self *arena.TankActor, pos geom
 	}
 }
 
-func (h *HuluBehavior) queueArea(a *arena.Arena, self *arena.TankActor, objID uint32, pos geometry.Point, power *apd.Decimal, endMS, atMS int64) {
+func (h *HuluBehavior) removeAreaState(area *huluAreaState) {
+	for i, cur := range h.areas {
+		if cur == area {
+			h.areas = append(h.areas[:i], h.areas[i+1:]...)
+			return
+		}
+	}
+}
+
+func (h *HuluBehavior) queueArea(a *arena.Arena, self *arena.TankActor, area *huluAreaState, pos geometry.Point, power *apd.Decimal, atMS int64) {
 	ownerID := self.ID
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		cur, ok := ar.Actor(ownerID)
 		if !ok {
-			ar.RemoveObject(objID, false)
+			h.removeAreaState(area)
+			ar.RemoveObject(area.id, false)
 			return
 		}
+		endMS := area.end.AtMS
 		h.applyArea(ar, cur, pos, power, endMS, true, dueMS)
 		if dueMS < endMS {
-			h.queueArea(ar, cur, objID, pos, power, endMS, dueMS+500)
+			h.queueArea(ar, cur, area, pos, power, dueMS+500)
 		} else {
-			ar.RemoveObject(objID, false)
+			h.removeAreaState(area)
+			ar.RemoveObject(area.id, false)
 		}
 	})
 }
 
 type huluTurretBehavior struct {
 	arena.BaseBehavior
+	selfID         int
+	spawn          geometry.Point
+	stats          gamedata.Row
+	hp             *apd.Decimal
+	passiveReadyAt arena.Deadline
+}
+
+func (t *huluTurretBehavior) PositionOverride(int64) (geometry.Point, bool) {
+	return t.spawn, true
 }
 
 func (t *huluTurretBehavior) RejectBuff(_ *arena.Arena, _ *arena.TankActor, spec arena.BuffSpec, _ int64) bool {
@@ -250,12 +291,34 @@ func (t *huluTurretBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor, _
 }
 
 func (t *huluTurretBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	t.selfID = self.ID
+	t.spawn = ptFromInt(self.Position)
+	self.NPCTemplateID = 20017
+	if t.stats != nil {
+		self.Stats = t.stats
+	}
+	if t.hp != nil {
+		var maxCopy, hpCopy apd.Decimal
+		maxCopy.Set(t.hp)
+		hpCopy.Set(t.hp)
+		self.MaxHP = &maxCopy
+		self.HP = &hpCopy
+	}
+	self.LastSpeed = 0
+	self.LastInterval = 1000
 	for _, k := range self.Cooldowns.Keys() {
 		self.Cooldowns.Delete(k)
 	}
+	t.passiveReadyAt.Set(nowMS + 1000)
+	a.RegisterDeadline(&t.passiveReadyAt)
+
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(self.ID), 20017, int16(self.Position.X), int16(self.Position.Y), int32(hpCeil), uint8(self.Camp), int32(maxHPCeil), uint32(self.OwnerID)))
+
 	applyBuffIDs(a, self, self, nowMS, 311421, 311431)
-	t.queueReveal(a, self, nowMS+250)
 	t.queueTick(a, self, 1, nowMS+1000)
+	t.queueReveal(a, self, nowMS+250)
 }
 
 func (t *huluTurretBehavior) queueReveal(a *arena.Arena, self *arena.TankActor, atMS int64) {
@@ -273,6 +336,56 @@ func (t *huluTurretBehavior) queueReveal(a *arena.Arena, self *arena.TankActor, 
 		}
 		t.queueReveal(ar, cur, dueMS+250)
 	})
+}
+
+// TauntAttack fires the turret's instant laser ray at target (used by turret_tick and Wolf taunt).
+func (t *huluTurretBehavior) TauntAttack(a *arena.Arena, target *arena.TankActor, nowMS int64) {
+	self, ok := a.Actor(t.selfID)
+	if !ok || target == nil || !self.Alive || !target.Alive || target.IsUntargetable(a, nowMS) ||
+		self.Blocked(a, "attack", nowMS) || self.SkillSealed(a, 0, nowMS) || nowMS < t.passiveReadyAt.AtMS {
+		return
+	}
+	start := self.PositionAt(nowMS)
+	pos := target.PositionAt(nowMS)
+	dist := geometry.Dist(start, pos)
+	if dist > 360 {
+		return
+	}
+	if _, wall := a.Map.WallContact(start, pos, 0, nil, false); wall {
+		return
+	}
+	t.passiveReadyAt.Set(nowMS + 1000)
+	if dist < 1 {
+		dist = 1
+	}
+	dest := geometry.PointAt(start, pos, 360.0/dist)
+	if wf, wall := a.Map.WallContact(start, dest, 0, nil, false); wall {
+		f := wf - 0.001
+		if f < 0 {
+			f = 0
+		}
+		dest = geometry.PointAt(start, dest, f)
+	}
+	dest = roundPoint(dest)
+	ident := a.NewObjectID(arena.ObjectTypeBullet)
+	emitFireScene(a, ident, self, start, dest, 32767, 311411)
+	for _, enemy := range a.ActorsInOrder() {
+		if enemy.Alive && enemy.Camp != self.Camp {
+			if _, hit := arena.ActorContact(start, dest, enemy, nowMS, nowMS, 48); hit {
+				_, _ = self.Damage(a, enemy, enPower(a, self, "0.5", nowMS), arena.DamageOptions{
+					School:           combatmath.SchoolEnergy,
+					SkillID:          311411,
+					Basic:            true,
+					SourceGeneration: self.Generation,
+					HasSourceGen:     true,
+				}, nowMS)
+				applyBuffIDs(a, self, enemy, nowMS, 311412)
+			}
+		}
+	}
+	sp := intPoint(dest)
+	a.EmitPacket(arena.EncodeRetarget(ident, int16(sp.X), int16(sp.Y), int16(sp.X), int16(sp.Y)))
+	a.QueueSceneUpdate().BlownBullets = append(a.QueueSceneUpdate().BlownBullets, ident)
 }
 
 func (t *huluTurretBehavior) queueTick(a *arena.Arena, self *arena.TankActor, tick int, atMS int64) {
@@ -296,15 +409,16 @@ func (t *huluTurretBehavior) queueTick(a *arena.Arena, self *arena.TankActor, ti
 		}
 		start := cur.PositionAt(dueMS)
 		var best *arena.TankActor
-		bestD := 1e18
+		bestD := math.Inf(1)
 		for _, ac := range ar.ActorsInOrder() {
 			if !ac.Alive || ac.Camp == cur.Camp || ac.IsUntargetable(ar, dueMS) {
 				continue
 			}
-			d := geometry.Dist(start, ac.PositionAt(dueMS))
+			tPos := ac.PositionAt(dueMS)
+			d := geometry.Dist(start, tPos)
 			if d <= 360 {
-				if _, wall := ar.Map.WallContact(start, ac.PositionAt(dueMS), 0, nil, true); !wall {
-					if d < bestD || (d == bestD && (best == nil || ac.ID < best.ID)) {
+				if _, wall := ar.Map.WallContact(start, tPos, 0, nil, false); !wall {
+					if best == nil || d < bestD || (d == bestD && ac.ID < best.ID) {
 						bestD = d
 						best = ac
 					}
@@ -312,36 +426,7 @@ func (t *huluTurretBehavior) queueTick(a *arena.Arena, self *arena.TankActor, ti
 			}
 		}
 		if best != nil && !cur.Blocked(ar, "attack", dueMS) && !cur.SkillSealed(ar, 0, dueMS) {
-			pos := best.PositionAt(dueMS)
-			dist := geometry.Dist(start, pos)
-			if dist < 1 {
-				dist = 1
-			}
-			dest := geometry.PointAt(start, pos, 360.0/dist)
-			if wf, wall := ar.Map.WallContact(start, dest, 0, nil, true); wall {
-				f := wf - 0.001
-				if f < 0 {
-					f = 0
-				}
-				dest = geometry.PointAt(start, dest, f)
-			}
-			dest = roundPoint(dest)
-			ident := ar.NewObjectID(2)
-			emitFireScene(ar, ident, cur, start, dest, 32767, 311411)
-			for _, enemy := range ar.ActorsInOrder() {
-				if enemy.Alive && enemy.Camp != cur.Camp {
-					if _, hit := arena.ActorContact(start, dest, enemy, dueMS, dueMS, 48); hit {
-						_, _ = cur.Damage(ar, enemy, enPower(ar, cur, "0.5", dueMS), arena.DamageOptions{
-							School: combatmath.SchoolEnergy,
-							Basic:  true,
-						}, dueMS)
-						applyBuffIDs(ar, cur, enemy, dueMS, 311412)
-					}
-				}
-			}
-			sp := intPoint(dest)
-			ar.EmitPacket(arena.EncodeRetarget(ident, int16(sp.X), int16(sp.Y), int16(sp.X), int16(sp.Y)))
-			ar.QueueSceneUpdate().BlownBullets = append(ar.QueueSceneUpdate().BlownBullets, ident)
+			t.TauntAttack(ar, best, dueMS)
 		}
 		t.queueTick(ar, cur, tick+1, dueMS+1000)
 	})

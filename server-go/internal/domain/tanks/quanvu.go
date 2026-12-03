@@ -117,7 +117,7 @@ func (q *QuanVuBehavior) DamageBonus(a *arena.Arena, _ *arena.TankActor, target 
 	var doubled apd.Decimal
 	_ = a.DecCtx.Mul(&doubled, target.HP, pycompat.DecimalFromInt(2))
 	if doubled.Cmp(target.MaxHP) < 0 {
-		bonus := rowDec(q.buffs[331102], "fEffectValA", "0")
+		bonus := rowDec(q.buffs[331102], "fEffectValA", "0.25")
 		return decAdd(a.DecCtx, pycompat.DecimalFromInt(1), bonus)
 	}
 	return pycompat.DecimalFromInt(1)
@@ -205,7 +205,7 @@ func (q *QuanVuBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		q.emitCD(a, self, 1, false)
 	}
 	if q.rNextCharge.Active && nowMS >= q.rNextCharge.AtMS {
-		recharge := rowInt64(q.skills[331221], "iCoolTime", 8000)
+		recharge := rowInt64(q.skills[331221], "iCoolTime", 6000)
 		cd := self.SkillCooldown(a, recharge, -1)
 		for q.rCount < q.rMax && nowMS >= q.rNextCharge.AtMS {
 			q.rCount++
@@ -220,7 +220,7 @@ func (q *QuanVuBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 }
 
 func isQuanVuTankTarget(v *arena.TankActor) bool {
-	return (!v.IsNPC || v.IsRobo) && !v.IsMapObject && !v.IsSummon
+	return (!v.IsNPC || v.IsRobo) && v.NPCTemplateID == 0 && !v.IsMapObject && !v.IsSummon
 }
 
 func (q *QuanVuBehavior) knockbackSpaceTarget(a *arena.Arena, target *arena.TankActor, pushOrigin, fallbackOrigin geometry.Point, nowMS int64) {
@@ -228,7 +228,7 @@ func (q *QuanVuBehavior) knockbackSpaceTarget(a *arena.Arena, target *arena.Tank
 		return
 	}
 	cur := roundPoint(target.PositionAt(nowMS))
-	origin := ptFromInt(target.StopPosition(a, nowMS, false))
+	origin := ptFromInt(target.PeekStopPosition(a, nowMS))
 	distance := geometry.Dist(pushOrigin, origin)
 	if distance == 0 && pushOrigin != fallbackOrigin {
 		pushOrigin = fallbackOrigin
@@ -246,13 +246,13 @@ func (q *QuanVuBehavior) knockbackSpaceTarget(a *arena.Arena, target *arena.Tank
 		a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(origin.X), int16(origin.Y)))
 	}
 	eff := q.effects[331303]
-	kbDist := float64(rowInt(eff, "nEffectValB", 200))
+	kbDist := float64(rowInt(eff, "nEffectValB", 72))
 	dest := geometry.PointAt(pushOrigin, origin, 1.0+kbDist/distance)
 	if wallFrac, hit := a.Map.WallContact(origin, dest, geometry.TankContactRadius, nil, false); hit {
 		dest = geometry.PointAt(origin, dest, math.Max(0, wallFrac-0.001))
 	}
 	dest = roundPoint(dest)
-	speed := float64(rowInt(eff, "fEffectVal", 720))
+	speed := float64(rowInt(eff, "fEffectVal", 480))
 	dur := target.SetMotion(a, origin, dest, speed, 8, 3, nowMS)
 	endPt := intPoint(target.Motion.Dest)
 	target.ForcedUntil.Set(nowMS + dur)
@@ -264,7 +264,7 @@ func (q *QuanVuBehavior) knockbackSpaceTarget(a *arena.Arena, target *arena.Tank
 
 func (q *QuanVuBehavior) spaceHit(a *arena.Arena, self, victim *arena.TankActor, start geometry.Point, nowMS int64) {
 	victimPos := roundPoint(victim.PositionAt(nowMS))
-	threshold := rowDec(q.effects[331301], "fEffectVal", "0.25")
+	threshold := rowDec(q.effects[331301], "fEffectVal", "0.3")
 	threshHP := decMul(a.DecCtx, victim.MaxHP, threshold)
 	canExecute := victim.HP.Cmp(threshHP) <= 0 &&
 		isQuanVuTankTarget(victim) &&
@@ -296,7 +296,7 @@ func (q *QuanVuBehavior) spaceHit(a *arena.Arena, self, victim *arena.TankActor,
 			q.emitCD(a, self, 2, false)
 		}
 	} else {
-		raw := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331302], "fAddVal", "1"))
+		raw := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331302], "fAddVal", "3.6"))
 		_, _ = self.Damage(a, victim, raw, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
 	}
 	if a.Finished() {
@@ -341,11 +341,13 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			return false
 		}
 		tmpl := 331301
+		defRange := 288
 		if secondE {
 			tmpl = 331211
+			defRange = 216
 		}
 		dest = roundPoint(v.PositionAt(nowMS))
-		if geometry.Dist(start, dest) > float64(rowInt(q.skills[tmpl], "iRange", 400)) {
+		if geometry.Dist(start, dest) > float64(rowInt(q.skills[tmpl], "iRange", defRange)) {
 			return false
 		}
 		victim = v
@@ -390,8 +392,8 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		raw := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(dotRow, "fFixParam", "0.5"))
 		_, _ = self.Damage(a, victim, raw, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
 		if victim.HasBuff(331212, nowMS) {
-			cool := rowInt64(dotRow, "iCoolTime", 500)
-			persist := rowInt64(dotRow, "iPersistTime", 2000)
+			cool := rowInt64(dotRow, "iCoolTime", 300)
+			persist := rowInt64(dotRow, "iPersistTime", 900)
 			vID, vGen := victim.ID, victim.Generation
 			bVer := victim.BuffVersion(331212)
 			sID, sGen := self.ID, self.Generation
@@ -414,14 +416,14 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 
 	case req.Slot == 1:
 		distance := geometry.Dist(start, dest)
-		length := math.Min(distance, float64(rowInt(q.skills[331201], "iRange", 400)))
+		length := math.Min(distance, float64(rowInt(q.skills[331201], "iRange", 480)))
 		clippedDest := roundPoint(geometry.PointAt(start, dest, length/distance))
-		speed := float64(rowInt(q.dashEffect, "fEffectVal", 720))
+		speed := float64(rowInt(q.dashEffect, "fEffectVal", 960))
 		dur := self.SetDashMotionThroughObstacles(a, start, clippedDest, speed, 8, 3, nowMS)
 		endPt := self.Motion.Dest
 		self.ForcedUntil.Set(nowMS + dur)
 		self.SetCooldown(1, 331201, nowMS+self.SkillCooldown(a, rowInt64(q.skills[331201], "iCoolTime", 8000), 1))
-		q.eSecondUntil.Set(nowMS + rowInt64(q.buffs[331205], "iPersistTime", 4000))
+		q.eSecondUntil.Set(nowMS + rowInt64(q.buffs[331205], "iPersistTime", 3000))
 		su := a.QueueSceneUpdate()
 		su.Moves = append(su.Moves, arena.MoveEvent{
 			Owner: uint32(self.ID), X: int16(endPt.X), Y: int16(endPt.Y),
@@ -436,7 +438,7 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		q.emitCD(a, self, 1, true)
 		q.dashID++
 		self.DashID = q.dashID
-		rawDash := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331203], "fAddVal", "1"))
+		rawDash := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331203], "fAddVal", "2.0"))
 		self.LaunchDash(a, q.dashID, start, endPt, dur, rawDash, nowMS)
 
 	case req.Slot == 10:
@@ -446,7 +448,7 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		q.rCount--
 		self.SetCooldown(10, 331221, nowMS+self.SkillCooldown(a, quanVuRUseIntervalMS, 10))
 		if !q.rNextCharge.Active {
-			q.rNextCharge.Set(nowMS + self.SkillCooldown(a, rowInt64(q.skills[331221], "iCoolTime", 8000), -1))
+			q.rNextCharge.Set(nowMS + self.SkillCooldown(a, rowInt64(q.skills[331221], "iCoolTime", 6000), -1))
 		}
 		q.syncRCharge(self)
 		a.QueueSceneUpdate().Skills = append(a.QueueSceneUpdate().Skills, arena.SkillEvent{
@@ -457,12 +459,13 @@ func (q *QuanVuBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		anyDamage := false
 		tankHits := 0
 		rRange := float64(rowInt(q.effects[331221], "iRange1", 240))
-		rawR := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rowDec(q.effects[331221], "fAddVal", "1"))
+		rMult := rowDec(q.effects[331221], "fAddVal", "1.5")
 		for _, v := range a.ActorsInOrder() {
 			if !v.Alive || v.Camp == self.Camp || !v.IsAreaTargetable(a, nowMS) ||
 				geometry.Dist(start, roundPoint(v.PositionAt(nowMS))) > rRange {
 				continue
 			}
+			rawR := decMul(a.DecCtx, self.CombatStat(a, "iAttack", nowMS), rMult)
 			out, _ := self.Damage(a, v, rawR, arena.DamageOptions{School: combatmath.SchoolPhysical}, nowMS)
 			hitDealt := out.Applied && ((out.Result.HPLoss != nil && out.Result.HPLoss.Sign() > 0) ||
 				(out.Result.ShieldAbsorbed != nil && out.Result.ShieldAbsorbed.Sign() > 0))

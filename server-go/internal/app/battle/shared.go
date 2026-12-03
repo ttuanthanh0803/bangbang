@@ -443,6 +443,9 @@ func (m *Manager) StartSharedMatch(ctx context.Context, req SharedBattleRequest)
 		ar.AddActor(actor, nowMS)
 	}
 	sh.Arena = ar
+	ar.SetBehaviorFactory(func(tankID int) arena.TankBehavior {
+		return tanks.NewBehavior(tankID, m.catalog)
+	})
 	vipTierByActor := make(map[int]gamedata.VIPTier)
 	if m.pool != nil && m.catalog != nil {
 		for _, h := range req.Humans {

@@ -76,7 +76,7 @@ func (s *SniperBehavior) IsReady() bool {
 }
 
 func (s *SniperBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool, nowMS int64) {
-	if a.ActiveCaster == self {
+	if a.ActiveCaster == self && !changed && slot == a.CurrentSlot {
 		return
 	}
 	skill := sniperSlots[slot]
@@ -158,7 +158,7 @@ func (s *SniperBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS in
 	s.aimNextStack.Set(nowMS + 2000)
 	s.aimPos = self.PositionAt(nowMS)
 	s.aimCount = 0
-	s.combatEnd.Set(0)
+	s.combatEnd.Clear()
 	for tmpl := 376101; tmpl <= 376107; tmpl++ {
 		applyBuffIDs(a, self, self, nowMS, tmpl)
 	}
@@ -219,11 +219,14 @@ func (s *SniperBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 		}
 		for _, bk := range self.Buffs.Keys() {
 			b, ok := self.Buffs.Get(bk)
-			if !ok || b.End.AtMS <= nowMS || b.TemplateID == 376305 || b.TemplateID == 376313 {
+			if !ok || !b.End.Active || b.End.AtMS <= nowMS || b.TemplateID == 376305 || b.TemplateID == 376313 {
 				continue
 			}
 			row := buffRow(s.cat, b.TemplateID)
 			eff := rowInt(row, "nEffectType", 0)
+			if eff == 0 {
+				eff = b.EffectType
+			}
 			bits := rowInt(row, "fEffectValB", 0)
 			if (eff == 66 || (eff == 35 && slot != 0)) && (bits == 0 || (bits&mask) != 0) {
 				s.Interrupt(a, self, "silenced", nowMS)
@@ -309,7 +312,10 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		}
 		if tmpl == 376201 {
 			if target.Alive && !target.CCImmune(a, false, nowMS) {
-				start := ptFromInt(target.PrepareDisplacement(a, nowMS, true, false))
+				cur := target.PositionAt(nowMS)
+				curInt := intPoint(cur)
+				stopped := target.PeekStopPosition(a, nowMS)
+				start := ptFromInt(stopped)
 				dx, dy := proj.End.X-proj.Start.X, proj.End.Y-proj.Start.Y
 				dest := aimedPoint(start, geometry.Point{X: start.X + dx, Y: start.Y + dy}, 240, true)
 				hitWall := false
@@ -318,7 +324,15 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 					hitWall = true
 				}
 				requested := dest
-				dur := target.SetMotion(a, start, dest, 720, 0, 1, nowMS)
+				if stopped != curInt {
+					target.Position = stopped
+					target.Motion = nil
+				}
+				target.Behavior.Interrupt(a, target, "displacement", nowMS)
+				if stopped != curInt {
+					a.EmitPacket(arena.EncodeStopMove(a.SceneID, uint32(target.ID), int16(stopped.X), int16(stopped.Y)))
+				}
+				dur := target.SetMotion(a, start, dest, 720, 8, 1, nowMS)
 				target.ForcedUntil.Set(nowMS + dur)
 				if !hitWall && target.Motion != nil && geometry.Dist(requested, target.Motion.Dest) > 0.1 {
 					hitWall = true
@@ -349,7 +363,7 @@ func (s *SniperBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 		} else {
 			tPos := target.PositionAt(nowMS)
 			for _, cand := range a.ActorsInOrder() {
-				if cand.Alive && cand.Camp != self.Camp && !cand.IsUntargetable(a, nowMS) && geometry.Dist(tPos, cand.PositionAt(nowMS)) <= 120 {
+				if cand.Alive && cand.Camp != self.Camp && cand.IsAreaTargetable(a, nowMS) && geometry.Dist(tPos, cand.PositionAt(nowMS)) <= 120 {
 					targets = append(targets, cand)
 				}
 			}
@@ -407,10 +421,7 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				}
 				emitSkillScene(ar, cur, cast.skill, curStart, end, 0)
 				stripLen := geometry.Dist(curStart, end)
-				for _, tgt := range ar.ActorsInOrder() {
-					if !tgt.Alive || tgt.Camp == cur.Camp || tgt.IsUntargetable(ar, dueMS) {
-						continue
-					}
+				for _, tgt := range areaEnemyTargets(ar, cur, curStart, -1, dueMS) {
 					if geometry.InStrip(tgt.PositionAt(dueMS), curStart, end, stripLen, 48) {
 						s.markHit(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "3.5"), cast.power, dueMS)
 						applyBuffIDs(ar, cur, tgt, dueMS, 376312, 376421)
@@ -506,7 +517,7 @@ func (s *SniperBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			}
 			s.ready = nil
 			cur.SyncSpeed(ar, dueMS)
-			id := ar.AddObject(376401, cur.Camp, cur.ID, intPoint(cast.start))
+			id := ar.AddFriendlyObjectWithType(arena.ObjectTypeMapObject, 376401, cur.Camp, cur.ID, intPoint(cast.start))
 			tr := &sniperTrap{id: id, pos: cast.start, power: cast.power}
 			tr.previous.Set(dueMS)
 			tr.end.Set(dueMS + 15000)
@@ -533,6 +544,8 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 		}
 		cur, ok := ar.Actor(ownerID)
 		if !ok {
+			delete(s.traps, tr.id)
+			ar.RemoveObject(tr.id, false)
 			return
 		}
 		hit := false
@@ -553,7 +566,7 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 			tr.end.Set(dueMS + 1000)
 			s.traps[id2] = tr
 			for _, tgt := range ar.ActorsInOrder() {
-				if tgt.Alive && tgt.Camp != cur.Camp && !tgt.IsUntargetable(ar, dueMS) && geometry.Dist(tr.pos, tgt.PositionAt(dueMS)) <= 120 {
+				if tgt.Alive && tgt.Camp != cur.Camp && tgt.IsAreaTargetable(ar, dueMS) && geometry.Dist(tr.pos, tgt.PositionAt(dueMS)) <= 120 {
 					applyBuffIDs(ar, cur, tgt, dueMS, 376404)
 				}
 			}
@@ -565,7 +578,7 @@ func (s *SniperBehavior) checkTrap(a *arena.Arena, ownerID int, tr *sniperTrap, 
 				ar2.RemoveObject(id2, true)
 				if cur2, ok := ar2.Actor(ownerID); ok {
 					for _, tgt := range ar2.ActorsInOrder() {
-						if tgt.Alive && tgt.Camp != cur2.Camp && !tgt.IsUntargetable(ar2, blastMS) && geometry.Dist(tr.pos, tgt.PositionAt(blastMS)) <= 120 {
+						if tgt.Alive && tgt.Camp != cur2.Camp && tgt.IsAreaTargetable(ar2, blastMS) && geometry.Dist(tr.pos, tgt.PositionAt(blastMS)) <= 120 {
 							s.markHit(ar2, cur2, tgt, decMulStr(ar2.DecCtx, tr.power, "2.05"), tr.power, blastMS)
 						}
 					}
@@ -619,7 +632,3 @@ func (s *SniperBehavior) ClearHiddenTraps(a *arena.Arena, center geometry.Point,
 		}
 	}
 }
-
-var _ = skillIDOrZero
-
-func skillIDOrZero(s int) int { return s }

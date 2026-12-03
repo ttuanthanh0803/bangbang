@@ -333,10 +333,8 @@ func (k *KakashiBehavior) borrowedBasicActive(self *arena.TankActor, sess *kakas
 		if !self.HasBuff(tmpl, nowMS) {
 			return false
 		}
-		if owner, ok := k.borrowBuffOwners[tmpl]; ok {
-			return owner == sess.serial
-		}
-		return true
+		owner, ok := k.borrowBuffOwners[tmpl]
+		return ok && owner == sess.serial
 	}
 	switch sess.tankID {
 	case 10000044:

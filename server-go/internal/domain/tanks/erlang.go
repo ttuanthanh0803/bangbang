@@ -49,7 +49,8 @@ func (e *ErlangBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range erlangSlots {
+	for _, slot := range []int{0, 1, 2, 10} {
+		skillID := erlangSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
@@ -118,7 +119,10 @@ func (e *ErlangBehavior) Interrupt(a *arena.Arena, self *arena.TankActor, _ stri
 	if cast != nil && cast.slot == 2 {
 		e.phase = 1
 		e.phaseEnd.Clear()
-		self.SetCooldown(2, 361301, nowMS+500)
+		e.phaseGap.Clear()
+		if self.CooldownEnd(2) < nowMS+500 {
+			self.SetCooldown(2, 361301, nowMS+500)
+		}
 		removeBuffIDs(a, self, nowMS, 361303, 361603)
 		a.EmitPacket(arena.EncodeInterrupt(uint32(self.ID), uint32(cast.skill)))
 		e.emitCD(a, self, 2, true, nowMS)
@@ -134,7 +138,10 @@ func (e *ErlangBehavior) OnControl(a *arena.Arena, self *arena.TankActor, _ *are
 	if e.ready == nil || buff == nil {
 		return
 	}
-	eff := rowInt(buffRow(e.cat, buff.TemplateID), "nEffectType", 0)
+	eff := buff.EffectType
+	if row := buffRow(e.cat, buff.TemplateID); row != nil {
+		eff = rowInt(row, "nEffectType", eff)
+	}
 	if eff == 30 || eff == 35 || eff == 66 {
 		e.Interrupt(a, self, "control", nowMS)
 	}
@@ -160,7 +167,7 @@ func (e *ErlangBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int
 			e.dropDog(a, self, nowMS)
 		}
 	}
-	if e.phase > 1 && (!self.Alive || (e.phaseEnd.Active && nowMS >= e.phaseEnd.AtMS)) {
+	if e.phase > 1 && (!self.Alive || !e.phaseEnd.Active || nowMS >= e.phaseEnd.AtMS) {
 		e.phase = 1
 		e.phaseEnd.Clear()
 		removeBuffIDs(a, self, nowMS, 361303, 361603)
@@ -240,15 +247,24 @@ func (e *ErlangBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor, pro
 	return true
 }
 
-func (e *ErlangBehavior) queueLanding(a *arena.Arena, self *arena.TankActor, tgtID, tgtGen, ver int, atMS int64) {
-	ownerID := self.ID
+func erlangAreaEnemies(a *arena.Arena, self *arena.TankActor, nowMS int64) []*arena.TankActor {
+	var out []*arena.TankActor
+	for _, tgt := range a.ActorsInOrder() {
+		if tgt.Alive && tgt.Camp != self.Camp && tgt.IsAreaTargetable(a, nowMS) {
+			out = append(out, tgt)
+		}
+	}
+	return out
+}
+
+func (e *ErlangBehavior) queueLanding(a *arena.Arena, ownerID, tgtID, tgtGen, ver int, atMS int64) {
 	a.Queue(atMS, func(ar *arena.Arena, dueMS int64) {
 		tgt, ok := ar.Actor(tgtID)
 		if !ok || !tgt.Alive || tgt.Generation != tgtGen {
 			return
 		}
 		if tgt.HasBuff(361402, dueMS) {
-			e.queueLanding(ar, self, tgtID, tgtGen, ver, dueMS+20)
+			e.queueLanding(ar, ownerID, tgtID, tgtGen, ver, dueMS+20)
 			return
 		}
 		if tgt.BuffVersion(361402) == ver {
@@ -321,8 +337,8 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 				pt := ptFromInt(blinkDest)
 				emitMoveScene(ar, cur, blinkDest, 0, 5)
 				emitSkillScene(ar, cur, 361801, pt, pt, 0)
-				for _, tgt := range ar.ActorsInOrder() {
-					if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(pt, tgt.PositionAt(dueMS)) > 192 {
+				for _, tgt := range erlangAreaEnemies(ar, cur, dueMS) {
+					if geometry.Dist(pt, tgt.PositionAt(dueMS)) > 192 {
 						continue
 					}
 					e.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2.29"), cast.power, cast.generation, false, false, dueMS)
@@ -359,15 +375,15 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 		if a.ActiveCaster != self {
 			e.emitCD(a, self, 10, false, nowMS)
 		}
-		for _, tgt := range a.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == self.Camp || geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
+		for _, tgt := range erlangAreaEnemies(a, self, nowMS) {
+			if geometry.Dist(start, tgt.PositionAt(nowMS)) > 192 {
 				continue
 			}
 			e.hitTarget(a, self, tgt, decMulStr(a.DecCtx, power, "1.36"), power, self.Generation, false, false, nowMS)
 			applyBuffIDs(a, self, tgt, nowMS, 361402)
 			applyBuffDur(a, self, tgt, 361403, 5000, nowMS)
 			if tgt.HasBuff(361402, nowMS) {
-				e.queueLanding(a, self, tgt.ID, tgt.Generation, tgt.BuffVersion(361402), nowMS+20)
+				e.queueLanding(a, self.ID, tgt.ID, tgt.Generation, tgt.BuffVersion(361402), nowMS+20)
 			}
 		}
 		applyBuffDur(a, self, self, 361404, 5000, nowMS)
@@ -394,8 +410,8 @@ func (e *ErlangBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.C
 			e.ready = nil
 			curStart := cur.PositionAt(dueMS)
 			emitSkillScene(ar, cur, cast.skill, curStart, cast.dest, 0)
-			for _, tgt := range ar.ActorsInOrder() {
-				if !tgt.Alive || tgt.Camp == cur.Camp || !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 192, 180) {
+			for _, tgt := range erlangAreaEnemies(ar, cur, dueMS) {
+				if !geometry.InCone(tgt.PositionAt(dueMS), curStart, cast.dest, 192, 180) {
 					continue
 				}
 				e.hitTarget(ar, cur, tgt, decMulStr(ar.DecCtx, cast.power, "2"), cast.power, cast.generation, false, true, dueMS)

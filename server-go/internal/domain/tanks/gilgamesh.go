@@ -1,8 +1,6 @@
 package tanks
 
 import (
-	"math"
-
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -12,6 +10,7 @@ import (
 )
 
 var (
+	gilgameshSlotOrder  = []int{0, 1, 2, 10}
 	gilgameshSlots      = map[int]int{0: 362100, 1: 362201, 2: 362301, 10: 362401}
 	gilgameshSpaceBuffs = []int{362302, 362303, 362304, 362305}
 )
@@ -25,7 +24,7 @@ type gilField struct {
 }
 
 type gilMark struct {
-	hits             []int64
+	hits             []arena.Deadline
 	targetGeneration int
 	version          int
 }
@@ -60,12 +59,22 @@ func (t *GilgameshBehavior) syncCooldownSlots(self *arena.TankActor) {
 	if self == nil || self.Cooldowns == nil {
 		return
 	}
-	for slot, skillID := range gilgameshSlots {
+	for _, slot := range gilgameshSlotOrder {
+		skillID := gilgameshSlots[slot]
 		cs, ok := self.Cooldowns.Get(slot)
 		if !ok {
 			self.Cooldowns.Set(slot, &arena.CooldownSlot{Slot: slot, SkillID: skillID})
 		} else if cs.SkillID == 0 {
 			cs.SkillID = skillID
+		}
+	}
+}
+
+// ShiftDeadlines shifts active passive mark hit timestamps during Arena.ShiftAll.
+func (t *GilgameshBehavior) ShiftDeadlines(deltaMS int64) {
+	for _, mark := range t.marks {
+		for i := range mark.hits {
+			mark.hits[i].Shift(deltaMS)
 		}
 	}
 }
@@ -116,7 +125,9 @@ func (t *GilgameshBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS 
 }
 
 func (t *GilgameshBehavior) OnTargetDeath(a *arena.Arena, self, target *arena.TankActor, nowMS int64) {
-	delete(t.marks, target.ID)
+	if target != nil {
+		delete(t.marks, target.ID)
+	}
 }
 
 func (t *GilgameshBehavior) hit(a *arena.Arena, self, target *arena.TankActor, raw *apd.Decimal, gen int, periodic bool, nowMS int64) {
@@ -129,15 +140,17 @@ func (t *GilgameshBehavior) hit(a *arena.Arena, self, target *arena.TankActor, r
 	}
 	mark := t.marks[target.ID]
 	valid := mark != nil && mark.targetGeneration == target.Generation && target.HasBuff(362103, nowMS) && target.BuffVersion(362103) == mark.version
-	var hits []int64
+	var hits []arena.Deadline
 	if valid {
-		for _, ts := range mark.hits {
-			if ts >= nowMS-2000 {
-				hits = append(hits, ts)
+		for _, dl := range mark.hits {
+			if dl.Active && dl.AtMS >= nowMS-2000 {
+				hits = append(hits, dl)
 			}
 		}
 	}
-	hits = append(hits, nowMS)
+	var curHit arena.Deadline
+	curHit.Set(nowMS)
+	hits = append(hits, curHit)
 	if len(hits) >= 7 {
 		delete(t.marks, target.ID)
 		target.RemoveBuffByTemplate(a, 362103, nowMS)
@@ -174,12 +187,18 @@ func (t *GilgameshBehavior) stepField(a *arena.Arena, ownerID int, f *gilField, 
 		if !ok || t.fields[f.id] != f {
 			return
 		}
+		var targets []*arena.TankActor
 		for _, tgt := range ar.ActorsInOrder() {
-			if !tgt.Alive || tgt.Camp == cur.Camp || geometry.Dist(f.pos, tgt.PositionAt(dueMS)) > 144 {
+			if tgt.Alive && tgt.Camp != cur.Camp && tgt.IsAreaTargetable(ar, dueMS) {
+				targets = append(targets, tgt)
+			}
+		}
+		for _, tgt := range targets {
+			if geometry.Dist(f.pos, tgt.PositionAt(dueMS)) > 144 {
 				continue
 			}
 			t.hit(ar, cur, tgt, decMulStr(ar.DecCtx, f.power, "0.6"), f.generation, true, dueMS)
-			tgt.ApplyBuff(ar, arena.BuffSpec{TemplateID: 362203, SourceID: cur.ID, Stacks: 1, HasStacks: true}, dueMS)
+			applyBuffIDs(ar, cur, tgt, dueMS, 362203)
 		}
 		if idx == 10 {
 			delete(t.fields, f.id)
@@ -273,5 +292,3 @@ func (t *GilgameshBehavior) Cast(a *arena.Arena, self *arena.TankActor, req aren
 	}
 	return true
 }
-
-var _ = math.Abs

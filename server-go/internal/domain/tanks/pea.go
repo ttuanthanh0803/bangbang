@@ -1,6 +1,8 @@
 package tanks
 
 import (
+	"math"
+
 	"github.com/cockroachdb/apd/v3"
 
 	"github.com/bangbang/server-go/internal/domain/arena"
@@ -15,6 +17,16 @@ var (
 	peaSlots        = map[int]int{0: 307100, 1: 307201, 2: 307301, 10: 307401}
 	peaGatlingBuffs = []int{307301, 307302, 307303, 307304, 307305, 307306}
 	peaPhotoBuffs   = []int{307131, 307132, 307133}
+	peaMoveDirs     = [8]geometry.IntPoint{
+		{X: -1, Y: -1},
+		{X: 0, Y: -1},
+		{X: 1, Y: -1},
+		{X: 1, Y: 0},
+		{X: 1, Y: 1},
+		{X: 0, Y: 1},
+		{X: -1, Y: 1},
+		{X: -1, Y: 0},
+	}
 )
 
 type peaTrap struct {
@@ -90,9 +102,6 @@ func (p *PeaBehavior) syncECharge(self *arena.TankActor) {
 }
 
 func (p *PeaBehavior) emitCD(a *arena.Arena, self *arena.TankActor, slot int, changed bool) {
-	if a.ActiveCaster == self {
-		return
-	}
 	skill := peaSlots[slot]
 	if p.gatling && (slot == 0 || slot == 2) {
 		if slot == 0 {
@@ -145,7 +154,7 @@ func (p *PeaBehavior) CooldownPacket(a *arena.Arena, self *arena.TankActor, slot
 }
 
 func (p *PeaBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int, nowMS int64) {
-	if self.InStasis(nowMS) {
+	if self.NoelBoxID != 0 {
 		return
 	}
 	self.AddMP(a, delta, false)
@@ -155,14 +164,18 @@ func (p *PeaBehavior) addMP(a *arena.Arena, self *arena.TankActor, delta int, no
 }
 
 func (p *PeaBehavior) resetPhoto(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	p.photoEpoch++
-	p.photosynth = false
-	p.untargetable = false
-	removeBuffIDs(a, self, nowMS, peaPhotoBuffs...)
 	stationary := nowMS
 	if self.Motion != nil && self.Motion.End.AtMS > stationary {
 		stationary = self.Motion.End.AtMS
 	}
+	p.resetPhotoAt(a, self, nowMS, stationary)
+}
+
+func (p *PeaBehavior) resetPhotoAt(a *arena.Arena, self *arena.TankActor, nowMS, stationary int64) {
+	p.photoEpoch++
+	p.photosynth = false
+	p.untargetable = false
+	removeBuffIDs(a, self, nowMS, peaPhotoBuffs...)
 	gen := self.Generation
 	epoch := p.photoEpoch
 	id := self.ID
@@ -204,6 +217,9 @@ func (p *PeaBehavior) endGatling(a *arena.Arena, self *arena.TankActor, nowMS in
 	removeBuffIDs(a, self, nowMS, peaGatlingBuffs...)
 	for _, slot := range []int{0, 2} {
 		p.emitCD(a, self, slot, true)
+		if slot == 2 && a.ActiveCaster == self && a.CurrentSlot == 2 {
+			continue
+		}
 		p.emitCD(a, self, slot, false)
 	}
 	a.EmitPacket(arena.EncodeAttrSync(self.AcctID, 4, int32(self.FireIntervalMS(a, nowMS))))
@@ -216,7 +232,7 @@ func (p *PeaBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64
 	}
 	self.MP = self.MaxMP
 	p.gatling = false
-	p.lastMotionBeginMS.Set(0)
+	p.lastMotionBeginMS.Clear()
 	a.RegisterDeadline(&p.lastMotionBeginMS)
 	p.syncECharge(self)
 	p.resetPhoto(a, self, nowMS)
@@ -252,7 +268,7 @@ func (p *PeaBehavior) IsUntargetable(a *arena.Arena, self *arena.TankActor, nowM
 }
 
 func (p *PeaBehavior) Update(a *arena.Arena, self *arena.TankActor, nowMS int64) {
-	if self.Motion != nil && self.Motion.Begin.AtMS > p.lastMotionBeginMS.AtMS && self.Motion.Start != self.Motion.Dest {
+	if self.Motion != nil && (!p.lastMotionBeginMS.Active || self.Motion.Begin.AtMS > p.lastMotionBeginMS.AtMS) && self.Motion.Kind == 0 && self.Motion.Start != self.Motion.Dest {
 		p.lastMotionBeginMS.Set(self.Motion.Begin.AtMS)
 		p.resetPhoto(a, self, nowMS)
 	}
@@ -338,11 +354,26 @@ func (p *PeaBehavior) OnBulletHit(a *arena.Arena, self, target *arena.TankActor,
 func (p *PeaBehavior) HandleInput(a *arena.Arena, self *arena.TankActor, msgID uint16, payload []byte, nowMS int64) bool {
 	if msgID == protocol.MsgCBattleMove {
 		// actor.go invokes Behavior.HandleInput before processing MsgCBattleMove;
-		// clear photosynthesis synchronously when a valid non-stop move arrives.
-		if in, err := arena.DecodeMoveInput(payload); err == nil && in.SceneID == a.SceneID && in.Direction < 8 && !self.Blocked(a, "move", nowMS) && self.Speed(a, nowMS) > 0 {
-			startPt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
-			if a.Map.Inside(startPt) && a.Map.CanWalkTo(startPt) {
-				p.resetPhoto(a, self, nowMS)
+		// mirror super().handle(501) motion-begin checks so only unobstructed steps reset photosynthesis.
+		if in, err := arena.DecodeMoveInput(payload); err == nil && in.SceneID == a.SceneID && in.Direction < 8 && !self.Blocked(a, "move", nowMS) {
+			if speed := self.Speed(a, nowMS); speed > 0 {
+				startPt := geometry.Point{X: float64(in.X), Y: float64(in.Y)}
+				water := a.WaterWallRects(nowMS)
+				_, inWater := geometry.RectContact(startPt, startPt, water, geometry.WalkBodyPadding)
+				if a.Map.Inside(startPt) && a.Map.CanWalkTo(startPt) && !inWater {
+					dir := peaMoveDirs[in.Direction]
+					dest := geometry.Point{
+						X: startPt.X + geometry.WalkGridStep*float64(dir.X),
+						Y: startPt.Y + geometry.WalkGridStep*float64(dir.Y),
+					}
+					endInt := a.Map.WalkEnd(startPt, dest, water)
+					destInt := geometry.IntPoint{X: int(dest.X), Y: int(dest.Y)}
+					if endInt == destInt {
+						duration := max64(1, pycompat.Round(geometry.Dist(startPt, dest)*1000.0/math.Max(1.0, speed)))
+						p.lastMotionBeginMS.Set(nowMS)
+						p.resetPhotoAt(a, self, nowMS, nowMS+duration)
+					}
+				}
 			}
 		}
 	}
@@ -483,7 +514,9 @@ func (p *PeaBehavior) Cast(a *arena.Arena, self *arena.TankActor, req arena.Cast
 			})
 		}
 	}
-	p.emitCD(a, self, slot, false)
+	if a.ActiveCaster != self || a.CurrentSlot != slot {
+		p.emitCD(a, self, slot, false)
+	}
 	return true
 }
 

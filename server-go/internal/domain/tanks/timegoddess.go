@@ -9,10 +9,20 @@ import (
 	"github.com/bangbang/server-go/internal/domain/arena"
 	"github.com/bangbang/server-go/internal/domain/combatmath"
 	"github.com/bangbang/server-go/internal/domain/geometry"
+	"github.com/bangbang/server-go/internal/gamedata"
 	"github.com/bangbang/server-go/internal/pycompat"
 )
 
 var timeGoddessSlots = map[int]int{0: 389100, 1: 389201, 2: 389301, 10: 389401}
+
+func cloneTimeDec(d *apd.Decimal) *apd.Decimal {
+	if d == nil {
+		return pycompat.DecimalFromInt(0)
+	}
+	var out apd.Decimal
+	out.Set(d)
+	return &out
+}
 
 func timeClearLine(a *arena.Arena, start, end geometry.Point, nowMS int64) bool {
 	if _, hw := a.Map.WallContact(start, end, 0, nil, false); hw {
@@ -28,7 +38,14 @@ type timeGuardianBehavior struct {
 	arena.BaseBehavior
 	ownerID  int
 	ownerGen int
+	spawn    geometry.Point
+	stats    gamedata.Row
+	hp       *apd.Decimal
 	egAtk    *apd.Decimal
+}
+
+func (g *timeGuardianBehavior) PositionOverride(int64) (geometry.Point, bool) {
+	return g.spawn, true
 }
 
 func (g *timeGuardianBehavior) SpeedOverride(a *arena.Arena, self *arena.TankActor, nowMS int64) (float64, bool) {
@@ -44,6 +61,23 @@ func (g *timeGuardianBehavior) OnDeath(a *arena.Arena, self, _ *arena.TankActor,
 }
 
 func (g *timeGuardianBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
+	g.spawn = ptFromInt(self.Position)
+	self.NPCTemplateID = 389401
+	if g.stats != nil {
+		self.Stats = g.stats
+	}
+	if g.hp != nil {
+		self.MaxHP = cloneTimeDec(g.hp)
+		self.HP = cloneTimeDec(g.hp)
+	}
+	self.LastSpeed = 0
+	self.LastInterval = 1000
+	for _, s := range self.Cooldowns.Keys() {
+		self.Cooldowns.Delete(s)
+	}
+	hpCeil, _ := a.DecCtx.CeilInt64(self.HP)
+	maxHPCeil, _ := a.DecCtx.CeilInt64(self.MaxHP)
+	a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(self.ID), 389401, int16(self.Position.X), int16(self.Position.Y), int32(hpCeil), uint8(self.Camp), int32(maxHPCeil), uint32(g.ownerID)))
 	applyBuffIDs(a, self, self, nowMS, 389402, 389403)
 	g.step(a, self.ID, nowMS+1000)
 }
@@ -65,13 +99,13 @@ func (g *timeGuardianBehavior) step(a *arena.Arena, selfID int, atMS int64) {
 		if !cur.Blocked(ar, "attack", dueMS) && !cur.SkillSealed(ar, 0, dueMS) {
 			pos := cur.PositionAt(dueMS)
 			for _, ally := range ar.ActorsInOrder() {
-				if !ally.Alive || ally.Camp != cur.Camp || ally.IsNPC || geometry.Dist(pos, ally.PositionAt(dueMS)) > 300 || !timeClearLine(ar, pos, ally.PositionAt(dueMS), dueMS) {
+				if !ally.Alive || ally.Camp != cur.Camp || ally.IsNPC || ally.NPCTemplateID != 0 || geometry.Dist(pos, ally.PositionAt(dueMS)) > 300 || !timeClearLine(ar, pos, ally.PositionAt(dueMS), dueMS) {
 					continue
 				}
 				if ally.ID == g.ownerID && ally.Generation != g.ownerGen {
 					continue
 				}
-				_, _ = ally.RestoreHP(ar, decMulStr(ar.DecCtx, g.egAtk, "0.75"), cur, dueMS)
+				_, _ = ally.RestoreHP(ar, decMulStr(ar.DecCtx, g.egAtk, "0.75"), ally, dueMS)
 			}
 		}
 		g.step(ar, selfID, dueMS+1000)
@@ -124,6 +158,7 @@ func (t *TimeGoddessBehavior) resource(a *arena.Arena, self *arena.TankActor, de
 
 func (t *TimeGoddessBehavior) OnSpawn(a *arena.Arena, self *arena.TankActor, nowMS int64) {
 	a.RegisterDeadline(&t.combatUntil)
+	self.MaxMP = 100
 	self.MP = 100
 	t.combatUntil.Set(nowMS)
 	a.QueueSceneUpdate().MP = append(a.QueueSceneUpdate().MP, arena.ValueEvent{Owner: uint32(self.ID), Value: int32(self.MP)})
@@ -137,15 +172,27 @@ func (t *TimeGoddessBehavior) stepEnergy(a *arena.Arena, ownerID, gen int, atMS 
 			return
 		}
 		t.stepEnergy(ar, ownerID, gen, dueMS+500)
-		if dueMS >= t.combatUntil.AtMS {
+		if !t.combatUntil.Active || dueMS >= t.combatUntil.AtMS {
 			t.resource(ar, cur, 10, dueMS)
 		}
 	})
 }
 
+func (t *TimeGoddessBehavior) OnCombat(a *arena.Arena, _ *arena.TankActor, nowMS int64) {
+	if !a.Finished() {
+		t.combatUntil.Set(nowMS + 4000)
+	}
+}
+
 func (t *TimeGoddessBehavior) OnDamage(a *arena.Arena, self, source *arena.TankActor, hit arena.HitOutcome, opts arena.DamageOptions, nowMS int64) {
 	if !a.Finished() && hit.Applied && hit.Result.PotentialDamage != nil && hit.Result.PotentialDamage.Sign() > 0 {
-		t.combatUntil.Set(nowMS + 4000)
+		t.OnCombat(a, self, nowMS)
+	}
+}
+
+func (t *TimeGoddessBehavior) OnDamageDealt(a *arena.Arena, self, _ *arena.TankActor, out arena.HitOutcome, _ arena.DamageOptions, nowMS int64) {
+	if !a.Finished() && out.Applied && out.Result.PotentialDamage != nil && out.Result.PotentialDamage.Sign() > 0 {
+		t.OnCombat(a, self, nowMS)
 	}
 }
 
@@ -164,9 +211,8 @@ func (t *TimeGoddessBehavior) impact(a *arena.Arena, self, target *arena.TankAct
 		return
 	}
 	pos := target.PositionAt(nowMS)
-	water := a.WaterWallRects(nowMS)
 	for _, en := range areaEnemyTargets(a, self, pos, 144, nowMS) {
-		if _, hw := geometry.RectContact(pos, en.PositionAt(nowMS), water, 0); hw {
+		if _, hw := geometry.RectContact(pos, en.PositionAt(nowMS), a.WaterWallRects(nowMS), 0); hw {
 			continue
 		}
 		dist := math.Min(720.0, geometry.Dist(proj.Start, en.PositionAt(nowMS)))
@@ -184,11 +230,11 @@ func (t *TimeGoddessBehavior) impact(a *arena.Arena, self, target *arena.TankAct
 		}
 	}
 	for _, ally := range a.ActorsInOrder() {
-		if !ally.Alive || ally.Camp != self.Camp || ally.IsNPC || geometry.Dist(pos, ally.PositionAt(nowMS)) > 144 || !timeClearLine(a, pos, ally.PositionAt(nowMS), nowMS) {
+		if !ally.Alive || ally.Camp != self.Camp || ally.IsNPC || ally.NPCTemplateID != 0 || geometry.Dist(pos, ally.PositionAt(nowMS)) > 144 || !timeClearLine(a, pos, ally.PositionAt(nowMS), nowMS) {
 			continue
 		}
 		if ally.ID != self.ID || self.Generation == proj.SourceGeneration {
-			_, _ = ally.RestoreHP(a, proj.Power, self, nowMS)
+			_, _ = ally.RestoreHP(a, proj.Power, ally, nowMS)
 		}
 	}
 }
@@ -210,7 +256,7 @@ func (t *TimeGoddessBehavior) HandleFlight(a *arena.Arena, self *arena.TankActor
 	var best *arena.TankActor
 	bestF := math.Inf(1)
 	for _, cand := range a.ActorsInOrder() {
-		if !cand.Alive || (cand.Camp == self.Camp && (cand.ID == self.ID || cand.IsNPC || cand.InStasis(nowMS))) || (cand.Camp != self.Camp && cand.IsUntargetable(a, nowMS)) {
+		if !cand.Alive || (cand.Camp == self.Camp && (cand.ID == self.ID || cand.IsNPC || cand.NPCTemplateID != 0 || cand.InStasis(nowMS))) || (cand.Camp != self.Camp && cand.IsUntargetable(a, nowMS)) {
 			continue
 		}
 		if f, ok := arena.ActorContact(start, end, cand, proj.Previous.AtMS, nowMS, 24.0); ok {
@@ -293,7 +339,7 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 			Raw:           raw,
 			Power:         power,
 			Start:         &start,
-			ThroughWalls:  true,
+			ThroughWalls:  slot == 0,
 		}, nowMS)
 		if slot == 0 {
 			t.resource(a, self, -20, nowMS)
@@ -314,10 +360,10 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 	emitSkillScene(a, self, skillID, start, dest, 0)
 	if slot == 2 {
 		for _, ally := range a.ActorsInOrder() {
-			if !ally.Alive || ally.Camp != self.Camp || ally.IsNPC || ally.InStasis(nowMS) || geometry.Dist(dest, ally.PositionAt(nowMS)) > 300 || !timeClearLine(a, dest, ally.PositionAt(nowMS), nowMS) || !timeClearLine(a, start, ally.PositionAt(nowMS), nowMS) {
+			if !ally.Alive || ally.Camp != self.Camp || ally.IsNPC || ally.NPCTemplateID != 0 || ally.InStasis(nowMS) || geometry.Dist(dest, ally.PositionAt(nowMS)) > 300 || !timeClearLine(a, dest, ally.PositionAt(nowMS), nowMS) || !timeClearLine(a, start, ally.PositionAt(nowMS), nowMS) {
 				continue
 			}
-			tID, tGen, snapHP, ver := ally.ID, ally.Generation, ally.HP, ally.BuffVersion(389301)+1
+			tID, tGen, snapHP, ver := ally.ID, ally.Generation, cloneTimeDec(ally.HP), ally.BuffVersion(389301)+1
 			a.Queue(nowMS+2000, func(ar *arena.Arena, dueMS int64) {
 				cur, ok := ar.Actor(ownerID)
 				a2, okA := ar.Actor(tID)
@@ -342,34 +388,29 @@ func (t *TimeGoddessBehavior) Cast(a *arena.Arena, self *arena.TankActor, req ar
 		applyBuffIDs(a, self, self, nowMS, 389304)
 		return true
 	}
-	g, err := a.SpawnSummon(self, arena.SummonConfig{
+	summonStats := self.Stats.Clone()
+	for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
+		summonStats[k] = pycompat.FormatString(self.CombatStat(a, k, nowMS))
+	}
+	hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
+	summonStats["iHp"] = pycompat.FormatString(hp)
+	summonStats["iSpeed"] = "0"
+	summonStats["iFireInterv"] = "1000"
+	summonStats["nFireRange"] = "0"
+	_, _ = a.SpawnSummon(self, arena.SummonConfig{
 		TankID:   self.TankID,
 		Level:    self.TankLevel,
 		Camp:     self.Camp,
 		Name:     "Thủ Hộ Thời Gian",
 		Position: intPoint(dest),
 		IsNPC:    true,
-		Behavior: &timeGuardianBehavior{ownerID: self.ID, ownerGen: self.Generation, egAtk: power},
+		Behavior: &timeGuardianBehavior{
+			ownerID:  self.ID,
+			ownerGen: self.Generation,
+			stats:    summonStats,
+			hp:       hp,
+			egAtk:    power,
+		},
 	}, nowMS)
-	if err == nil && g != nil {
-		for _, s := range g.Cooldowns.Keys() {
-			g.Cooldowns.Delete(s)
-		}
-		hp := decMulStr(a.DecCtx, self.MaxHP, "0.5")
-		g.MaxHP = hp
-		g.HP = hp
-		g.LastSpeed = 0
-		g.LastInterval = 1000
-		for _, k := range []string{"iAttack", "iEgAtk", "iArmor", "iEgArmor", "iCentesis", "iEgCtsis"} {
-			g.Stats[k] = self.CombatStat(a, k, nowMS).String()
-		}
-		g.Stats["iHp"] = hp.String()
-		g.Stats["iSpeed"] = "0"
-		g.Stats["iFireInterv"] = "1000"
-		g.Stats["nFireRange"] = "0"
-		sp := intPoint(dest)
-		hpCeil, _ := a.DecCtx.CeilInt64(hp)
-		a.EmitPacket(arena.EncodeSpawnObject(a.SceneID, uint32(g.ID), 389401, int16(sp.X), int16(sp.Y), int32(hpCeil), uint8(g.Camp), int32(hpCeil), uint32(self.ID)))
-	}
 	return true
 }
