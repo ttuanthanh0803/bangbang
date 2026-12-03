@@ -1,0 +1,26 @@
+{
+  "handshake_rejections": [
+    {
+      "case": "unauthenticated",
+      "http_status": 401
+    },
+    {
+      "case": "bad_origin",
+      "http_status": 403
+    },
+    {
+      "case": "invalid_role",
+      "http_status": 400
+    }
+  ],
+  "inband_rejections": [
+    {
+      "case": "disallowed_msg_id_on_auth_c61",
+      "ws_close_code": 1008
+    },
+    {
+      "case": "unbound_or_bad_m3_on_gate_c605",
+      "ws_close_code": 1008
+    }
+  ]
+}

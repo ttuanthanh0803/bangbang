@@ -1,0 +1,36 @@
+[project]
+name = "bangbang-offline"
+version = "0.1.0"
+description = "BangBang Offline private server and HTML5/Admin web host (Linux)"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.0",
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["server"]
+force-exclude = true
+extend-exclude = [".scratch"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = [
+    "E501",  # handled gradually during refactor
+    "E741",  # l, t, r, b rect unpacking in geometry code
+]
+
+[tool.ruff.format]
+quote-style = "single"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

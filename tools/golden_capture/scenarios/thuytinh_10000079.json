@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "name": "thuytinh_10000079",
+  "description": "M2 ThuyTinh: water wall Q(1) blocking enemy bullets, marks, Space(2) and R(10).",
+  "map_id": 101,
+  "start_ms": 1000000,
+  "end_ms": 2800,
+  "step_ms": 20,
+  "seed": 1007,
+  "bot_attacks": false,
+  "actors": [
+    { "object_id": 1, "tank_id": 10000079, "tank_level": 5, "tank_strength": 0, "camp": 1, "name": "ThuyTinh", "position": [444, 612] },
+    { "object_id": 2, "tank_id": 10000001, "tank_level": 5, "tank_strength": 0, "camp": 2, "name": "IronMan", "position": [624, 612] }
+  ],
+  "inputs": [
+    { "at_ms": 1000040, "actor_id": 1, "kind": "skill", "slot": 1, "target_id": 0, "dest": [540, 612] },
+    { "at_ms": 1000240, "actor_id": 2, "kind": "basic", "start": [624, 612], "dest": [444, 612] },
+    { "at_ms": 1000600, "actor_id": 1, "kind": "basic", "start": [444, 612], "dest": [624, 612] },
+    { "at_ms": 1001200, "actor_id": 1, "kind": "skill", "slot": 10, "target_id": 2, "dest": [624, 612] }
+  ]
+}

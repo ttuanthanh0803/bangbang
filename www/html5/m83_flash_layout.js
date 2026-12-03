@@ -19,4 +19,4 @@ export function flashOutsideLayout(width,height,panel=FLASH_WORLD_MIN) {
 
 // The chapter map is a navigable outside screen with the native bottom dock,
 // not a blocking dialog. Equipment/companion windows can be opened above it.
-export const outsideModalScreen=screen=>['garage','crystals','inventory','shop','profile','military','leaderboard','guild','companions','mailbox','worldboss'].includes(screen);
+export const outsideModalScreen=screen=>['garage','crystals','inventory','shop','profile','military','leaderboard','guild','companions','mailbox','quests','worldboss'].includes(screen);

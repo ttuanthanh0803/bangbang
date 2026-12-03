@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BangBang Oracle Observable State Trace",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scenario",
+    "map_id",
+    "seed",
+    "start_ms",
+    "comparison_policy",
+    "frames"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "scenario": { "type": "string", "minLength": 1 },
+    "map_id": { "type": "integer", "minimum": 1 },
+    "seed": { "type": "integer" },
+    "start_ms": { "type": "integer", "minimum": 0 },
+    "comparison_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["combat_math", "position_px_tolerance", "ignore_rng_stream"],
+      "properties": {
+        "combat_math": { "const": "bit-exact" },
+        "position_px_tolerance": { "const": 1 },
+        "ignore_rng_stream": { "const": true }
+      }
+    },
+    "frames": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at_ms", "trigger", "events", "actors"],
+        "properties": {
+          "at_ms": { "type": "integer", "minimum": 0 },
+          "trigger": { "type": "string", "enum": ["init", "input", "event", "end"] },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["msg_id", "byte_len", "detail"],
+              "properties": {
+                "msg_id": { "type": "integer" },
+                "byte_len": { "type": "integer", "minimum": 0 },
+                "detail": { "type": "object" }
+              }
+            }
+          },
+          "actors": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "object_id",
+                "tank_id",
+                "camp",
+                "alive",
+                "hp",
+                "max_hp",
+                "position",
+                "shields",
+                "buffs",
+                "cooldowns"
+              ],
+              "properties": {
+                "object_id": { "type": "integer", "minimum": 1 },
+                "tank_id": { "type": "integer", "minimum": 1 },
+                "camp": { "type": "integer", "enum": [1, 2] },
+                "alive": { "type": "boolean" },
+                "hp": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+                "max_hp": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+                "position": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": { "type": "integer" }
+                },
+                "shields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["shield_id", "remaining", "school", "expires_ms"],
+                    "properties": {
+                      "shield_id": { "type": "string", "minLength": 1 },
+                      "remaining": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+                      "school": { "type": "string", "enum": ["all", "physical", "energy", "true"] },
+                      "expires_ms": { "type": "integer" }
+                    }
+                  }
+                },
+                "buffs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["template_id", "end_ms", "stacks"],
+                    "properties": {
+                      "template_id": { "type": "integer" },
+                      "end_ms": { "type": "integer" },
+                      "stacks": { "type": "integer", "minimum": 0 }
+                    }
+                  }
+                },
+                "cooldowns": {
+                  "type": "object",
+                  "additionalProperties": { "type": "integer" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

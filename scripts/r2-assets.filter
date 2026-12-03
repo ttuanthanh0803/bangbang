@@ -1,0 +1,10 @@
+- /rez/server.cub
+- /rez/serverList.cub
++ /rez/**
++ /assets/**
++ /*.dat
++ /*.swf
++ /*.swz
++ /mdlist.xml
++ /crossdomain.xml
+- **

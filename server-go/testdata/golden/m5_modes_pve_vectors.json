@@ -1,0 +1,418 @@
+{
+  "death": {
+    "center_30": [
+      1092,
+      852
+    ],
+    "center_40": [
+      1092,
+      840
+    ],
+    "round_packet_hex": "0300000002000000ed030000"
+  },
+  "escort": {
+    "speeds": [
+      0,
+      50,
+      60,
+      70,
+      75,
+      80
+    ]
+  },
+  "occupy": {
+    "wire_cap1_3s": [
+      0,
+      0,
+      0,
+      -3,
+      0
+    ],
+    "wire_cap2_locked_2s": [
+      1,
+      2,
+      1,
+      2,
+      0
+    ]
+  },
+  "base": {
+    "respawn_delays": [
+      {
+        "elapsed_ms": 0,
+        "delay_ms": 5000
+      },
+      {
+        "elapsed_ms": 60000,
+        "delay_ms": 5000
+      },
+      {
+        "elapsed_ms": 120000,
+        "delay_ms": 10000
+      },
+      {
+        "elapsed_ms": 240000,
+        "delay_ms": 15000
+      },
+      {
+        "elapsed_ms": 600000,
+        "delay_ms": 30000
+      },
+      {
+        "elapsed_ms": 900000,
+        "delay_ms": 30000
+      }
+    ]
+  },
+  "pve_catalog": {
+    "maps": [
+      201,
+      204,
+      205,
+      203,
+      206,
+      211,
+      212,
+      213,
+      401,
+      402,
+      403,
+      404,
+      405,
+      406,
+      301,
+      302,
+      303,
+      701,
+      702,
+      703,
+      304,
+      305,
+      306,
+      501,
+      502,
+      503,
+      504,
+      505,
+      506,
+      601,
+      602,
+      603,
+      30101,
+      30102,
+      30103,
+      31201,
+      31202,
+      31203,
+      31301,
+      31302,
+      31303,
+      31401,
+      31402,
+      31403,
+      31501,
+      31502,
+      31503,
+      31601,
+      31602
+    ],
+    "hard_to_normal": {
+      "5211": 211,
+      "5212": 212,
+      "5213": 213,
+      "5401": 401,
+      "5402": 402,
+      "5403": 403,
+      "5404": 404,
+      "5405": 405,
+      "5406": 406,
+      "5301": 301,
+      "5302": 302,
+      "5303": 303,
+      "5701": 701,
+      "5702": 702,
+      "5703": 703,
+      "5304": 304,
+      "5305": 305,
+      "5306": 306,
+      "5501": 501,
+      "5502": 502,
+      "5503": 503,
+      "5504": 504,
+      "5505": 505,
+      "5506": 506,
+      "5601": 601,
+      "5602": 602,
+      "5603": 603,
+      "31101": 30101,
+      "31102": 30102,
+      "31103": 30103,
+      "32201": 31201,
+      "32202": 31202,
+      "32203": 31203,
+      "32301": 31301,
+      "32302": 31302,
+      "32303": 31303,
+      "32401": 31401,
+      "32402": 31402,
+      "32403": 31403,
+      "32501": 31501,
+      "32502": 31502,
+      "32503": 31503,
+      "32601": 31601,
+      "32602": 31602
+    },
+    "cities": {
+      "201": 10100,
+      "204": 10200,
+      "205": 10300,
+      "203": 10400,
+      "206": 10500,
+      "211": 20100,
+      "212": 20200,
+      "213": 20300,
+      "401": 20400,
+      "402": 20500,
+      "403": 20600,
+      "404": 30100,
+      "405": 30200,
+      "406": 30300,
+      "301": 30400,
+      "302": 30500,
+      "303": 30600,
+      "701": 40100,
+      "702": 40200,
+      "703": 40300,
+      "304": 40400,
+      "305": 40500,
+      "306": 40600,
+      "501": 50100,
+      "502": 50200,
+      "503": 50300,
+      "504": 50400,
+      "505": 50500,
+      "506": 50600,
+      "601": 60100,
+      "602": 60200,
+      "603": 60300,
+      "30101": 60400,
+      "30102": 60500,
+      "30103": 60600,
+      "31201": 70100,
+      "31202": 70200,
+      "31203": 70300,
+      "31301": 70400,
+      "31302": 70500,
+      "31303": 70600,
+      "31401": 80100,
+      "31402": 80200,
+      "31403": 80300,
+      "31501": 80400,
+      "31502": 80500,
+      "31503": 80600,
+      "31601": 90100,
+      "31602": 90200
+    },
+    "city_record_201_unlocked_0": "742700000f00000000000000000000000000",
+    "city_record_201_cleared_7": "742700001f00000007000000000000000000",
+    "city_record_211_locked": "844e00000700000000000000000000000000",
+    "city_record_211_hard": "844e00003f00000006070000000000000000"
+  },
+  "pve_scoring": [
+    {
+      "name": "sss_full",
+      "profile": {
+        "map_id": 201,
+        "requested_map_id": 201,
+        "difficulty": 0,
+        "helper_power": 700,
+        "recommended_power": 489,
+        "target_seconds": 240
+      },
+      "input": {
+        "won": true,
+        "damage": 2000,
+        "damage_total": 2000,
+        "deaths": 0,
+        "elapsed": 180
+      },
+      "expected": {
+        "version": 1,
+        "policy": "m29_helper_weighted_v1",
+        "map_id": 201,
+        "requested_map_id": 201,
+        "difficulty": 0,
+        "helper_power": 700,
+        "recommended_power": 489,
+        "target_seconds": 240,
+        "effective_damage": "2000",
+        "eligible_hp": "2000",
+        "deaths": 0,
+        "elapsed_seconds": 180,
+        "points": 100,
+        "component_points": {
+          "helper": 20,
+          "harm": 35,
+          "dead": 25,
+          "time": 20
+        },
+        "eligible_sss": true,
+        "grades": [
+          7,
+          5,
+          5,
+          5,
+          7
+        ]
+      }
+    },
+    {
+      "name": "no_helper_cap",
+      "profile": {
+        "map_id": 201,
+        "requested_map_id": 201,
+        "difficulty": 0,
+        "helper_power": 0,
+        "recommended_power": 489,
+        "target_seconds": 240
+      },
+      "input": {
+        "won": true,
+        "damage": 2000,
+        "damage_total": 2000,
+        "deaths": 0,
+        "elapsed": 180
+      },
+      "expected": {
+        "version": 1,
+        "policy": "m29_helper_weighted_v1",
+        "map_id": 201,
+        "requested_map_id": 201,
+        "difficulty": 0,
+        "helper_power": 0,
+        "recommended_power": 489,
+        "target_seconds": 240,
+        "effective_damage": "2000",
+        "eligible_hp": "2000",
+        "deaths": 0,
+        "elapsed_seconds": 180,
+        "points": 80,
+        "component_points": {
+          "helper": 0,
+          "harm": 35,
+          "dead": 25,
+          "time": 20
+        },
+        "eligible_sss": true,
+        "grades": [
+          6,
+          5,
+          5,
+          5,
+          3
+        ]
+      }
+    },
+    {
+      "name": "one_death_no_sss",
+      "profile": {
+        "map_id": 31602,
+        "requested_map_id": 31602,
+        "difficulty": 0,
+        "helper_power": 1000,
+        "recommended_power": 800,
+        "target_seconds": 300
+      },
+      "input": {
+        "won": true,
+        "damage": 5000,
+        "damage_total": 5000,
+        "deaths": 1,
+        "elapsed": 200
+      },
+      "expected": {
+        "version": 1,
+        "policy": "m29_helper_weighted_v1",
+        "map_id": 31602,
+        "requested_map_id": 31602,
+        "difficulty": 0,
+        "helper_power": 1000,
+        "recommended_power": 800,
+        "target_seconds": 300,
+        "effective_damage": "5000",
+        "eligible_hp": "5000",
+        "deaths": 1,
+        "elapsed_seconds": 200,
+        "points": 87,
+        "component_points": {
+          "helper": 20,
+          "harm": 35,
+          "dead": 12,
+          "time": 20
+        },
+        "eligible_sss": false,
+        "grades": [
+          6,
+          5,
+          4,
+          5,
+          7
+        ]
+      }
+    },
+    {
+      "name": "slow_loss",
+      "profile": {
+        "map_id": 211,
+        "requested_map_id": 5211,
+        "difficulty": 1,
+        "helper_power": 400,
+        "recommended_power": 500,
+        "target_seconds": 200
+      },
+      "input": {
+        "won": false,
+        "damage": 1000,
+        "damage_total": 2000,
+        "deaths": 3,
+        "elapsed": 450
+      },
+      "expected": {
+        "version": 1,
+        "policy": "m29_helper_weighted_v1",
+        "map_id": 211,
+        "requested_map_id": 5211,
+        "difficulty": 1,
+        "helper_power": 400,
+        "recommended_power": 500,
+        "target_seconds": 200,
+        "effective_damage": "1000",
+        "eligible_hp": "2000",
+        "deaths": 3,
+        "elapsed_seconds": 450,
+        "points": 0,
+        "component_points": {
+          "helper": 14,
+          "harm": 10,
+          "dead": 0,
+          "time": 0
+        },
+        "eligible_sss": false,
+        "grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  ],
+  "world_boss": {
+    "map_id": 40002,
+    "activity": 8,
+    "max_hp": 10000000,
+    "duration_ms": 1800000,
+    "intermission_ms": 60000
+  }
+}

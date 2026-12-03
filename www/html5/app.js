@@ -1,4 +1,4 @@
-import {M81337Connection as M8Connection} from './m81337_connection.js';
+import {M81346Connection as M8Connection} from './m81346_quest_connection.js';
 import {M8BattleAssets} from './m8_assets.js';
 import {M8UI} from './m8_ui.js';
 import {BattleView} from './battle_view.js';
@@ -185,6 +185,7 @@ function render(state) {
   document.body.dataset.phase = state.phase;
   for (const node of document.querySelectorAll('[data-stage]')) node.classList.toggle('done', state.stages[node.dataset.stage]);
   byId('login').disabled = busy;
+  if (byId('register')) byId('register').disabled = busy;
   byId('username').disabled = busy;
   byId('password').disabled = busy;
   byId('reconnect').disabled = busy || (!state.stages.web && !['disconnected', 'error'].includes(state.phase));
@@ -245,6 +246,14 @@ byId('login-form').addEventListener('submit', event => {
   const username = byId('username').value.trim(), password = byId('password').value;
   byId('password').value = ''; run(() => client.login(username, password));
 });
+if (byId('register')) {
+  byId('register').onclick = () => {
+    const form = byId('login-form');
+    if (form.reportValidity && !form.reportValidity()) return;
+    const username = byId('username').value.trim(), password = byId('password').value;
+    byId('password').value = ''; run(() => client.register(username, password));
+  };
+}
 byId('reconnect').onclick = () => run(() => client.connect());
 byId('disconnect').onclick = () => run(() => client.disconnect());
 byId('logout').onclick = () => run(() => client.logout());

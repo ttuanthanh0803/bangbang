@@ -1,0 +1,5 @@
+-- +goose Up
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS exp INTEGER NOT NULL DEFAULT 0;
+
+-- +goose Down
+ALTER TABLE profiles DROP COLUMN IF EXISTS exp;

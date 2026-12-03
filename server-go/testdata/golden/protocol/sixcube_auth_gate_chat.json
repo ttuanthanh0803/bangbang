@@ -1,0 +1,301 @@
+{
+  "auth": {
+    "c52_reply": [
+      {
+        "msg_id": 903,
+        "byte_len": 2,
+        "payload_hex": "0000"
+      }
+    ],
+    "c51_reply": [
+      {
+        "msg_id": 903,
+        "byte_len": 2,
+        "payload_hex": "0000"
+      },
+      {
+        "msg_id": 901,
+        "byte_len": 16,
+        "normalized": {
+          "game_token": "<GAME_TOKEN>",
+          "expires": "<EPOCH_SEC>",
+          "flag": 1,
+          "char_id": 30000797
+        }
+      },
+      {
+        "msg_id": 906,
+        "byte_len": 54,
+        "normalized": {
+          "server_count": 1,
+          "host": "127.0.0.1",
+          "port": "<NATIVE_PORT>"
+        }
+      }
+    ]
+  },
+  "gate": {
+    "c52_reply": [
+      {
+        "msg_id": 903,
+        "byte_len": 2,
+        "payload_hex": "0000"
+      }
+    ],
+    "c54_reply": [
+      {
+        "msg_id": 1008,
+        "byte_len": 27,
+        "payload_hex": "19006d756c7469706c617965722d636861722d3330303030373937"
+      }
+    ],
+    "c56_reply": [
+      {
+        "msg_id": 1005,
+        "byte_len": 8,
+        "normalized": {
+          "char_id": 30000797,
+          "game_token": "<GAME_TOKEN>"
+        }
+      },
+      {
+        "msg_id": 1503,
+        "byte_len": 2,
+        "payload_sha256_16": "96a296d224f285c6"
+      },
+      {
+        "msg_id": 1016,
+        "byte_len": 714,
+        "normalized": {
+          "byte_len": 714
+        }
+      },
+      {
+        "msg_id": 85,
+        "byte_len": 7,
+        "payload_sha256_16": "ea5b95b91254b52e"
+      },
+      {
+        "msg_id": 85,
+        "byte_len": 7,
+        "payload_sha256_16": "43168665200d979b"
+      },
+      {
+        "msg_id": 1955,
+        "byte_len": 18,
+        "payload_sha256_16": "91bdcc088660d5f8"
+      },
+      {
+        "msg_id": 1050,
+        "byte_len": 18,
+        "payload_sha256_16": "60daa3a5f7dbfa20"
+      },
+      {
+        "msg_id": 1029,
+        "byte_len": 10,
+        "payload_sha256_16": "39c99e9ef517d174"
+      },
+      {
+        "msg_id": 1028,
+        "byte_len": 18,
+        "payload_sha256_16": "60daa3a5f7dbfa20"
+      },
+      {
+        "msg_id": 1047,
+        "byte_len": 43,
+        "payload_sha256_16": "1a4cb5c1810bcc9f"
+      },
+      {
+        "msg_id": 1036,
+        "byte_len": 10,
+        "payload_sha256_16": "01d448afd9280654"
+      }
+    ],
+    "c72_reply": [
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 0,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 66,
+        "normalized": {
+          "container": 4,
+          "byte_len": 66
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 7,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1455,
+        "byte_len": 14,
+        "payload_sha256_16": "ca3eca5edfb6603b"
+      },
+      {
+        "msg_id": 1454,
+        "byte_len": 250,
+        "payload_sha256_16": "87407bb42d6af3d1"
+      },
+      {
+        "msg_id": 1045,
+        "byte_len": 18,
+        "payload_sha256_16": "9f0a7fc2aa381b68"
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 10,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 86,
+        "normalized": {
+          "container": 5,
+          "byte_len": 86
+        }
+      },
+      {
+        "msg_id": 1056,
+        "byte_len": 2,
+        "payload_sha256_16": "96a296d224f285c6"
+      },
+      {
+        "msg_id": 1303,
+        "byte_len": 884,
+        "payload_sha256_16": "46e5a5870b99d9d7"
+      },
+      {
+        "msg_id": 1023,
+        "byte_len": 4,
+        "normalized": {
+          "byte_len": 4
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 25315,
+        "normalized": {
+          "container": 6,
+          "byte_len": 25315
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 9,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 86,
+        "normalized": {
+          "container": 3,
+          "byte_len": 86
+        }
+      },
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 2,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1150,
+        "byte_len": 7923,
+        "normalized": {
+          "byte_len": 7923
+        }
+      },
+      {
+        "msg_id": 1724,
+        "byte_len": 170,
+        "normalized": {
+          "room_count": 3
+        }
+      }
+    ],
+    "c165_reply": [
+      {
+        "msg_id": 1100,
+        "byte_len": 7,
+        "normalized": {
+          "container": 0,
+          "byte_len": 7
+        }
+      },
+      {
+        "msg_id": 1351,
+        "byte_len": 6,
+        "payload_sha256_16": "025fc246f13759c1"
+      },
+      {
+        "msg_id": 1350,
+        "byte_len": 6,
+        "payload_sha256_16": "b0f66adc83641586"
+      },
+      {
+        "msg_id": 1045,
+        "byte_len": 26,
+        "payload_sha256_16": "ed06fb60d86aae3a"
+      },
+      {
+        "msg_id": 1230,
+        "byte_len": 4,
+        "payload_sha256_16": "df3f619804a92fdb"
+      },
+      {
+        "msg_id": 1951,
+        "byte_len": 12,
+        "normalized": {
+          "byte_len": 12,
+          "note": "World Boss live status/timer normalized"
+        }
+      },
+      {
+        "msg_id": 1952,
+        "byte_len": 26,
+        "normalized": {
+          "byte_len": 26,
+          "note": "World Boss live status/timer normalized"
+        }
+      }
+    ],
+    "c61_ping_reply": [
+      {
+        "msg_id": 1003,
+        "byte_len": 12,
+        "normalized": {
+          "utc_ms": "<EPOCH_MS>",
+          "utc_sec": "<EPOCH_SEC>"
+        }
+      }
+    ]
+  },
+  "chat": {
+    "c54_reply": [
+      {
+        "msg_id": 3500,
+        "byte_len": 10,
+        "payload_hex": "01000000000000000000"
+      }
+    ],
+    "c60_heartbeat_sent": true
+  }
+}

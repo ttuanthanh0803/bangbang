@@ -3,7 +3,7 @@
   <localDatas>
     <localData>
       <!-- moVersion: version của file .mo (gettext/i18n), loader dùng để cache bust -->
-      <moVersion>180302</moVersion>
+      <moVersion>261127</moVersion>
       <!-- xmlPack: tên file .dat chứa packed XML data (ov=0 normal) -->
       <xmlPack>4ab4c0daa389fb4ccfb8071949ea0ced.dat</xmlPack>
       <!-- xmlPackOverlay: dùng khi ov=1 (overlay mode) -->

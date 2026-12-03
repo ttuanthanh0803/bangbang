@@ -22,7 +22,7 @@ import {BOT_AI_OPTIONS,createRoomInvitationBanner} from './m81337_rooms_ui.js';
 const mapName=pkMapName;
 const busyPhases=new Set(['web','auth','gate','sync','reconnecting']);
 const screenNames={lobby:'Sảnh',hall:'Đấu trường',garage:'Tank',crystals:'Ngọc',inventory:'Túi đồ',
-  shop:'Cửa hàng',profile:'Hồ sơ',military:'Quân hàm',leaderboard:'Xếp hạng',guild:'Guild',companions:'Trợ thủ',mailbox:'Hòm thư',worldboss:'Boss Thế Giới',pve:'PvE đơn',room:'Phòng',selecting:'Chọn tank',loading:'Đang vào trận'};
+  shop:'Cửa hàng',profile:'Hồ sơ',military:'Quân hàm',leaderboard:'Xếp hạng',guild:'Guild',companions:'Trợ thủ',mailbox:'Hòm thư',quests:'Nhiệm vụ',worldboss:'Boss Thế Giới',pve:'PvE đơn',room:'Phòng',selecting:'Chọn tank',loading:'Đang vào trận'};
 export function outsideStageSize(screen){return screen==='loading'?{width:1000,height:618}:screen==='shop'?{width:1020,height:620}:['guild','hall','room'].includes(screen)?{width:1018,height:618}:{width:1000,height:600};}
 function place(node,x,y,width,height) {
   Object.assign(node.style,{position:'absolute',left:`${x}px`,top:`${y}px`});
@@ -125,10 +125,16 @@ export class M8UI {
     for(const [key,label,x,y,w,h] of [['chrome.friend','Bạn bè chưa mở',87,4,92,38]]) {
       const button=this.imageButton(key,label,null,x,y,{width:w,height:h,className:'m83-native-unavailable'});button.disabled=true;this.footer.append(button);
     }
-    for(const [key,label,x] of [['chrome.socialIcon','Cộng đồng chưa mở',615],['chrome.questIcon','Nhiệm vụ chưa mở',649]]) {
+    for(const [key,label,x] of [['chrome.socialIcon','Cộng đồng chưa mở',615]]) {
       const button=this.imageButton('public.settings',label,null,x,10,{width:26,height:26,className:'m83-native-unavailable'}),icon=this.assets.get(key);
       button.append(place(assetImage(icon,''),(26-icon.width)/2,(26-icon.height)/2,icon.width,icon.height));button.disabled=true;this.footer.append(button);
     }
+    this.questButton=this.imageButton('public.settings','Nhiệm vụ',()=>this.navigate('quests'),649,10,{width:26,height:26,testId:'m81346-nav-quests'});
+    const questIcon=this.assets.get('chrome.questIcon');
+    this.questButton.append(place(assetImage(questIcon,''),(26-questIcon.width)/2,(26-questIcon.height)/2,questIcon.width,questIcon.height));
+    this.questBadge=element('span','','m81346-nav-badge');this.questBadge.hidden=true;
+    this.questButton.append(this.questBadge);
+    this.footer.append(this.questButton);
     this.settings.textContent='';this.settings.className='m8-button m8-image-button';this.settings.setAttribute('aria-label','Cài đặt');
     this.settings.append(assetImage(this.assets.get('public.settings'),''),place(assetImage(this.assets.get('public.settingsIcon'),''),-2,-2,30,30));
     this.footer.append(place(this.settings,686,10,26,26),this.exit);
@@ -145,7 +151,7 @@ export class M8UI {
     if(screen==='lobby'&&this.state?.play.phase==='room')screen='room';
     if(this.state?.phase==='ready'&&['room','selecting','loading','scene'].includes(this.state.play.phase)
       &&!['room','selecting','loading'].includes(screen)) {
-      if(this.state.play.phase==='room'&&['garage','crystals','inventory','shop','profile','military','leaderboard','guild','companions','pve','mailbox'].includes(screen)) {}
+      if(this.state.play.phase==='room'&&['garage','crystals','inventory','shop','profile','military','leaderboard','guild','companions','pve','mailbox','quests'].includes(screen)) {}
       else return;
     }
     if(this.screen===screen)return;
@@ -208,6 +214,9 @@ export class M8UI {
       } else if(screen==='mailbox'){
         const {M81329Mailbox}=await import('./m81329_mail_ui.js');if(this.screenToken!==token)return;
         this.controller=new M81329Mailbox({host:this.content,client:this.client,assets:this.assets,onClose:()=>this.navigate('lobby')});
+      } else if(screen==='quests'){
+        const {M81346Quests}=await import('./m81346_quest_ui.js');if(this.screenToken!==token)return;
+        this.controller=new M81346Quests({host:this.content,client:this.client,assets:this.assets,onClose:()=>this.navigate('lobby')});
       } else if(screen==='worldboss'){
         this.controller=new M81330WorldBoss({host:this.content,client:this.client,assets:this.assets,run:this.run,
           onClose:()=>this.navigate('lobby'),onInventory:()=>this.navigate('inventory')});
@@ -254,6 +263,7 @@ export class M8UI {
     this.characterChrome.update(state.meta.character,nativeSeconds);
     for(const view of this.currencyViews)view.update(state.meta.character.currency?.[view.key]||0);
     if(this.mailboxButton){const unread=Number(state.mailbox?.unread)||0;setText(this.mailboxButton,unread?`Hòm thư (${unread>99?'99+':unread})`:'Hòm thư');this.mailboxButton.disabled=state.phase!=='ready'||!!state.play.busy;}
+    if(this.questButton){const qc=Number(state.quest?.claimable_count)||0;if(this.questBadge){setText(this.questBadge,qc>99?'99+':String(qc));this.questBadge.hidden=qc<=0;}this.questButton.disabled=state.phase!=='ready'||!!state.play.busy;}
     setText(this.status,state.phase==='ready'?(state.play.busy?'Đang chờ server…':''):(state.message||''));
     this.status.hidden=!this.status.textContent;
     setText(this.error,state.play.error||'');this.error.hidden=!this.error.textContent;
@@ -267,8 +277,11 @@ export class M8UI {
     if(this.underlayScreen==='lobby')this.updateLobby();
     if(this.underlayScreen==='room')this.updateRoom();
     if(this.screen==='login') {
-      this.loginButton.disabled=busyPhases.has(s.phase);this.loginUser.disabled=this.loginButton.disabled;
-      this.loginPassword.disabled=this.loginButton.disabled;return;
+      const disabled=busyPhases.has(s.phase);
+      this.loginButton.disabled=disabled;this.loginUser.disabled=disabled;
+      this.loginPassword.disabled=disabled;
+      if(this.authModeButton)this.authModeButton.disabled=disabled;
+      return;
     }
     if(this.screen==='lobby')this.updateLobby();
     if(this.screen==='hall')this.updateHall();
@@ -284,16 +297,30 @@ export class M8UI {
   }
   buildLogin() {
     this.content.append(this.art('lobby.background',0,0,{width:1000,height:600}),this.art('lobby.platform',0,0));
-    const box=place(element('form',null,'m8-login m8-panel'),320,110,360,340);
-    box.append(element('h1','BANG BANG'),element('p','Đăng nhập để vào sảnh','m8-subtitle'));
-    this.loginUser=textInput('',{placeholder:'Tài khoản',maxLength:32});this.loginUser.autocomplete='username';
+    this.authMode=this.authMode==='register'?'register':'login';
+    const box=place(element('form',null,'m8-login m8-panel'),320,95,360,395);
+    const subtitle=element('p','','m8-subtitle');
+    this.loginUser=textInput('',{placeholder:'Tài khoản',maxLength:32});this.loginUser.minLength=3;
     this.loginUser.required=true;this.loginUser.dataset.testid='m8-username';
-    this.loginPassword=textInput('',{placeholder:'Mật khẩu',type:'password'});this.loginPassword.autocomplete='current-password';
+    this.loginPassword=textInput('',{placeholder:'Mật khẩu',type:'password'});this.loginPassword.minLength=6;
     this.loginPassword.required=true;this.loginPassword.dataset.testid='m8-password';
     this.loginButton=actionButton('Vào game',null,{className:'primary',testId:'m8-login'});this.loginButton.type='submit';
-    box.append(field('Tài khoản',this.loginUser),field('Mật khẩu',this.loginPassword),this.loginButton);
+    const syncMode=()=>{
+      const reg=this.authMode==='register';
+      setText(subtitle,reg?'Tạo tài khoản mới để vào sảnh':'Đăng nhập để vào sảnh');
+      setText(this.loginButton,reg?'Đăng ký & vào game':'Vào game');
+      this.loginUser.autocomplete='username';
+      this.loginPassword.autocomplete=reg?'new-password':'current-password';
+      setText(this.authModeButton,reg?'Đã có tài khoản? Đăng nhập':'Chưa có tài khoản? Đăng ký');
+    };
+    this.authModeButton=actionButton('',()=>{this.authMode=this.authMode==='register'?'login':'register';syncMode();},
+      {testId:'m8-auth-mode-toggle'});
+    this.authModeButton.type='button';
+    Object.assign(this.authModeButton.style,{width:'100%',marginTop:'8px'});
+    syncMode();
+    box.append(element('h1','BANG BANG'),subtitle,field('Tài khoản',this.loginUser),field('Mật khẩu',this.loginPassword),this.loginButton,this.authModeButton);
     box.onsubmit=event=>{event.preventDefault();const username=this.loginUser.value.trim(),password=this.loginPassword.value;
-      this.loginPassword.value='';this.run(()=>this.client.login(username,password));};this.content.append(box);
+      this.loginPassword.value='';this.run(()=>this.authMode==='register'?this.client.register(username,password):this.client.login(username,password));};this.content.append(box);
   }
   buildLobby() {
     this.lobbyKey='';

@@ -2,8 +2,8 @@ import {m81333ValueSha} from './m81333_skins.js';
 
 // Exact source-complete cosmetic pack. Native Lạc Long Quân keeps its387 kit;
 // the server's owner-scoped presentation aliases are the only609 wire source.
-export const M81333_LAC_SHA256='9d35cdc41a37545b1bc5ea1b77251e43fe32985ef7a8ec89d215f85940fbf794';
-const HYDRATED_SHA256='2eb661437614930d45dc34295bd884bd994569238a56d360c5cf819ef3aeadb1';
+export const M81333_LAC_SHA256='3b4f1e859203ab71b4de3bb67c6628f24e13049cd1c6219ee589f17bcb3b7029';
+const HYDRATED_SHA256='1506fa07425f1144dd8f508f2b5d59588622d63cb05e97e418f1bbdfcb197cf9';
 const TANK=10000094,EXTERNAL=10689,ITEM=2909413;
 const loads=new Map();
 const fail=message=>{throw Error(`Skin Hàm Chúc Long chưa khớp nguồn đã kiểm tra: ${message}.`);};

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "sample_1v1_basic",
+  "description": "Sample M0 scenario: 1v1 IronMan vs Gundam normal basic attack and movement.",
+  "map_id": 101,
+  "start_ms": 1000000,
+  "end_ms": 1500,
+  "step_ms": 20,
+  "seed": 42,
+  "bot_attacks": false,
+  "actors": [
+    { "object_id": 1, "tank_id": 10000001, "tank_level": 5, "tank_strength": 0, "camp": 1, "name": "IronMan", "position": [444, 612] },
+    { "object_id": 2, "tank_id": 10000019, "tank_level": 5, "tank_strength": 0, "camp": 2, "name": "Gundam", "position": [588, 612] }
+  ],
+  "inputs": [
+    { "at_ms": 1000040, "actor_id": 1, "kind": "basic", "start": [444, 612], "dest": [588, 612] },
+    { "at_ms": 1000200, "actor_id": 1, "kind": "move", "direction": 3, "start": [444, 612] }
+  ]
+}

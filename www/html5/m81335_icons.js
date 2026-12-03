@@ -1,7 +1,7 @@
 // Reviewed item artwork only. No item/skin is added or unlocked by this module.
 // Source IDs are matched to HTML5 tank+exterior identities, not copied as keys.
-export const M81335_ICONS_SHA256='281191ced394273bf0b25d771ece60cb778917cda60489742b278158cfcd0489';
-const VALUE_SHA256='d158f0b4fccb79dc0505a06f315c25009e29e6a98314e4a8cf3257b108ae0fb0';
+export const M81335_ICONS_SHA256='d4acc726a15736c903ab271e6e027db3e33bb1dddb34892d71088b044c41a490';
+const VALUE_SHA256='d6dc50bd5e7c2f24f71906dc77559f8fb69284a0d6ce62f5c7d96b176d3665b9';
 const SOURCE_SHA256='23d1b846b35367e5c91b25e048cabc72bccdf5ea5e397763be6f80868d646554';
 const loads=new Map();
 const hex=value=>/^[a-f0-9]{64}$/.test(value||'');

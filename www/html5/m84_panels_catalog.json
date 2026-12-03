@@ -7475,7 +7475,7 @@
       "assetKey": "zh_CN/char/kurumi_r384.png",
       "inheritedMetadata": {
         "catalog": "m8_garage_catalog.json",
-        "sha256": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049",
+        "sha256": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f",
         "itemId": 2802043
       }
     },
@@ -7489,7 +7489,7 @@
       "assetKey": "zh_CN/char/raiden_shogun_r384.png",
       "inheritedMetadata": {
         "catalog": "m8_garage_catalog.json",
-        "sha256": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049",
+        "sha256": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f",
         "itemId": 2802044
       }
     },
@@ -7503,7 +7503,7 @@
       "assetKey": "zh_CN/char/yae_miko_r384.png",
       "inheritedMetadata": {
         "catalog": "m8_garage_catalog.json",
-        "sha256": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049",
+        "sha256": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f",
         "itemId": 2802045
       }
     }
@@ -14242,6 +14242,6 @@
   "noPlayerData": true,
   "inheritedCatalogSources": {
     "m8_account_catalog.json": "c752143c5b25975ed22fd662f2e14585abe3e0418899b6d63c863a82684ebf8f",
-    "m8_garage_catalog.json": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049"
+    "m8_garage_catalog.json": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f"
   }
 }

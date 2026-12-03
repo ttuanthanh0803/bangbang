@@ -1,0 +1,24 @@
+name = "bangbang-assets-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "bangbang.ttuanthanh.tech/rez/*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/assets/*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/html5/*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/mdlist.xml*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/Tank*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/clientgoc_native_*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/4ab4c0daa389fb4ccfb8071949ea0ced.dat*", zone_name = "ttuanthanh.tech" },
+  { pattern = "bangbang.ttuanthanh.tech/framework_*", zone_name = "ttuanthanh.tech" },
+]
+
+[[r2_buckets]]
+binding = "ASSETS_BUCKET"
+bucket_name = "bangbang-assets"
+
+[vars]
+ENABLE_UPSTREAM_FALLBACK = "true"
+UPSTREAM_FALLBACK_URL = "https://netzone.id.vn"
+CACHE_CONTROL = "public, max-age=86400"
+MAX_FALLBACK_BYTES = "20971520"

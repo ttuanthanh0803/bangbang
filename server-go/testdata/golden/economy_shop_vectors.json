@@ -1,0 +1,42 @@
+{
+  "public_catalog": {
+    "v": 1,
+    "revision": "0dfea505a1ef8cc0bf4a73b6af8a5b1f95702bce2fe86143ae20d7d0499940c4",
+    "tab_count": 6,
+    "offer_count": 400,
+    "box_count": 126
+  },
+  "cosmetic_xml": {
+    "gt3_head": "<?xml version='1.0' encoding='utf-8'?>\n<query amount=\"57\" cur_time=\"1795362053\"><row goods_id=\"72801001\" template_oid=\"2801001\" slot_no=\"0\" first_label=\"3\" second_label=\"1\" goods_type=\"3\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /><row goods_id=\"72801002\" template_oid=\"2801002\" slot_no=\"0\" first_label=\"3\" second_label=\"1\" goods_type=\"3\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /><row goods_id=\"72801003\" template_oid=\"2801003\" slot_no=\"0\" first_label=\"3\" second_label=\"1\" goods_type=\"3\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /></query>",
+    "gt9_head": "<?xml version='1.0' encoding='utf-8'?>\n<query amount=\"8\" cur_time=\"1795362053\"><row goods_id=\"72900001\" template_oid=\"2900001\" slot_no=\"0\" first_label=\"9\" second_label=\"1\" goods_type=\"8\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /><row goods_id=\"72900002\" template_oid=\"2900002\" slot_no=\"0\" first_label=\"9\" second_label=\"1\" goods_type=\"8\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /><row goods_id=\"72900005\" template_oid=\"2900005\" slot_no=\"0\" first_label=\"9\" second_label=\"1\" goods_type=\"8\" coin_type=\"2\" price1=\"100\" price2=\"0\" price3=\"0\" count_1=\"0\" count_2=\"0\" count_3=\"0\" coin_type2=\"0\" is_agio=\"0\" is_new=\"0\" is_hot=\"0\" is_limit_time=\"0\" is_limit_count=\"0\" limit_level=\"0\" vip_level=\"0\" can_use_gift=\"0\" /></query>"
+  },
+  "packets": {
+    "currencies": [
+      100,
+      200,
+      300,
+      40,
+      50,
+      60
+    ],
+    "s1039_hex": "0200000064000000c80000002c01000028000000320000003c000000",
+    "s1023_hex": "6abd2a00",
+    "s85_hex": "0109442c000000",
+    "s1100_hex": "0400000001001100636f736d657469632d64656164626565666abd2a0000000000000000000100000000000000000000000000000000000000f15365020002",
+    "sample_item": {
+      "uuid": "cosmetic-deadbeef",
+      "template_id": 2801002,
+      "life_time": 0,
+      "ext_flag": 0,
+      "count": 1,
+      "level": 0,
+      "up_level": 0,
+      "exp": 0,
+      "rank": 0,
+      "up_cost": 0,
+      "rank_cost": 0,
+      "create_time": 1700000000,
+      "slot_no": 2
+    }
+  }
+}

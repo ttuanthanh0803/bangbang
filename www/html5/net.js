@@ -126,7 +126,14 @@ export class NativeChannel {
 export async function webRequest(path, payload = {}) {
   const response = await fetch(path, {method: 'POST', credentials: 'same-origin', cache: 'no-store',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-  if (!response.ok) throw new Error(`HTTP ${response.status}: không gửi được yêu cầu.`);
+  if (!response.ok) {
+    let message = '';
+    try {
+      const body = await response.json();
+      message = body?.message || '';
+    } catch { /* Ignore non-JSON error bodies. */ }
+    throw new Error(message || `HTTP ${response.status}: không gửi được yêu cầu.`);
+  }
   return response.json();
 }
 
@@ -198,6 +205,23 @@ export class LobbyConnection {
     if (!result.success) { this.phase('error', result.message || 'Đăng nhập thất bại.'); return false; }
     // /api/session mints a separate native token. Using the /api/login token in
     // C51 would shorten the row containing the browser cookie to five minutes.
+    return this.connect();
+  }
+
+  async register(username, password) {
+    const generation = ++this.generation;
+    await this.closeChannels();
+    if (generation !== this.generation) return false;
+    this.state = this.emptyState();
+    this.phase('web', 'Đang đăng ký tài khoản…');
+    let result;
+    try { result = await webRequest('/api/register', {username, password}); }
+    catch (error) {
+      if (generation === this.generation) this.phase('error', error.message);
+      return false;
+    }
+    if (generation !== this.generation) return false;
+    if (!result.success) { this.phase('error', result.message || 'Đăng ký thất bại.'); return false; }
     return this.connect();
   }
 

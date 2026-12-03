@@ -13,11 +13,19 @@ __pycache__/
 .work/
 .dist/
 # Development material is not part of this player distribution.
-/docs/
 /tests/
-/tools/
 /flash/
 /AGENTS.md
 /protocol_*.json
 /data/*test*.sqlite3
 **/provenance/
+
+.agents/
+.venv/
+.ruff_cache/
+.pytest_cache/
+/server-go/bangbang-server
+/server-go/bin/
+.env.r2
+.scratch/as_src/
+.scratch/swf_decrypted/

@@ -1,0 +1,492 @@
+{
+  "AINpcArmsTemplate_table.xml": {
+    "row_count": 1076,
+    "sha256": "dcada9985bc0790951be5e7f737e3df7041110d39a93dadc16cf3e217cee33a9",
+    "sql_table": "client_AINpcArmsTemplate_table"
+  },
+  "AINpcLevelTemplate_table.xml": {
+    "row_count": 2107,
+    "sha256": "d0e7e4622456ee4e195772ad59abb1617cf621f2bf5a44b5539854545d65d228",
+    "sql_table": "client_AINpcLevelTemplate_table"
+  },
+  "AINpcTemplate_table.xml": {
+    "row_count": 1783,
+    "sha256": "fdb89f0594f0f3fd9ae88479e3611a64c771da3954559a692ebdcd842b75217d",
+    "sql_table": "client_AINpcTemplate_table"
+  },
+  "AchievementTemplate_table.xml": {
+    "row_count": 239,
+    "sha256": "5541cb2659bb8f326f387c5bcd93a376c93740b7a8bfc64071a7fd35b3224ebc",
+    "sql_table": "client_AchievementTemplate_table"
+  },
+  "ActivityTemplate_table.xml": {
+    "row_count": 22,
+    "sha256": "d6da7938745fe464b5b4164a549f20b85039af3900a3acb8254f033c86c1db56",
+    "sql_table": "client_ActivityTemplate_table"
+  },
+  "BattleExpTemplate_table.xml": {
+    "row_count": 95,
+    "sha256": "0b3d3d44fc3b28b3c249469df980cee0f889b8f7f02a967084c0695835a10efe",
+    "sql_table": "client_BattleExpTemplate_table"
+  },
+  "BattleQuestTemplate_table.xml": {
+    "row_count": 637,
+    "sha256": "2143903a1800a6aed1576b1704a406ef966fcf8ab7d0e82fb1a10cb2f6a8f7a8",
+    "sql_table": "client_BattleQuestTemplate_table"
+  },
+  "BoosterLevelTemplate_table.xml": {
+    "row_count": 101,
+    "sha256": "7d2c11ba3c6d40a5ef9db9c6b99110068e61cbc440dfe4d4b01a169fb61b7a5c",
+    "sql_table": "client_BoosterLevelTemplate_table"
+  },
+  "BoosterTemplate_table.xml": {
+    "row_count": 376,
+    "sha256": "75ec6d77d56ea9a08b7676a47c74368f6033aa7aa18949524f04e8c5e8a247fd",
+    "sql_table": "client_BoosterTemplate_table"
+  },
+  "BuffTemplate_table.xml": {
+    "row_count": 5058,
+    "sha256": "5e41b782396d8450f6db62a74b5cc0fcf639758e7e80172059bf3dcd14576feb",
+    "sql_table": "client_BuffTemplate_table"
+  },
+  "BulletExhibit_table.xml": {
+    "row_count": 1163,
+    "sha256": "6459a243063f6400fe0a62a13f7f2dd153bfa10f16ff47a401212d49b953c8fd",
+    "sql_table": "client_BulletExhibit_table"
+  },
+  "BulletinTemplate_table.xml": {
+    "row_count": 449,
+    "sha256": "f9e9d573a48cd0868b9a938df73ea52fec984f3fa5e99f978376a844664e84c6",
+    "sql_table": "client_BulletinTemplate_table"
+  },
+  "CharGiftTemplate_table.xml": {
+    "row_count": 63,
+    "sha256": "791f26b5412255f9a3e860854cc38879525dfa488501d49f8d6f29b0157e46d8",
+    "sql_table": "client_CharGiftTemplate_table"
+  },
+  "CharLevelTemplate_table.xml": {
+    "row_count": 41,
+    "sha256": "9c1f475947fb79217a8c448f41db31bf0a949efc658e6e714f130029cecca1e1",
+    "sql_table": "client_CharLevelTemplate_table"
+  },
+  "ChatFilter_table.xml": {
+    "row_count": 163,
+    "sha256": "eab52552de5644d715fab4cd03126fe29b736d671e4a1040e781f1b90e4150df",
+    "sql_table": "client_ChatFilter_table"
+  },
+  "CityTemplate_table.xml": {
+    "row_count": 52,
+    "sha256": "19c88facfb7a7f7e9e5262fa5d097c77703f9b9766c54c7d0e8a157c9e0e1bf5",
+    "sql_table": "client_CityTemplate_table"
+  },
+  "CommanderSkillTemplate_table.xml": {
+    "row_count": 13,
+    "sha256": "92ddf0794f3887769c84f416d5af7fcf1d2d653e3347a1c81d56d22ef7ae33ca",
+    "sql_table": "client_CommanderSkillTemplate_table"
+  },
+  "ConditionTemplate_table.xml": {
+    "row_count": 15,
+    "sha256": "50f44c5f184b479209cb2973e378ef567341294558333cc14005cf21e3e4b300",
+    "sql_table": "client_ConditionTemplate_table"
+  },
+  "ConsumeLevelTemplate_table.xml": {
+    "row_count": 120,
+    "sha256": "7af6ee1c3436a0befe34eadce0ac2069999fc8fcbc79d7ef7025e1eb5e02af07",
+    "sql_table": "client_ConsumeLevelTemplate_table"
+  },
+  "CrystalAttrTemplate_table.xml": {
+    "row_count": 263,
+    "sha256": "ccb45075eddc42d8cdd628b8f9a40c41dc273a4c45a23c7cb6bd396ea4ff5984",
+    "sql_table": "client_CrystalAttrTemplate_table"
+  },
+  "CrystalRecommendTemplate_table.xml": {
+    "row_count": 7,
+    "sha256": "bcf53c5d50923da6e453bcbd0ac3a1e02f65af56da134f3b81c7471a411f50ff",
+    "sql_table": "client_CrystalRecommendTemplate_table"
+  },
+  "CrystalSchemeTemplate_table.xml": {
+    "row_count": 30,
+    "sha256": "736a2e543b10748514e223507e8ed138979ff06c593fabf5ac39858d6076b068",
+    "sql_table": "client_CrystalSchemeTemplate_table"
+  },
+  "CrystalTankRmdTemplate_table.xml": {
+    "row_count": 445,
+    "sha256": "35a4747de6338d3382d14bdfc3553ce0b81760d571e2dcd06de81283a52582cc",
+    "sql_table": "client_CrystalTankRmdTemplate_table"
+  },
+  "DailyBattleSettleTemplate_table.xml": {
+    "row_count": 15,
+    "sha256": "50592ed8fd3b541621ab142b6053c556648dcb0d72805ae850260be5259f08c8",
+    "sql_table": "client_DailyBattleSettleTemplate_table"
+  },
+  "DialogTemplate_table.xml": {
+    "row_count": 728,
+    "sha256": "e7c43ddf61a2a043dfca7e0f4bb252c6a29e94b1efd6dd05dfd13450c82ea40f",
+    "sql_table": "client_DialogTemplate_table"
+  },
+  "DirectTemplet_table.xml": {
+    "row_count": 40,
+    "sha256": "8c4b1a3f6398cb6c5d2bf0885e0c32ceac387acfd06e6c30c5f670df5b1b7669",
+    "sql_table": "client_DirectTemplet_table"
+  },
+  "DirectTemplet_table_en_US.xml": {
+    "row_count": 16,
+    "sha256": "bdfba7ebe2daa0a604eea546d6aec044e3c77b23cba4fa725bcd8f222b197333",
+    "sql_table": "client_DirectTemplet_table_en_US"
+  },
+  "EffectTemplate_table.xml": {
+    "row_count": 7805,
+    "sha256": "1d3572c44618458985bb5eb946d531ea02359a9979bd12a6ea9061abe6bf3f93",
+    "sql_table": "client_EffectTemplate_table"
+  },
+  "FaceTemplate_table.xml": {
+    "row_count": 14,
+    "sha256": "24d4425eb63b8d44376b410c75e927dcff1a45a1e995c60b6d31fc566939f24f",
+    "sql_table": "client_FaceTemplate_table"
+  },
+  "FunctionPreviewTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "421cbd5276ecc59cc01563c766b10828f61dee93f48f320ac90330be38c2e375",
+    "sql_table": "client_FunctionPreviewTemplate_table"
+  },
+  "FundTemplate_table.xml": {
+    "row_count": 38,
+    "sha256": "df1dc8e64505d0a10134722a364c89122ff4cc1159d51d6c5d0483a8e9dc0dd6",
+    "sql_table": "client_FundTemplate_table"
+  },
+  "GuideTipsTemplate_table.xml": {
+    "row_count": 55,
+    "sha256": "1a53a2a1ca6ab6a26d1e12bb52278fa811ab045e20c4ac64ceae8d95fb660a57",
+    "sql_table": "client_GuideTipsTemplate_table"
+  },
+  "GuildBossTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "65949a5afd920cbd673a39a8dd7c4ae50009f50e929b6124a78ea8971cf89329",
+    "sql_table": "client_GuildBossTemplate_table"
+  },
+  "GuildSkillTemplate_table.xml": {
+    "row_count": 208,
+    "sha256": "c4471f333071fb08105ae2a6a4f1fd18e14a9c33dc7a9dd631a4d5afe78f60e9",
+    "sql_table": "client_GuildSkillTemplate_table"
+  },
+  "GuildTemplate_table.xml": {
+    "row_count": 9,
+    "sha256": "6e541cf57939e556744a455290af9d8b9f14fa1a2b27aa805f50eb9899bb8580",
+    "sql_table": "client_GuildTemplate_table"
+  },
+  "HonorTemplate_table.xml": {
+    "row_count": 940,
+    "sha256": "95baeb7e241e9adf2a986bbcb3ccfa6b31991bbfb019c22eae8ea7d07147053b",
+    "sql_table": "client_HonorTemplate_table"
+  },
+  "ItemConvertTemplate_table.xml": {
+    "row_count": 507,
+    "sha256": "0ad57dd54a12ff81f37a21cb831855e4e78ced569425dd4ce04f2ac84f1a26a9",
+    "sql_table": "client_ItemConvertTemplate_table"
+  },
+  "ItemOutputChannle.xml": {
+    "row_count": 0,
+    "sha256": "437bcc27c3c35638a40d1538a6ed6d0be133e69c61fe515a8618766907a4d51a",
+    "sql_table": "client_ItemOutputChannle"
+  },
+  "ItemPresentTemplate_table.xml": {
+    "row_count": 2024,
+    "sha256": "57f1fef26b6b9907c0afc52138edaa2c2b53f9172b96f43c3b5325facf0efc51",
+    "sql_table": "client_ItemPresentTemplate_table"
+  },
+  "ItemTemplate_table.xml": {
+    "row_count": 4219,
+    "sha256": "7054c9003310e5d32eddb1e11bf8763aa9f7117c292337a65d7fe753ba56d6e3",
+    "sql_table": "client_ItemTemplate_table"
+  },
+  "LimitAwardTemplate_table.xml": {
+    "row_count": 66,
+    "sha256": "8f88b3acebb4ac4c17745e29d7e09bfa6772cc3627b147406edffca879cff769",
+    "sql_table": "client_LimitAwardTemplate_table"
+  },
+  "LimitTemplate_table.xml": {
+    "row_count": 468,
+    "sha256": "8116c517bdf4e4f31f23747462052a9055e7167acbe722aaa350ca74ab571622",
+    "sql_table": "client_LimitTemplate_table"
+  },
+  "MapDropTemplate_table.xml": {
+    "row_count": 157,
+    "sha256": "fcb1a97fffb1d77aeb103f99f6e6686154e24136d7481c1453f9deb3e2290940",
+    "sql_table": "client_MapDropTemplate_table"
+  },
+  "MapOutputItems.xml": {
+    "row_count": 0,
+    "sha256": "9f56d769effcfacc882f4bbec788e4136c7430748a6d410d503e9db60c85625b",
+    "sql_table": "client_MapOutputItems"
+  },
+  "MapTemplate_table.xml": {
+    "row_count": 150,
+    "sha256": "13ace17287ab457c8e701a260303dbbb0f20eb3d077e2015f6a3ea592e09eb99",
+    "sql_table": "client_MapTemplate_table"
+  },
+  "MathScriptTemplate_table.xml": {
+    "row_count": 174,
+    "sha256": "e975d8ea00354783825635b1f080ab7f93767aaf1b6a5ad25567fe5981b7c4a0",
+    "sql_table": "client_MathScriptTemplate_table"
+  },
+  "MilitaryRankTemplate_table.xml": {
+    "row_count": 196,
+    "sha256": "0f7cbc2f2456603bd0ad67d2a74cc19b19a9c964a7ef5630046ef2443343adcf",
+    "sql_table": "client_MilitaryRankTemplate_table"
+  },
+  "MysticalShopTemplate_table.xml": {
+    "row_count": 26,
+    "sha256": "fb3d847952fdbc3df4565667fffd46f787092d648b52566a59144779079352e4",
+    "sql_table": "client_MysticalShopTemplate_table"
+  },
+  "NewSignInTemplate_table.xml": {
+    "row_count": 10,
+    "sha256": "0e18085f55287d2abca8062d91996edfb320e13188d706700973bee8cd0a8b7f",
+    "sql_table": "client_NewSignInTemplate_table"
+  },
+  "NpcTemplate_table.xml": {
+    "row_count": 433,
+    "sha256": "ead931d6a93b0fe9e4c0b92eb0f95101f472c0d39f00f728a6400abcbb82730a",
+    "sql_table": "client_NpcTemplate_table"
+  },
+  "PortalTemplate_table.xml": {
+    "row_count": 3,
+    "sha256": "bb260a9e5c17b4a1f0bf27342e0987f74360337c2533153cf251db26b989cc42",
+    "sql_table": "client_PortalTemplate_table"
+  },
+  "PropsTemplate_table.xml": {
+    "row_count": 741,
+    "sha256": "4d1e03c315352b5a5cb00bd292f7dfc9784deef54747aec462b22975c51f4b0f",
+    "sql_table": "client_PropsTemplate_table"
+  },
+  "PvpSectionTemplate_table.xml": {
+    "row_count": 36,
+    "sha256": "1beddc17a642bb0b7bcf2b2c7182786c3bd30625900e28a41a0ed69068a1566f",
+    "sql_table": "client_PvpSectionTemplate_table"
+  },
+  "QQShareTemplate_table.xml": {
+    "row_count": 172,
+    "sha256": "9c1aa3f2248e642515869ff3505cffe35f263ffc986e7d48b2fa9ed460825428",
+    "sql_table": "client_QQShareTemplate_table"
+  },
+  "QuestCompleteGuide_table.xml": {
+    "row_count": 15,
+    "sha256": "91b627290dbce5914506bd4b384a3ff0c1b2c04882ed8b50a147eb23452e58d3",
+    "sql_table": "client_QuestCompleteGuide_table"
+  },
+  "QuestGuideTemplet_table.xml": {
+    "row_count": 95,
+    "sha256": "97869ed3a6d8a89aea6ab0410362ec8f6bbb786a1d0adfcffccd4cc901c9071d",
+    "sql_table": "client_QuestGuideTemplet_table"
+  },
+  "QuestTemplate_table.xml": {
+    "row_count": 566,
+    "sha256": "31e273c10356adb3fa9109481302035aa1a122122449e86344cf9253784cb7ef",
+    "sql_table": "client_QuestTemplate_table"
+  },
+  "QuestTemplate_table_en_US.xml": {
+    "row_count": 540,
+    "sha256": "5078ba867e56a576014ea7a10baf7fc90aa89c4f3e5440b065df48037c896cc5",
+    "sql_table": "client_QuestTemplate_table_en_US"
+  },
+  "RandStepTemplate_table.xml": {
+    "row_count": 2300,
+    "sha256": "4349cc00d48a87dfb3a62c5bc90c7dc4ef1b7fa4f353bb15d882659f4a257817",
+    "sql_table": "client_RandStepTemplate_table"
+  },
+  "RareTankTemplate_table.xml": {
+    "row_count": 18,
+    "sha256": "45d3b0b3da5f37cf9d5e3b4e6df99eb56c44def185d5eb6f8bb52ec9b2650f05",
+    "sql_table": "client_RareTankTemplate_table"
+  },
+  "RouletteTemplate_table.xml": {
+    "row_count": 97,
+    "sha256": "7e82a33b06640b3ff26f559ce50ba1b3f606eade4af69dba1c8c536668a8de09",
+    "sql_table": "client_RouletteTemplate_table"
+  },
+  "RuleDescriptionTemplate_table.xml": {
+    "row_count": 17,
+    "sha256": "6150276f0befa99583f5390cae4a635ef1ef276fbefdb9f803992078ba9eb1ca",
+    "sql_table": "client_RuleDescriptionTemplate_table"
+  },
+  "SceneItem_Templet.xml": {
+    "row_count": 681,
+    "sha256": "eeb150230e8189223ed925be11d48424386a1787797e62d9d51a676e47e85356",
+    "sql_table": "client_SceneItem_Templet"
+  },
+  "SecondDropTemplate_table.xml": {
+    "row_count": 6747,
+    "sha256": "615940a605e9312d07dfe9f0939d08ed1e20d44597c1ae8525e3c0ccfe0c1f97",
+    "sql_table": "client_SecondDropTemplate_table"
+  },
+  "ShareTemplate.xml": {
+    "row_count": 2,
+    "sha256": "50467789e1b4e74093784b43500fc1b1a866efcd46e742ec818ce63511f3050d",
+    "sql_table": "client_ShareTemplate"
+  },
+  "SignInTemplate_table.xml": {
+    "row_count": 401,
+    "sha256": "384a13cca37c860edd92c7a45f69504f68617dda65ed96addd44af3e75ab3241",
+    "sql_table": "client_SignInTemplate_table"
+  },
+  "SkillTemplate_table.xml": {
+    "row_count": 2678,
+    "sha256": "884686378174ac6a2efe0623a42095c1b5f864fe905f542f13704286ed59c79a",
+    "sql_table": "client_SkillTemplate_table"
+  },
+  "SkillUpTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "832b64afc5e788e2f497020f2fc27ac77378b478ff0c35e198f6a70fd27315f7",
+    "sql_table": "client_SkillUpTemplate_table"
+  },
+  "SkinQualityAttrTemplate_table.xml": {
+    "row_count": 665,
+    "sha256": "3282d1a6b34450bf27590a19cb50f6ec1ee14c277785961eaff60adf167b85e8",
+    "sql_table": "client_SkinQualityAttrTemplate_table"
+  },
+  "SocialAwardTemplate_table.xml": {
+    "row_count": 10,
+    "sha256": "de6f746f98f5ebee91108bcb6eaf7138a8ca6a203f4dfb26b4e5801737a98a68",
+    "sql_table": "client_SocialAwardTemplate_table"
+  },
+  "SoloPveTemplate_table.xml": {
+    "row_count": 51,
+    "sha256": "bc41d6589c61d6a76a6676460963df3e43f3179ca317fcdab49cb7ac84630de4",
+    "sql_table": "client_SoloPveTemplate_table"
+  },
+  "SprayTemplate_table.xml": {
+    "row_count": 10,
+    "sha256": "8a90522660e26e2023318023b41e1a4334d397d46290f1fd1bdcbde99c8e9cf1",
+    "sql_table": "client_SprayTemplate_table"
+  },
+  "StageTemplate_table.xml": {
+    "row_count": 87,
+    "sha256": "88bb8f414f88f31c811525f9921ae6fce37d316da10adfb917d3fa0b88734ed6",
+    "sql_table": "client_StageTemplate_table"
+  },
+  "SystemTip_table.xml": {
+    "row_count": 760,
+    "sha256": "c52591b657043f1d45a5a1d73355b3c89e66a28d9e18ba0e498ed43989374462",
+    "sql_table": "client_SystemTip_table"
+  },
+  "TalentGroupTemplate_table.xml": {
+    "row_count": 18,
+    "sha256": "8bee9617a4368733c762d20b7f7412cf2b852db86ed56fb23b2b4a49a82f46ba",
+    "sql_table": "client_TalentGroupTemplate_table"
+  },
+  "TalentLogicTemplate_table.xml": {
+    "row_count": 108,
+    "sha256": "1e5b5b9c40c1c996a1a41c5bedcb7d9ef13f9749ed8f4035cf20f43bc0cbacc4",
+    "sql_table": "client_TalentLogicTemplate_table"
+  },
+  "TalentTemplate_table.xml": {
+    "row_count": 36,
+    "sha256": "6dab110e8aa003a1525d8f345b402d77f27454aa55d3350be274fc161bd62b1d",
+    "sql_table": "client_TalentTemplate_table"
+  },
+  "TankActParamTemplate_table.xml": {
+    "row_count": 87,
+    "sha256": "2ea3820ee0cb9911482342b4ab8de251e528187fec04ef2eaf408301b23c7070",
+    "sql_table": "client_TankActParamTemplate_table"
+  },
+  "TankBaseTemplate_table.xml": {
+    "row_count": 91,
+    "sha256": "83b07c088758517d412743a9091d6736f556e07d32e06695adf22b31f3e01fc7",
+    "sql_table": "client_TankBaseTemplate_table"
+  },
+  "TankComponentExhibit_table.xml": {
+    "row_count": 4172,
+    "sha256": "6510140534c6d99746e6a4dfae7063459f5440fe95c24f1acf20ac312357b853",
+    "sql_table": "client_TankComponentExhibit_table"
+  },
+  "TankExternalTemplate_table.xml": {
+    "row_count": 1371,
+    "sha256": "72aa165d37d437c935b5dcecdc4d0ce03eb243a7fbc9437858cbdc711cc72f67",
+    "sql_table": "client_TankExternalTemplate_table"
+  },
+  "TankPartTemplate_table.xml": {
+    "row_count": 36,
+    "sha256": "beb533fa707d456cce7ecedcc5e136d6b5020459e19f0445482ad6b039e2ac59",
+    "sql_table": "client_TankPartTemplate_table"
+  },
+  "TankResearchTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "37ae68b8dcce2148e28f7490e02c38cf98756f2e54c79b38d361ccd352dca982",
+    "sql_table": "client_TankResearchTemplate_table"
+  },
+  "TankSkinAttrTemplate_table.xml": {
+    "row_count": 166,
+    "sha256": "edf0e7b19b74ad9ae7a1687ffa10b641c8b89ef139924b05b27271fd41a7f87e",
+    "sql_table": "client_TankSkinAttrTemplate_table"
+  },
+  "TankSkinChipTemplate_table.xml": {
+    "row_count": 192,
+    "sha256": "9737d80053a006c708dd5b87b1b8c1cd6c22360e6ec1fd18c73ab497e16e7266",
+    "sql_table": "client_TankSkinChipTemplate_table"
+  },
+  "TankSoulCombineTemplate_table.xml": {
+    "row_count": 3,
+    "sha256": "f2d5eb250d413f15f9aa2570182a70b53c5789bfff933945838220c5f46f360f",
+    "sql_table": "client_TankSoulCombineTemplate_table"
+  },
+  "TankSoulLevelTemplate_table.xml": {
+    "row_count": 4,
+    "sha256": "96b71b0a1a686032822c30b7e7b7669d8239e6f1fa442db3132ffc1a86e7ebf0",
+    "sql_table": "client_TankSoulLevelTemplate_table"
+  },
+  "TankSoulPveTemplate_table.xml": {
+    "row_count": 2,
+    "sha256": "bf0ab1ff1888e76c96213e926a4d2df25609e5c10c6a46ec05e4090116ac4afa",
+    "sql_table": "client_TankSoulPveTemplate_table"
+  },
+  "TankSoulSkillTemplate_table.xml": {
+    "row_count": 25,
+    "sha256": "0b59203c060e987eaa44bf1b2c1a6b1f3d080144a2da196a18f7cc7663765fa4",
+    "sql_table": "client_TankSoulSkillTemplate_table"
+  },
+  "TankSoulTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "77d654a5e42cfb8dc21b6a67ce8d417c07232f1f3f4d8ed5b5c3427d09930ade",
+    "sql_table": "client_TankSoulTemplate_table"
+  },
+  "TankSoulUpgradeTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "cead39067d390c873753c2a5fab4728ad3f5e434d5bc68dd830071691f90d30d",
+    "sql_table": "client_TankSoulUpgradeTemplate_table"
+  },
+  "TankStrengthenTemplate_table.xml": {
+    "row_count": 4048,
+    "sha256": "b6ee00dbfbdbe752b25189f1435949de7c3204f7b25f0de899870bdf04b99655",
+    "sql_table": "client_TankStrengthenTemplate_table"
+  },
+  "TankTargetTemplate_table.xml": {
+    "row_count": 1,
+    "sha256": "af20a5e00d17ed43320b2343d9e6a4575afdddf4925cbee5dcaacf6a4ccb0873",
+    "sql_table": "client_TankTargetTemplate_table"
+  },
+  "TankUpTemplate_table.xml": {
+    "row_count": 558,
+    "sha256": "e2e701cc82d213d9f9e3ef8dfc6f43e0dc2dcf4276f85041fc016030197b07b4",
+    "sql_table": "client_TankUpTemplate_table"
+  },
+  "TeamTemplate_table.xml": {
+    "row_count": 9,
+    "sha256": "55951a5be8f6900d184f6b6c39fa16a441a0d2fba6ac88bc7923680d68fc8f54",
+    "sql_table": "client_TeamTemplate_table"
+  },
+  "VipTemplate_table.xml": {
+    "row_count": 13,
+    "sha256": "83048774ffe56767846526f7f18c18db70ce4ee9d9ad5dc21c341f88245fd82f",
+    "sql_table": "client_VipTemplate_table"
+  },
+  "YCardLevelTemplate_table.xml": {
+    "row_count": 40,
+    "sha256": "07ebd6bd69bfaa3dbfab84e4453b13e284a444a925db6e4441f4e2fe337290a9",
+    "sql_table": "client_YCardLevelTemplate_table"
+  },
+  "YCardTemplate_table.xml": {
+    "row_count": 8,
+    "sha256": "79fccbce5c288ccecfaa8addeeac90cb7e8c3ab8717f15d3816e858a4cd0e061",
+    "sql_table": "client_YCardTemplate_table"
+  }
+}

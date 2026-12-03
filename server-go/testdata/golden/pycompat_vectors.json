@@ -1,0 +1,521 @@
+{
+  "schema_version": 1,
+  "round": [
+    {
+      "x": 0.0,
+      "expected": 0
+    },
+    {
+      "x": -0.0,
+      "expected": 0
+    },
+    {
+      "x": 0.5,
+      "expected": 0
+    },
+    {
+      "x": 1.5,
+      "expected": 2
+    },
+    {
+      "x": 2.5,
+      "expected": 2
+    },
+    {
+      "x": 3.5,
+      "expected": 4
+    },
+    {
+      "x": 4.5,
+      "expected": 4
+    },
+    {
+      "x": -0.5,
+      "expected": 0
+    },
+    {
+      "x": -1.5,
+      "expected": -2
+    },
+    {
+      "x": -2.5,
+      "expected": -2
+    },
+    {
+      "x": -3.5,
+      "expected": -4
+    },
+    {
+      "x": -4.5,
+      "expected": -4
+    },
+    {
+      "x": 100.5,
+      "expected": 100
+    },
+    {
+      "x": 101.5,
+      "expected": 102
+    },
+    {
+      "x": -100.5,
+      "expected": -100
+    },
+    {
+      "x": -101.5,
+      "expected": -102
+    },
+    {
+      "x": 1.4999999999,
+      "expected": 1
+    },
+    {
+      "x": 1.5000000001,
+      "expected": 2
+    },
+    {
+      "x": -1.4999999999,
+      "expected": -1
+    },
+    {
+      "x": -1.5000000001,
+      "expected": -2
+    },
+    {
+      "x": 0.25,
+      "expected": 0
+    },
+    {
+      "x": 0.75,
+      "expected": 1
+    },
+    {
+      "x": -0.25,
+      "expected": 0
+    },
+    {
+      "x": -0.75,
+      "expected": -1
+    },
+    {
+      "x": 144.0,
+      "expected": 144
+    },
+    {
+      "x": 44.654227123532216,
+      "expected": 45
+    },
+    {
+      "x": 1234567890.5,
+      "expected": 1234567890
+    },
+    {
+      "x": -1234567890.5,
+      "expected": -1234567890
+    }
+  ],
+  "floordiv_mod": [
+    {
+      "a": 7,
+      "b": 3,
+      "div": 2,
+      "mod": 1
+    },
+    {
+      "a": -7,
+      "b": 3,
+      "div": -3,
+      "mod": 2
+    },
+    {
+      "a": 7,
+      "b": -3,
+      "div": -3,
+      "mod": -2
+    },
+    {
+      "a": -7,
+      "b": -3,
+      "div": 2,
+      "mod": -1
+    },
+    {
+      "a": 6,
+      "b": 3,
+      "div": 2,
+      "mod": 0
+    },
+    {
+      "a": -6,
+      "b": 3,
+      "div": -2,
+      "mod": 0
+    },
+    {
+      "a": 6,
+      "b": -3,
+      "div": -2,
+      "mod": 0
+    },
+    {
+      "a": -6,
+      "b": -3,
+      "div": 2,
+      "mod": 0
+    },
+    {
+      "a": 0,
+      "b": 5,
+      "div": 0,
+      "mod": 0
+    },
+    {
+      "a": 0,
+      "b": -5,
+      "div": 0,
+      "mod": 0
+    },
+    {
+      "a": -1,
+      "b": 24,
+      "div": -1,
+      "mod": 23
+    },
+    {
+      "a": -24,
+      "b": 24,
+      "div": -1,
+      "mod": 0
+    },
+    {
+      "a": -25,
+      "b": 24,
+      "div": -2,
+      "mod": 23
+    },
+    {
+      "a": 1,
+      "b": 24,
+      "div": 0,
+      "mod": 1
+    },
+    {
+      "a": 24,
+      "b": 24,
+      "div": 1,
+      "mod": 0
+    },
+    {
+      "a": 25,
+      "b": 24,
+      "div": 1,
+      "mod": 1
+    },
+    {
+      "a": -1000,
+      "b": 3,
+      "div": -334,
+      "mod": 2
+    },
+    {
+      "a": 1000,
+      "b": -3,
+      "div": -334,
+      "mod": -2
+    },
+    {
+      "a": -1000000007,
+      "b": 192,
+      "div": -5208334,
+      "mod": 121
+    },
+    {
+      "a": 1000000007,
+      "b": -192,
+      "div": -5208334,
+      "mod": -121
+    }
+  ],
+  "int_trunc": [
+    {
+      "x": 0.0,
+      "expected": 0
+    },
+    {
+      "x": -0.0,
+      "expected": 0
+    },
+    {
+      "x": 0.9,
+      "expected": 0
+    },
+    {
+      "x": -0.9,
+      "expected": 0
+    },
+    {
+      "x": 3.9999,
+      "expected": 3
+    },
+    {
+      "x": -3.9999,
+      "expected": -3
+    },
+    {
+      "x": 12.5,
+      "expected": 12
+    },
+    {
+      "x": -12.5,
+      "expected": -12
+    },
+    {
+      "x": 999.0001,
+      "expected": 999
+    },
+    {
+      "x": -999.0001,
+      "expected": -999
+    }
+  ],
+  "decimal_basic": [
+    {
+      "op": "add",
+      "a": "123.456",
+      "b": "0.544",
+      "expected": "124.000"
+    },
+    {
+      "op": "sub",
+      "a": "100",
+      "b": "123.456",
+      "expected": "-23.456"
+    },
+    {
+      "op": "mul",
+      "a": "320",
+      "b": "1.145",
+      "expected": "366.400"
+    },
+    {
+      "op": "quo",
+      "a": "300",
+      "b": "425",
+      "expected": "0.705882352941176470588235294117647058823529411764705882352941"
+    },
+    {
+      "op": "quo",
+      "a": "1",
+      "b": "3",
+      "expected": "0.333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "op": "quantize_milli",
+      "a": "100.0005",
+      "expected": "100.001"
+    },
+    {
+      "op": "quantize_milli",
+      "a": "100.0015",
+      "expected": "100.002"
+    },
+    {
+      "op": "quantize_milli",
+      "a": "0.00049999999999999999",
+      "expected": "0.000"
+    },
+    {
+      "op": "quantize_milli",
+      "a": "-12.3455",
+      "expected": "-12.346"
+    },
+    {
+      "op": "ceil_int",
+      "a": "4000.000001",
+      "expected": 4001
+    },
+    {
+      "op": "ceil_int",
+      "a": "4000.0000",
+      "expected": 4000
+    }
+  ],
+  "armor_multiplier": [
+    {
+      "effective": "0",
+      "k": "300",
+      "expected": "1"
+    },
+    {
+      "effective": "125",
+      "k": "300",
+      "expected": "0.705882352941176470588235294117647058823529411764705882352941"
+    },
+    {
+      "effective": "300",
+      "k": "300",
+      "expected": "0.5"
+    },
+    {
+      "effective": "457",
+      "k": "300",
+      "expected": "0.396301188903566710700132100396301188903566710700132100396301"
+    },
+    {
+      "effective": "-75",
+      "k": "300",
+      "expected": "1.2"
+    },
+    {
+      "effective": "180",
+      "k": "220",
+      "expected": "0.55"
+    }
+  ],
+  "damage_amount": [
+    {
+      "name": "physical_basic_positive_armor",
+      "params": {
+        "raw": "320",
+        "school": "physical",
+        "armor": "125",
+        "penetration_pct": "0.15",
+        "penetration_flat": "20",
+        "outgoing_bonus": "0.10",
+        "incoming_bonus": "-0.05",
+        "reductions": [
+          "0.2",
+          "0.1"
+        ]
+      },
+      "expected": "187.004"
+    },
+    {
+      "name": "energy_crit_negative_armor",
+      "params": {
+        "raw": "555",
+        "school": "energy",
+        "armor": "40",
+        "reduction_pct": "0.5",
+        "reduction_flat": "60",
+        "source_condition_multiplier": "1.25",
+        "target_class_multiplier": "1.1",
+        "outgoing_bonus": "0.22",
+        "critical": true,
+        "can_critical": true,
+        "critical_multiplier": "2",
+        "reductions": [
+          "0.15"
+        ]
+      },
+      "expected": "1768.924"
+    },
+    {
+      "name": "inverse_armor_q69",
+      "params": {
+        "raw": "410",
+        "school": "energy",
+        "armor": "240",
+        "reduction_pct": "0.25",
+        "reduction_flat": "15",
+        "inverse_armor": true,
+        "armor_constant": "300"
+      },
+      "expected": "555.484"
+    },
+    {
+      "name": "true_damage_with_cond",
+      "params": {
+        "raw": "250.5555",
+        "school": "true",
+        "armor": "999",
+        "source_condition_multiplier": "1.15",
+        "target_class_multiplier": "0.9"
+      },
+      "expected": "259.325"
+    }
+  ],
+  "cooldown_ms": [
+    {
+      "base_ms": 8000,
+      "cdr": [
+        "0.15",
+        "0.10"
+      ],
+      "expected": 6000
+    },
+    {
+      "base_ms": 8001,
+      "cdr": [
+        "0.333"
+      ],
+      "expected": 5337
+    },
+    {
+      "base_ms": 10000,
+      "cdr": [
+        "0.40",
+        "0.30"
+      ],
+      "expected": 5000
+    }
+  ],
+  "fire_interval_ms": [
+    {
+      "base_ms": 1200,
+      "bonus": [
+        "0.35"
+      ],
+      "expected": 889
+    },
+    {
+      "base_ms": 1000,
+      "bonus": [
+        "2.5"
+      ],
+      "expected": 334
+    },
+    {
+      "base_ms": 1000,
+      "bonus": [
+        "-0.9"
+      ],
+      "expected": 4000
+    }
+  ],
+  "hp_after_max_change": [
+    {
+      "hp": "1234.567",
+      "old_max": "3000",
+      "new_max": "3500",
+      "expected": "1440.328"
+    },
+    {
+      "hp": "2976",
+      "old_max": "2976",
+      "new_max": "2400",
+      "expected": "2400.000"
+    }
+  ],
+  "split_total": [
+    {
+      "total": "100",
+      "count": 3,
+      "expected": [
+        "33.334",
+        "33.333",
+        "33.333"
+      ]
+    },
+    {
+      "total": "10.005",
+      "count": 4,
+      "expected": [
+        "2.502",
+        "2.501",
+        "2.501",
+        "2.501"
+      ]
+    }
+  ]
+}

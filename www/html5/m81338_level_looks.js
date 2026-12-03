@@ -3,8 +3,8 @@ import {m81333ValueSha} from './m81333_skins.js';
 // Source artwork only. M40 makes these appearances explicit level-unlocked
 // choices through the existing equipment transaction; no inventory item or
 // combat statistic is created. Saved external IDs own the displayed form.
-export const M81338_LEVEL_LOOKS_SHA256='1bd396bd747ab6b480a4a1e28b81b864c868df46d11370986ad8c61373c431c0';
-const VALUE_SHA256='4f12028eb0ca3f3468a4a208fa275165f9b6d5463dd4b068cdbb2a4b3bdbf5cb';
+export const M81338_LEVEL_LOOKS_SHA256='f84d0b06737ba55871cb468391cfe41acb0a26bd5dac1673611a4865957f2630';
+const VALUE_SHA256='3ed83ca65f80b5712db2dc8487a9a5a44c9c5b2effe44e2acf4200fe6ffd87fe';
 const SOURCE_SHA256='464296ad54a909d35ddeb0d1c3c88848461d74daab5d57db8973001ca5cc0fa1';
 export const M81338_LEVEL_LOOKS=Object.freeze({
   10000094:Object.freeze({base:761,4:762,5:763,6:763}),

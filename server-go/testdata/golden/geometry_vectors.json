@@ -1,0 +1,971 @@
+{
+  "rect_contacts": [
+    {
+      "name": "hit_first_wall",
+      "start": [
+        0.0,
+        150.0
+      ],
+      "end": [
+        400.0,
+        150.0
+      ],
+      "rects": [
+        [
+          100.0,
+          100.0,
+          200.0,
+          250.0
+        ],
+        [
+          300.0,
+          50.0,
+          350.0,
+          400.0
+        ]
+      ],
+      "padding": 0.0,
+      "expected": 0.25
+    },
+    {
+      "name": "hit_with_padding",
+      "start": [
+        50.0,
+        150.0
+      ],
+      "end": [
+        250.0,
+        150.0
+      ],
+      "rects": [
+        [
+          100.0,
+          100.0,
+          200.0,
+          250.0
+        ],
+        [
+          300.0,
+          50.0,
+          350.0,
+          400.0
+        ]
+      ],
+      "padding": 36.0,
+      "expected": 0.07
+    },
+    {
+      "name": "start_inside_zero",
+      "start": [
+        150.0,
+        150.0
+      ],
+      "end": [
+        250.0,
+        150.0
+      ],
+      "rects": [
+        [
+          100.0,
+          100.0,
+          200.0,
+          250.0
+        ],
+        [
+          300.0,
+          50.0,
+          350.0,
+          400.0
+        ]
+      ],
+      "padding": 0.0,
+      "expected": 0.0
+    },
+    {
+      "name": "miss_diagonal",
+      "start": [
+        0.0,
+        0.0
+      ],
+      "end": [
+        90.0,
+        500.0
+      ],
+      "rects": [
+        [
+          100.0,
+          100.0,
+          200.0,
+          250.0
+        ],
+        [
+          300.0,
+          50.0,
+          350.0,
+          400.0
+        ]
+      ],
+      "padding": 0.0,
+      "expected": null
+    },
+    {
+      "name": "horizontal_tangent",
+      "start": [
+        50.0,
+        100.0
+      ],
+      "end": [
+        250.0,
+        100.0
+      ],
+      "rects": [
+        [
+          100.0,
+          100.0,
+          200.0,
+          250.0
+        ],
+        [
+          300.0,
+          50.0,
+          350.0,
+          400.0
+        ]
+      ],
+      "padding": 0.0,
+      "expected": 0.25
+    }
+  ],
+  "circle_contacts": [
+    {
+      "name": "head_on_moving",
+      "start": [
+        100.0,
+        100.0
+      ],
+      "end": [
+        300.0,
+        100.0
+      ],
+      "center_start": [
+        300.0,
+        100.0
+      ],
+      "center_end": [
+        100.0,
+        100.0
+      ],
+      "radius": 36.0,
+      "expected": 0.41
+    },
+    {
+      "name": "already_overlapping",
+      "start": [
+        100.0,
+        100.0
+      ],
+      "end": [
+        200.0,
+        100.0
+      ],
+      "center_start": [
+        120.0,
+        100.0
+      ],
+      "center_end": [
+        200.0,
+        100.0
+      ],
+      "radius": 36.0,
+      "expected": 0.0
+    },
+    {
+      "name": "parallel_miss",
+      "start": [
+        100.0,
+        100.0
+      ],
+      "end": [
+        300.0,
+        100.0
+      ],
+      "center_start": [
+        100.0,
+        200.0
+      ],
+      "center_end": [
+        300.0,
+        200.0
+      ],
+      "radius": 36.0,
+      "expected": null
+    }
+  ],
+  "maps": [
+    {
+      "map_id": 101,
+      "width": 1440,
+      "height": 936,
+      "bounds": [
+        252.0,
+        108.0,
+        1188.0,
+        828.0
+      ],
+      "spawn_1": [
+        444,
+        612
+      ],
+      "spawn_2": [
+        780,
+        804
+      ],
+      "walk_probes": [
+        {
+          "start": [
+            444,
+            612
+          ],
+          "dest": [
+            468,
+            612
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            564,
+            708
+          ],
+          "clamp_dest": [
+            468,
+            612
+          ],
+          "clip_motion": [
+            968,
+            112
+          ],
+          "clear_landing": [
+            668,
+            812
+          ],
+          "recover_walk": [
+            444,
+            612
+          ]
+        },
+        {
+          "start": [
+            444,
+            612
+          ],
+          "dest": [
+            468,
+            588
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            564,
+            684
+          ],
+          "clamp_dest": [
+            468,
+            588
+          ],
+          "clip_motion": [
+            948,
+            108
+          ],
+          "clear_landing": [
+            668,
+            788
+          ],
+          "recover_walk": [
+            444,
+            612
+          ]
+        },
+        {
+          "start": [
+            780,
+            804
+          ],
+          "dest": [
+            756,
+            804
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            798,
+            828
+          ],
+          "clamp_dest": [
+            756,
+            804
+          ],
+          "clip_motion": [
+            1188,
+            375
+          ],
+          "clear_landing": [
+            801,
+            828
+          ],
+          "recover_walk": [
+            780,
+            804
+          ]
+        },
+        {
+          "start": [
+            50,
+            50
+          ],
+          "dest": [
+            74,
+            50
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            50,
+            50
+          ],
+          "clamp_dest": [
+            252,
+            108
+          ],
+          "clip_motion": [
+            252,
+            108
+          ],
+          "clear_landing": [
+            274,
+            250
+          ],
+          "recover_walk": null
+        },
+        {
+          "start": [
+            720,
+            468
+          ],
+          "dest": [
+            744,
+            468
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            720,
+            468
+          ],
+          "clamp_dest": [
+            744,
+            468
+          ],
+          "clip_motion": [
+            1097,
+            108
+          ],
+          "clear_landing": [
+            944,
+            668
+          ],
+          "recover_walk": null
+        },
+        {
+          "start": [
+            300,
+            300
+          ],
+          "dest": [
+            324,
+            324
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            420,
+            420
+          ],
+          "clamp_dest": [
+            324,
+            324
+          ],
+          "clip_motion": [
+            511,
+            108
+          ],
+          "clear_landing": [
+            468,
+            468
+          ],
+          "recover_walk": [
+            300,
+            300
+          ]
+        }
+      ],
+      "wall_probes": [
+        {
+          "start": [
+            444,
+            612
+          ],
+          "dest": [
+            780,
+            804
+          ],
+          "padding": 0.0,
+          "bullets": true,
+          "expected": null
+        },
+        {
+          "start": [
+            444,
+            612
+          ],
+          "dest": [
+            780,
+            804
+          ],
+          "padding": 36.0,
+          "bullets": false,
+          "expected": null
+        },
+        {
+          "start": [
+            240,
+            240
+          ],
+          "dest": [
+            900,
+            600
+          ],
+          "padding": 0.0,
+          "bullets": false,
+          "expected": 0.5333333333333333
+        }
+      ]
+    },
+    {
+      "map_id": 7,
+      "width": 1800,
+      "height": 1512,
+      "bounds": [
+        108,
+        108,
+        1692,
+        1404
+      ],
+      "spawn_1": [
+        1404,
+        1236
+      ],
+      "spawn_2": [
+        1548,
+        1236
+      ],
+      "walk_probes": [
+        {
+          "start": [
+            1404,
+            1236
+          ],
+          "dest": [
+            1428,
+            1236
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            1524,
+            1332
+          ],
+          "clamp_dest": [
+            1428,
+            1236
+          ],
+          "clip_motion": [
+            1692,
+            961
+          ],
+          "clear_landing": [
+            1592,
+            1404
+          ],
+          "recover_walk": [
+            1404,
+            1236
+          ]
+        },
+        {
+          "start": [
+            1404,
+            1236
+          ],
+          "dest": [
+            1428,
+            1212
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            1524,
+            1308
+          ],
+          "clamp_dest": [
+            1428,
+            1212
+          ],
+          "clip_motion": [
+            1692,
+            948
+          ],
+          "clear_landing": [
+            1617,
+            1404
+          ],
+          "recover_walk": [
+            1404,
+            1236
+          ]
+        },
+        {
+          "start": [
+            1548,
+            1236
+          ],
+          "dest": [
+            1524,
+            1236
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            1620,
+            1332
+          ],
+          "clamp_dest": [
+            1524,
+            1236
+          ],
+          "clip_motion": [
+            1692,
+            1085
+          ],
+          "clear_landing": [
+            1692,
+            1399
+          ],
+          "recover_walk": [
+            1548,
+            1236
+          ]
+        },
+        {
+          "start": [
+            50,
+            50
+          ],
+          "dest": [
+            74,
+            50
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            50,
+            50
+          ],
+          "clamp_dest": [
+            108,
+            108
+          ],
+          "clip_motion": [
+            108,
+            108
+          ],
+          "clear_landing": [
+            50,
+            50
+          ],
+          "recover_walk": null
+        },
+        {
+          "start": [
+            900,
+            756
+          ],
+          "dest": [
+            924,
+            756
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            972,
+            814
+          ],
+          "clamp_dest": [
+            924,
+            756
+          ],
+          "clip_motion": [
+            1424,
+            256
+          ],
+          "clear_landing": [
+            1124,
+            956
+          ],
+          "recover_walk": [
+            900,
+            756
+          ]
+        },
+        {
+          "start": [
+            300,
+            300
+          ],
+          "dest": [
+            324,
+            324
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": true,
+          "can_walk_step": false,
+          "walk_end": [
+            300,
+            300
+          ],
+          "clamp_dest": [
+            324,
+            324
+          ],
+          "clip_motion": [
+            352,
+            252
+          ],
+          "clear_landing": [
+            396,
+            396
+          ],
+          "recover_walk": [
+            324,
+            324
+          ]
+        }
+      ],
+      "wall_probes": [
+        {
+          "start": [
+            1404,
+            1236
+          ],
+          "dest": [
+            1548,
+            1236
+          ],
+          "padding": 0.0,
+          "bullets": true,
+          "expected": null
+        },
+        {
+          "start": [
+            1404,
+            1236
+          ],
+          "dest": [
+            1548,
+            1236
+          ],
+          "padding": 36.0,
+          "bullets": false,
+          "expected": null
+        },
+        {
+          "start": [
+            240,
+            240
+          ],
+          "dest": [
+            900,
+            600
+          ],
+          "padding": 0.0,
+          "bullets": false,
+          "expected": 0.0
+        }
+      ]
+    },
+    {
+      "map_id": 19,
+      "width": 2400,
+      "height": 2400,
+      "bounds": [
+        300,
+        300,
+        2076,
+        2076
+      ],
+      "spawn_1": [
+        516,
+        372
+      ],
+      "spawn_2": [
+        2004,
+        1860
+      ],
+      "walk_probes": [
+        {
+          "start": [
+            516,
+            372
+          ],
+          "dest": [
+            540,
+            372
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            636,
+            468
+          ],
+          "clamp_dest": [
+            540,
+            372
+          ],
+          "clip_motion": [
+            591,
+            300
+          ],
+          "clear_landing": [
+            740,
+            572
+          ],
+          "recover_walk": [
+            516,
+            372
+          ]
+        },
+        {
+          "start": [
+            516,
+            372
+          ],
+          "dest": [
+            540,
+            348
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            636,
+            444
+          ],
+          "clamp_dest": [
+            540,
+            348
+          ],
+          "clip_motion": [
+            588,
+            300
+          ],
+          "clear_landing": [
+            740,
+            548
+          ],
+          "recover_walk": [
+            516,
+            372
+          ]
+        },
+        {
+          "start": [
+            2004,
+            1860
+          ],
+          "dest": [
+            1980,
+            1860
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            2004,
+            1860
+          ],
+          "clamp_dest": [
+            1980,
+            1860
+          ],
+          "clip_motion": [
+            2076,
+            1784
+          ],
+          "clear_landing": [
+            2004,
+            1860
+          ],
+          "recover_walk": [
+            2004,
+            1860
+          ]
+        },
+        {
+          "start": [
+            50,
+            50
+          ],
+          "dest": [
+            74,
+            50
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            50,
+            50
+          ],
+          "clamp_dest": [
+            300,
+            300
+          ],
+          "clip_motion": [
+            300,
+            300
+          ],
+          "clear_landing": [
+            50,
+            50
+          ],
+          "recover_walk": null
+        },
+        {
+          "start": [
+            1200,
+            1200
+          ],
+          "dest": [
+            1224,
+            1200
+          ],
+          "can_walk_start": true,
+          "can_walk_dest": true,
+          "can_walk_step": true,
+          "walk_end": [
+            1296,
+            1277
+          ],
+          "clamp_dest": [
+            1224,
+            1200
+          ],
+          "clip_motion": [
+            1724,
+            700
+          ],
+          "clear_landing": [
+            1308,
+            1297
+          ],
+          "recover_walk": [
+            1200,
+            1200
+          ]
+        },
+        {
+          "start": [
+            300,
+            300
+          ],
+          "dest": [
+            324,
+            324
+          ],
+          "can_walk_start": false,
+          "can_walk_dest": false,
+          "can_walk_step": false,
+          "walk_end": [
+            300,
+            300
+          ],
+          "clamp_dest": [
+            324,
+            324
+          ],
+          "clip_motion": [
+            300,
+            300
+          ],
+          "clear_landing": [
+            524,
+            524
+          ],
+          "recover_walk": null
+        }
+      ],
+      "wall_probes": [
+        {
+          "start": [
+            516,
+            372
+          ],
+          "dest": [
+            2004,
+            1860
+          ],
+          "padding": 0.0,
+          "bullets": true,
+          "expected": 0.31451612903225806
+        },
+        {
+          "start": [
+            516,
+            372
+          ],
+          "dest": [
+            2004,
+            1860
+          ],
+          "padding": 36.0,
+          "bullets": false,
+          "expected": 0.0
+        },
+        {
+          "start": [
+            240,
+            240
+          ],
+          "dest": [
+            900,
+            600
+          ],
+          "padding": 0.0,
+          "bullets": false,
+          "expected": 0.0
+        }
+      ]
+    }
+  ]
+}

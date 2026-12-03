@@ -1561,7 +1561,7 @@
     "baselineCatalogSha256": {
       "m7_robo_ui_catalog.json": "30cebfd2a1c52f72177525b4247ba052394943a856973d7c99ad1dbfb9612d91",
       "m8_account_catalog.json": "c752143c5b25975ed22fd662f2e14585abe3e0418899b6d63c863a82684ebf8f",
-      "m8_garage_catalog.json": "f4c9a5acd172f440aad47df05765db64a825cb3f0149065766897b8840f37049"
+      "m8_garage_catalog.json": "ea826d5f4118a0efaf7828d6f29fe2b63c2cbc2e4dc5b85540f7fc98f653a06f"
     },
     "localeSources": [
       {

@@ -1,0 +1,144 @@
+{
+  "c607_hall_list": [
+    {
+      "msg_id": 1724,
+      "byte_len": 80,
+      "normalized": {
+        "room_count": 1
+      }
+    }
+  ],
+  "c60008_normal_shop_status": [
+    {
+      "msg_id": 1039,
+      "byte_len": 28,
+      "payload_sha256_16": "b56a59677df36d5c"
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 7,
+      "normalized": {
+        "container": 2,
+        "byte_len": 7
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 86,
+      "normalized": {
+        "container": 3,
+        "byte_len": 86
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 66,
+      "normalized": {
+        "container": 4,
+        "byte_len": 66
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 86,
+      "normalized": {
+        "container": 5,
+        "byte_len": 86
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 25315,
+      "normalized": {
+        "container": 6,
+        "byte_len": 25315
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 7,
+      "normalized": {
+        "container": 7,
+        "byte_len": 7
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 7,
+      "normalized": {
+        "container": 9,
+        "byte_len": 7
+      }
+    },
+    {
+      "msg_id": 1100,
+      "byte_len": 7,
+      "normalized": {
+        "container": 10,
+        "byte_len": 7
+      }
+    },
+    {
+      "msg_id": 1150,
+      "byte_len": 7921,
+      "normalized": {
+        "byte_len": 7921
+      }
+    },
+    {
+      "msg_id": 60009,
+      "byte_len": 146,
+      "json": {
+        "action": "status",
+        "ok": true,
+        "operation_id": "op0001",
+        "profile_id": 30000797,
+        "receipt": null,
+        "request_id": "req0001",
+        "status": "not_committed",
+        "v": 1
+      }
+    }
+  ],
+  "c60000_offline_mail_list": [
+    {
+      "msg_id": 1230,
+      "byte_len": 4,
+      "payload_sha256_16": "df3f619804a92fdb"
+    },
+    {
+      "msg_id": 60001,
+      "byte_len": 194,
+      "json": {
+        "action": "list",
+        "capacity": 30,
+        "filter": "all",
+        "limit": 20,
+        "offset": 0,
+        "ok": true,
+        "pending": 0,
+        "request_id": "mail0001",
+        "rows": [],
+        "server_time": "<EPOCH_SEC>",
+        "total": 0,
+        "total_inbox": 0,
+        "unread": 0,
+        "v": 1
+      }
+    }
+  ],
+  "c662_guild_search": [
+    {
+      "msg_id": 1501,
+      "byte_len": 39,
+      "payload_sha256_16": "46948ca401206ec8"
+    }
+  ],
+  "c88_player_settings": [
+    {
+      "msg_id": 1047,
+      "byte_len": 43,
+      "payload_sha256_16": "1a4cb5c1810bcc9f"
+    }
+  ]
+}
